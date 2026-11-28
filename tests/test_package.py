@@ -13,6 +13,7 @@ def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path)
         Path(__file__).parent / "fixtures/caller", tmp_path, dirs_exist_ok=True
     )
     (tmp_path / "check.py").write_text("""from holon.apps import apps, Inputs, Outputs
+from holon.client import ToolCall
 from holon.ext.events import Events, EventType
 
 def emit() -> None:
@@ -51,6 +52,9 @@ async def invalid() -> None:
     await apps.orders.tools.find(id="x", email="user@example.com")  # type: ignore
     apps.missing  # type: ignore
     apps.orders.missing
+
+def hand_over(call: ToolCall) -> None:
+    carried: list[dict[str, object]] = [call]
 """)
     # Runtime and typing must agree across the two namespace portions. No
     # MYPYPATH/PYTHONPATH override is allowed to hide packaging problems.

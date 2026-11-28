@@ -81,6 +81,7 @@ __all__ = [
     "DetailedTask",
     "FailedTask",
     "InputRequiredTask",
+    "ToolCall",
     "ToolCallError",
     "ToolResult",
     "WorkingTask",
@@ -135,6 +136,13 @@ class CallOptions(TypedDict, total=False):
     request_state: str | None
     meta: RequestParamsMeta | None
     elicit: Callable[[ElicitRequestParams], Awaitable[ElicitResult]]
+
+
+class ToolCall(dict[str, object]):
+    """A tool call as data, ``{"app", "name", "arguments"}``, from ``apps.<app>.tools.<tool>.prepare``.
+
+    It never runs here: pass it in another tool call's arguments, and the app that receives it runs it.
+    """
 
 
 class ToolCallError(RuntimeError):
@@ -237,7 +245,7 @@ class _App:
         )
         self.tools = SimpleNamespace(
             **{
-                name: partial(self._call_tool, tool)
+                name: _Tool(self, tool)
                 for name, tool in self._definitions.items()
                 if not name.startswith("_")
             }
@@ -437,17 +445,39 @@ class _App:
         ) is not None:
             raise ValueError(f"Invalid {label}: {error.message}") from error
 
-    async def _call_tool(
-        self,
-        tool: dict[str, Any],
-        options: CallOptions | None = None,
-        /,
-        **arguments: object,
+
+class _Preparable:
+    def __init__(self, app: str, name: str) -> None:
+        self._app = app
+        self._name = name
+
+    def prepare(self, /, **arguments: object) -> ToolCall:
+        return ToolCall(app=self._app, name=self._name, arguments=arguments)
+
+
+class _Tool(_Preparable):
+    def __init__(self, client: _App, definition: dict[str, Any]) -> None:
+        super().__init__(client._name, definition["name"])
+        self._client = client
+        self._structured = "outputSchema" in definition
+
+    async def __call__(
+        self, options: CallOptions | None = None, /, **arguments: object
     ) -> object:
-        result = await self.call_tool(tool["name"], options, **arguments)
+        result = await self._client.call_tool(self._name, options, **arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
-            raise ToolCallError(self._name, tool["name"], result)
-        return result.structured_content if "outputSchema" in tool else result
+            raise ToolCallError(self._app, self._name, result)
+        return result.structured_content if self._structured else result
+
+
+class _PreparableTools:
+    def __init__(self, app: str) -> None:
+        self._app = app
+
+    def __getattr__(self, name: str) -> _Preparable:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return _Preparable(self._app, name)
 
 
 class Apps:
@@ -455,12 +485,15 @@ class Apps:
 
     Applications use ``apps`` or ``create_apps`` from ``holon.apps``. Each dependency is ``apps.<name>``
     or ``apps[name]``: its ``tools.<name>`` return structured output or raise :class:`ToolCallError`,
-    and its ``call_tool`` returns the full result.
+    and its ``call_tool`` returns the full result. ``tools.<name>.prepare`` returns the call as a
+    :class:`ToolCall` instead of running it.
 
     Args:
         identity: Application name, version, and ``requires``.
         contracts: Dependency contracts by name.
         bindings: Connection settings by name. When given, only these dependencies are available.
+        own: The application's own name, in neither ``requires`` nor ``contracts``. Each of its
+            tools, ``apps.<own>.tools.<name>`` for any name, can only be prepared.
 
     Raises:
         ValueError: A binding names an unknown dependency.
@@ -471,9 +504,13 @@ class Apps:
         identity: dict[str, Any],
         contracts: dict[str, Any],
         bindings: Mapping[str, Binding] | None = None,
+        *,
+        own: str | None = None,
     ) -> None:
         available = dict.fromkeys(identity["requires"]) | contracts
-        self._apps = {}
+        self._apps: dict[str, _App | SimpleNamespace] = {}
+        if own is not None:
+            self._apps[own] = SimpleNamespace(tools=_PreparableTools(own))
         for name in available if bindings is None else bindings:
             if name not in available:
                 raise ValueError(f"Unknown app binding: {name}")
@@ -481,10 +518,10 @@ class Apps:
                 name, identity, available[name], bindings[name] if bindings else None
             )
 
-    def __getitem__(self, name: str) -> _App:
+    def __getitem__(self, name: str) -> _App | SimpleNamespace:
         return self._apps[name]
 
-    def __getattr__(self, name: str) -> _App:
+    def __getattr__(self, name: str) -> _App | SimpleNamespace:
         if name.startswith("_") or name not in self._apps:
             raise AttributeError(name)
         return self._apps[name]

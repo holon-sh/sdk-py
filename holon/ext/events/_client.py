@@ -96,15 +96,16 @@ async def _find_event(client: Client, name: str) -> dict[str, Any] | None:
     found = None
     invalid: KeyError | TypeError | None = None
     async for page in _list_pages(client):
-        for event in page:
-            if invalid is not None:
-                continue
-            try:
+        entries = iter(page)
+        if invalid is not None:
+            continue
+        try:
+            for event in entries:
                 if event["name"] == name and found is None:
                     found = event
-            except (KeyError, TypeError) as error:
-                # Let errors reading subsequent pages take precedence over bad descriptors.
-                invalid = error
+        except (KeyError, TypeError) as error:
+            # Let errors reading subsequent pages take precedence over bad descriptors.
+            invalid = error
     if invalid is not None:
         raise invalid
     return found
@@ -300,17 +301,18 @@ class Subscription(Generic[D]):
                 self._send.close()
 
     async def _follow(self, client: Client) -> None:
-        wanted: list[Delivery] = [self.delivery] if self.delivery else ["push", "poll"]
         # A named mode, like an unlisted type, is left for the app to refuse.
-        offered: list[str] = list(wanted)
-        if not self.delivery:
+        if self.delivery:
+            modes = [self.delivery]
+        else:
+            wanted: tuple[Delivery, Delivery] = ("push", "poll")
             found = await _find_event(client, self._name)
             offered = found.get("delivery", []) if found is not None else ["poll"]
-        modes = [mode for mode in wanted if mode in offered]
-        if not modes:
-            raise NoCompatibleDeliveryMode(
-                f"{self._app._name} does not deliver {self._name} by {' or '.join(wanted)}."
-            )
+            modes = [mode for mode in wanted if mode in offered]
+            if not modes:
+                raise NoCompatibleDeliveryMode(
+                    f"{self._app._name} does not deliver {self._name} by {' or '.join(wanted)}."
+                )
         self.delivery = modes[0]
         if self.delivery == "push":
             try:

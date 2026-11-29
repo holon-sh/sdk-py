@@ -368,7 +368,7 @@ class Events(Extension):
     def __init__(self) -> None:
         # Cursors are valid only in this process.
         self._epoch = secrets.token_hex(6)
-        self._types: dict[str, EventType[Any, Any]] = {}
+        self._type_positions: dict[str, int] = {}
         self._catalog: list[EventType[Any, Any]] = []
         self._held: Counter[str] = Counter()
         self._sending = 0
@@ -387,7 +387,7 @@ class Events(Extension):
         """
         self._on_loop()
         self._closed = True
-        for declared in self._types.values():
+        for declared in self._catalog:
             for hold in declared._holds(None):
                 hold.wake.set()
 
@@ -422,7 +422,7 @@ class Events(Extension):
             on_subscribe: ``(context, arguments, subscription_id)``: called when a subscription begins.
                 May return a zero-argument cleanup function, called when the subscription ends.
         """
-        if name in self._types:
+        if name in self._type_positions:
             raise ValueError(f"Event {name} is already declared.")
         if not delivery:
             raise ValueError(f"Event {name} must be delivered by poll, push or both.")
@@ -443,8 +443,12 @@ class Events(Extension):
             authorize,
             on_subscribe,
         )
-        self._types[name] = declared
-        self._catalog.append(declared)
+        end = len(self._catalog)
+        position = self._type_positions.setdefault(name, end)
+        if position == end:
+            self._catalog.append(declared)
+        else:
+            self._catalog[position] = declared
         return declared
 
     def settings(self) -> dict[str, Any]:
@@ -541,9 +545,10 @@ class Events(Extension):
         self, ctx: Context, params: _SubscribeParams, delivery: Delivery
     ) -> _Request:
         self._loop = self._loop or asyncio.get_running_loop()
-        declared = self._types.get(params.name)
-        if declared is None:
+        position = self._type_positions.get(params.name)
+        if position is None:
             raise MCPError.from_error_data(_NOT_FOUND)
+        declared = self._catalog[position]
         if delivery not in declared._delivery:
             raise MCPError(
                 UNSUPPORTED,

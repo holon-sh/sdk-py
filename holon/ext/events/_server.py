@@ -12,7 +12,14 @@ import secrets
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -119,13 +126,13 @@ class _Request:
     targetable: bool
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class _Kept:
     event: Event[Any]
     size: int
     target: str | None
-    sequence: int
     at: float
+    sequence: int = field(init=False)
 
 
 @dataclass(eq=False)
@@ -163,10 +170,9 @@ class EventType(Generic[A, D]):
     _delivery: list[Delivery]
     _authorize: Authorize[A] | None
     _on_subscribe: SubscriptionHook[A] | None
-    # Emitted events, oldest first; `_dropped` is the last sequence evicted.
-    _kept: list[_Kept] = field(default_factory=list)
+    # Kept sequences are contiguous from `_dropped + 1` through `_sequence`.
+    _kept: dict[int, _Kept] = field(default_factory=dict)
     _sequence: int = 0
-    _dropped: int = 0
     _bytes: int = 0
     _subscriptions: dict[str, _Entry] = field(default_factory=dict)
 
@@ -216,54 +222,56 @@ class EventType(Generic[A, D]):
         """
         error = error or _FORBIDDEN
         until = 0 if error.code == _FORBIDDEN.code else self._sequence
-        for hold in self._holds(subscription_id):
+        for hold in list(self._holds(subscription_id)):
             if hold.ended is None:
                 hold.ended, hold.until = error, until
                 hold.wake.set()
                 if hold.lease is not None:
                     self._events._close(hold)
 
-    def _holds(self, subscription_id: str | None) -> list[_Hold]:
+    def _holds(self, subscription_id: str | None) -> Iterable[_Hold]:
         if subscription_id is None:
-            entries = list(self._subscriptions.values())
-        else:
-            entry = self._subscriptions.get(subscription_id)
-            entries = [entry] if entry else []
-        return [hold for entry in entries for hold in entry.holds]
+            return (
+                hold for entry in self._subscriptions.values() for hold in entry.holds
+            )
+        entry = self._subscriptions.get(subscription_id)
+        return entry.holds if entry is not None else ()
 
     def _position(self, sequence: int | None = None) -> str:
         return (
             f"{self._events._epoch}.{self._sequence if sequence is None else sequence}"
         )
 
+    @property
+    def _dropped(self) -> int:
+        return self._sequence - len(self._kept)
+
     def _keep(self, event: Event[Any], size: int, target: str | None) -> None:
-        self._sequence += 1
-        kept = _Kept(event, size, target, self._sequence, time.monotonic())
-        self._kept.append(kept)
+        kept = _Kept(event, size, target, time.monotonic())
+        kept.sequence = self._sequence + 1
+        self._kept[kept.sequence] = kept
+        self._sequence = kept.sequence
         self._bytes += kept.size
+        expires = kept.at - _KEEP_AGE
+        evicted: list[_Kept] = []
         # The newest is always kept, since streams read it from here.
-        dropped = 0
-        while len(self._kept) - dropped > 1 and (
-            len(self._kept) - dropped > _KEEP_EVENTS
+        while (count := len(self._kept)) > 1 and (
+            count > _KEEP_EVENTS
             or self._bytes > _KEEP_BYTES
-            or self._kept[dropped].at < kept.at - _KEEP_AGE
+            or self._kept[self._dropped + 1].at < expires
         ):
-            oldest = self._kept[dropped]
+            oldest = self._kept[self._dropped + 1]
             if oldest.target is not None and any(
                 hold.lease is None and hold.seen < oldest.sequence
                 for hold in self._holds(oldest.target)
             ):
                 break
-            self._dropped = oldest.sequence
             self._bytes -= oldest.size
-            dropped += 1
-        del self._kept[:dropped]
+            evicted.append(self._kept.pop(oldest.sequence))
+        evicted.clear()
 
     def _next(self, sequence: int) -> _Kept | None:
-        index = bisect.bisect_right(
-            self._kept, sequence, key=lambda each: each.sequence
-        )
-        return self._kept[index] if index < len(self._kept) else None
+        return self._kept.get(max(sequence, self._dropped) + 1)
 
     # Where a cursor resumes, and whether events since were evicted. A null or foreign cursor starts at `opened`.
     def _resume(
@@ -275,21 +283,18 @@ class EventType(Generic[A, D]):
         if (
             epoch != self._events._epoch
             or not text.isdigit()
-            or int(text) > self._sequence
+            or (requested := int(text)) > self._sequence
         ):
             return opened, True
-        sequence, truncated = max(int(text), self._dropped), int(text) < self._dropped
+        sequence = max(requested, self._dropped)
         if max_age_ms is not None:
             floor = time.monotonic() - max_age_ms / 1000
-            start = bisect.bisect_right(
-                self._kept, sequence, key=lambda each: each.sequence
+            sequence += bisect.bisect_left(
+                range(sequence + 1, self._sequence + 1),
+                floor,
+                key=lambda number: self._kept[number].at,
             )
-            aged = bisect.bisect_left(
-                self._kept, floor, lo=start, key=lambda each: each.at
-            )
-            if aged > start:
-                sequence, truncated = self._kept[aged - 1].sequence, True
-        return sequence, truncated
+        return sequence, sequence != requested
 
     # The occurrence as `request` receives it, or None when it is not for it.
     def _shape(
@@ -754,9 +759,9 @@ class Events(Extension):
                         hold.ended = _FORBIDDEN
                         break
                     await say("heartbeat", {"cursor": declared._position(hold.seen)})
-                elif hold.seen < declared._dropped:
+                elif hold.seen < (dropped := declared._dropped):
                     # Evicted before it was sent: a gap.
-                    await active(declared._dropped, True)
+                    await active(dropped, True)
                 elif (kept := declared._next(hold.seen)) is not None:
                     await send(kept)
                 else:

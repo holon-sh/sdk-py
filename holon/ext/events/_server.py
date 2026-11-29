@@ -370,6 +370,7 @@ class Events(Extension):
         self._epoch = secrets.token_hex(6)
         self._types: dict[str, EventType[Any, Any]] = {}
         self._held: Counter[str] = Counter()
+        self._held_total = 0
         self._sending = 0
         self._sent = asyncio.Event()
         self._leases: dict[str, _Hold] = {}
@@ -587,7 +588,7 @@ class Events(Extension):
 
     # Counted against the limits before anything is set up. Await `_ready` before serving the hold.
     def _open(self, request: _Request) -> _Hold:
-        if self._held.total() >= _MAX_SUBSCRIPTIONS:
+        if self._held_total >= _MAX_SUBSCRIPTIONS:
             raise MCPError(
                 RESOURCE_EXHAUSTED,
                 "ResourceExhausted",
@@ -605,10 +606,11 @@ class Events(Extension):
                     "max": _MAX_SUBSCRIPTIONS_PER_CALLER,
                 },
             )
-        self._held[request.caller] += 1
         entry = request.type._subscriptions.setdefault(request.id, _Entry())
         hold = _Hold(request, entry)
         entry.holds.add(hold)
+        self._held[request.caller] += 1
+        self._held_total += 1
         return hold
 
     async def _set_up(self, request: _Request, ctx: Context) -> Cleanup | None:
@@ -635,6 +637,7 @@ class Events(Extension):
             return
         entry.holds.discard(hold)
         _release(self._held, hold.request.caller, 1)
+        self._held_total -= 1
         if not entry.holds:
             entry.teardown = asyncio.ensure_future(self._tear_down(hold))
 

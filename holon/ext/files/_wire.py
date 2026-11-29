@@ -183,22 +183,26 @@ def walk_files(
 ) -> Any:
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
 
-    def expand(node: Any, seen: set[int]) -> list[Mapping[str, Any]]:
-        """``node`` and the schemas its local ``$ref``, ``anyOf`` and ``oneOf`` add."""
-        if not isinstance(node, Mapping) or id(node) in seen:
-            return []
-        seen.add(id(node))
-        nested = [*node.get("anyOf", ()), *node.get("oneOf", ())]
-        if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
-            try:
-                nested.insert(0, resolver.lookup(ref).contents)
-            except (Unresolvable, LookupError, TypeError):
-                pass
-        return [node, *(found for child in nested for found in expand(child, seen))]
+    def expand(schemas: list[Any]) -> list[Mapping[str, Any]]:
+        """Visit each schema once in node, local ref, anyOf, oneOf order."""
+        pending = schemas[::-1]
+        applicable: dict[int, Mapping[str, Any]] = {}
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, Mapping) or (schema_id := id(node)) in applicable:
+                continue
+            applicable[schema_id] = node
+            nested = [*node.get("anyOf", ()), *node.get("oneOf", ())]
+            pending.extend(reversed(nested))
+            if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
+                try:
+                    pending.append(resolver.lookup(ref).contents)
+                except (Unresolvable, LookupError, TypeError):
+                    pass
+        return list(applicable.values())
 
     def walk(schemas: list[Any], value: Any) -> Any:
-        seen: set[int] = set()
-        applicable = [found for schema in schemas for found in expand(schema, seen)]
+        applicable = expand(schemas)
         if not applicable:
             return value
         for marked in applicable:
@@ -207,10 +211,19 @@ def walk_files(
                 if replaced is not None:
                     return replaced
         if isinstance(value, dict):
-            properties = [s.get("properties") for s in applicable]
+            properties = [
+                props
+                for candidate in applicable
+                if isinstance(props := candidate.get("properties"), Mapping)
+            ]
             return {
                 key: walk(
-                    [p.get(key) for p in properties if isinstance(p, Mapping)], item
+                    [
+                        child
+                        for props in properties
+                        if (child := props.get(key)) is not None
+                    ],
+                    item,
                 )
                 for key, item in value.items()
             }

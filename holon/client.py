@@ -507,15 +507,23 @@ class Apps:
         *,
         own: str | None = None,
     ) -> None:
-        available = dict.fromkeys(identity["requires"]) | contracts
+        requires = identity["requires"]
+        if (
+            bindings is None
+            or type(requires) is not dict
+            or type(contracts) is not dict
+        ):
+            contracts = dict.fromkeys(requires) | contracts
+            requires = {}
         self._apps: dict[str, _App | SimpleNamespace] = {}
         if own is not None:
             self._apps[own] = SimpleNamespace(tools=_PreparableTools(own))
-        for name in available if bindings is None else bindings:
-            if name not in available:
+        for name in contracts if bindings is None else bindings:
+            contract = contracts.get(name)
+            if contract is None and name not in contracts and name not in requires:
                 raise ValueError(f"Unknown app binding: {name}")
             self._apps[name] = _App(
-                name, identity, available[name], bindings[name] if bindings else None
+                name, identity, contract, bindings[name] if bindings else None
             )
 
     def __getitem__(self, name: str) -> _App | SimpleNamespace:

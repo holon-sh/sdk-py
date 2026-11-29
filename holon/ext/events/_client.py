@@ -81,16 +81,33 @@ async def _request(
     return answer.model_extra or {}
 
 
-async def _list(client: Client) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
+async def _list_pages(client: Client) -> AsyncIterator[list[dict[str, Any]]]:
     cursor = None
     while True:
         page = await _request(
             client, "events/list", {} if cursor is None else {"cursor": cursor}
         )
-        events += page.get("events", [])
+        yield page.get("events", [])
         if not (cursor := page.get("nextCursor")):
-            return events
+            return
+
+
+async def _find_event(client: Client, name: str) -> dict[str, Any] | None:
+    found = None
+    invalid: KeyError | TypeError | None = None
+    async for page in _list_pages(client):
+        for event in page:
+            if invalid is not None:
+                continue
+            try:
+                if event["name"] == name and found is None:
+                    found = event
+            except (KeyError, TypeError) as error:
+                # Let errors reading subsequent pages take precedence over bad descriptors.
+                invalid = error
+    if invalid is not None:
+        raise invalid
+    return found
 
 
 # Errors that end a subscription; anything else is retried from the cursor.
@@ -120,8 +137,11 @@ class AppEvents:
 
     async def list(self) -> list[dict[str, Any]]:
         """The event types the app offers."""
+        events: list[dict[str, Any]] = []
         async with self._app._session(_TIMEOUT) as client:
-            return await _list(client)
+            async for page in _list_pages(client):
+                events.extend(page)
+        return events
 
     def subscribe(
         self,
@@ -284,10 +304,8 @@ class Subscription(Generic[D]):
         # A named mode, like an unlisted type, is left for the app to refuse.
         offered: list[str] = list(wanted)
         if not self.delivery:
-            listed = [
-                each for each in await _list(client) if each["name"] == self._name
-            ]
-            offered = listed[0].get("delivery", []) if listed else ["poll"]
+            found = await _find_event(client, self._name)
+            offered = found.get("delivery", []) if found is not None else ["poll"]
         modes = [mode for mode in wanted if mode in offered]
         if not modes:
             raise NoCompatibleDeliveryMode(

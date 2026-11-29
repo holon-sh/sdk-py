@@ -369,6 +369,7 @@ class Events(Extension):
         # Cursors are valid only in this process.
         self._epoch = secrets.token_hex(6)
         self._types: dict[str, EventType[Any, Any]] = {}
+        self._catalog: list[EventType[Any, Any]] = []
         self._held: Counter[str] = Counter()
         self._sending = 0
         self._sent = asyncio.Event()
@@ -443,6 +444,7 @@ class Events(Extension):
             on_subscribe,
         )
         self._types[name] = declared
+        self._catalog.append(declared)
         return declared
 
     def settings(self) -> dict[str, Any]:
@@ -487,14 +489,15 @@ class Events(Extension):
         if not cursor.isdigit():
             raise MCPError(INVALID_PARAMS, "Invalid cursor for events/list")
         start = int(cursor)
-        listed = list(self._types.values())[start : start + _LIST_PAGE_SIZE]
+        end = start + _LIST_PAGE_SIZE
         result: dict[str, Any] = {
             "events": [
-                {**each._descriptor, "delivery": each._delivery} for each in listed
+                {**each._descriptor, "delivery": each._delivery}
+                for each in self._catalog[start:end]
             ]
         }
-        if start + _LIST_PAGE_SIZE < len(self._types):
-            result["nextCursor"] = str(start + _LIST_PAGE_SIZE)
+        if end < len(self._catalog):
+            result["nextCursor"] = str(end)
         return result
 
     async def _poll(self, ctx: Context, params: _SubscribeParams) -> HandlerResult:

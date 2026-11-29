@@ -186,14 +186,12 @@ def walk_files(
     def expand(schemas: list[Any]) -> list[Mapping[str, Any]]:
         """Visit each schema once in node, local ref, anyOf, oneOf order."""
         pending = schemas[::-1]
-        seen: set[int] = set()
-        applicable: list[Mapping[str, Any]] = []
+        applicable: dict[int, Mapping[str, Any]] = {}
         while pending:
             node = pending.pop()
-            if not isinstance(node, Mapping) or id(node) in seen:
+            if not isinstance(node, Mapping) or (schema_id := id(node)) in applicable:
                 continue
-            seen.add(id(node))
-            applicable.append(node)
+            applicable[schema_id] = node
             nested = [*node.get("anyOf", ()), *node.get("oneOf", ())]
             pending.extend(reversed(nested))
             if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
@@ -201,7 +199,7 @@ def walk_files(
                     pending.append(resolver.lookup(ref).contents)
                 except (Unresolvable, LookupError, TypeError):
                     pass
-        return applicable
+        return list(applicable.values())
 
     def walk(schemas: list[Any], value: Any) -> Any:
         applicable = expand(schemas)
@@ -213,17 +211,20 @@ def walk_files(
                 if replaced is not None:
                     return replaced
         if isinstance(value, dict):
-            property_schemas: dict[Any, list[Any]] = {}
-            keys = value.keys()
-            for candidate in applicable:
-                properties = candidate.get("properties")
-                if isinstance(properties, Mapping):
-                    for key in keys & properties.keys():
-                        property_schemas.setdefault(key, []).append(properties.get(key))
+            properties = [
+                props
+                for candidate in applicable
+                if isinstance(props := candidate.get("properties"), Mapping)
+            ]
             return {
-                key: walk(property_schemas[key], item)
-                if key in property_schemas
-                else item
+                key: walk(
+                    [
+                        child
+                        for props in properties
+                        if (child := props.get(key)) is not None
+                    ],
+                    item,
+                )
                 for key, item in value.items()
             }
         if isinstance(value, list):

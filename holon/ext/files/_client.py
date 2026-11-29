@@ -48,6 +48,7 @@ from holon.ext.files._wire import (
 
 FILES = advertise(EXTENSION, {"upload": {}, "download": {}})
 _CHUNK = 1 << 16
+_UPLOAD_CONCURRENCY = 16
 _TIMEOUT = httpx2.Timeout(60.0, connect=10.0)
 # Filename escapes: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
 _QUOTE = {ord('"'): "%22"} | {c: f"%{c:02X}" for c in range(32)}
@@ -353,10 +354,24 @@ class Transfers:
             raise self.fail(
                 "the upload request does not list each file sent without data exactly once"
             )
+        slots = anyio.Semaphore(_UPLOAD_CONCURRENCY, fast_acquire=True)
         try:
             async with anyio.create_task_group() as group:
+
+                async def transfer(file: File, entry: dict[str, Any]) -> None:
+                    try:
+                        await self._transfer(targets[entry["id"]], file, entry)
+                    except BaseException:
+                        # Stop admission before releasing a failed transfer's slot.
+                        group.cancel_scope.cancel()
+                        raise
+                    finally:
+                        slots.release()
+
                 for file, entry in self.owed.values():
-                    group.start_soon(self._transfer, targets[entry["id"]], file, entry)
+                    await slots.acquire()
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                    group.start_soon(transfer, file, entry)
         except* FileTransferError as failed:
             raise failed.exceptions[0] from None
         self.uploaded = True

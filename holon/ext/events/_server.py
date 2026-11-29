@@ -108,12 +108,6 @@ async def _settle(value: T | Awaitable[T]) -> T:
     return await value if inspect.isawaitable(value) else value
 
 
-def _release(counts: Counter[str], key: str, amount: int) -> None:
-    counts[key] -= amount
-    if not counts[key]:
-        del counts[key]
-
-
 @dataclass(frozen=True, eq=False)
 class _Request:
     """A subscription as one request names it, with that request's caller."""
@@ -636,7 +630,12 @@ class Events(Extension):
         if hold not in entry.holds:
             return
         entry.holds.discard(hold)
-        _release(self._held, hold.request.caller, 1)
+        caller = hold.request.caller
+        remaining = self._held[caller] - 1
+        if remaining:
+            self._held[caller] = remaining
+        else:
+            del self._held[caller]
         self._held_total -= 1
         if not entry.holds:
             entry.teardown = asyncio.ensure_future(self._tear_down(hold))

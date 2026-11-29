@@ -624,14 +624,14 @@ class LocalStorage:
 
         # Unlink in registration order so the first error leaves later files tracked.
         expired.sort(key=itemgetter(1))
-        for index, (_, _, path) in enumerate(expired):
-            del self._files[path]
-            try:
+        pending = iter(expired)
+        try:
+            for _, _, path in pending:
+                del self._files[path]
                 path.unlink(missing_ok=True)
-            except BaseException:
-                for deadline in expired[index + 1 :]:
-                    heapq.heappush(self._file_deadlines, deadline)
-                raise
+        finally:
+            for deadline in pending:
+                heapq.heappush(self._file_deadlines, deadline)
         self._compact_file_deadlines()
 
     def _seal(self, kind: str, until: float, *claims: object) -> str:

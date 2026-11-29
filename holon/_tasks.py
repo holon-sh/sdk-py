@@ -14,9 +14,9 @@ from mcp.types import (
     Result,
     TaskStatus,
 )
-from pydantic import Field, TypeAdapter
+from pydantic import Field, Tag, TypeAdapter
 
-from holon.ext.files._wire import UploadRequiredResult
+from holon.ext.files._wire import RESULT_TYPE, UploadRequiredResult
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 TASKS = advertise("io.modelcontextprotocol/tasks")
@@ -63,7 +63,13 @@ _Started: TypeAlias = (
     UploadRequiredResult | CreateTaskResult | CallToolResult | InputRequiredResult
 )
 STARTED: TypeAdapter[_Started] = TypeAdapter(
-    Annotated[_Started, Field(union_mode="left_to_right")]
+    Annotated[
+        Annotated[UploadRequiredResult, Tag("upload_required")]
+        | Annotated[CreateTaskResult, Tag("task")]
+        | Annotated[CallToolResult, Tag("complete")]
+        | Annotated[InputRequiredResult, Tag("input_required")],
+        RESULT_TYPE,
+    ]
 )
 
 DetailedTask: TypeAlias = (

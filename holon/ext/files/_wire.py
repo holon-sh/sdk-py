@@ -22,7 +22,14 @@ from mcp.types import (
     Result,
     ServerCapabilities,
 )
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, with_config
+from pydantic import (
+    ConfigDict,
+    Discriminator,
+    Tag,
+    TypeAdapter,
+    ValidationError,
+    with_config,
+)
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
@@ -89,11 +96,16 @@ class UploadRequiredResult(Result):
     request_state: object = None
 
 
+# https://modelcontextprotocol.io/specification/2026-07-28/basic#result-responses
+RESULT_TYPE = Discriminator(lambda result: result["resultType"])
+
 CALL_RESULT: TypeAdapter[UploadRequiredResult | CallToolResult | InputRequiredResult]
 CALL_RESULT = TypeAdapter(
     Annotated[
-        UploadRequiredResult | CallToolResult | InputRequiredResult,
-        Field(union_mode="left_to_right"),
+        Annotated[UploadRequiredResult, Tag("upload_required")]
+        | Annotated[CallToolResult, Tag("complete")]
+        | Annotated[InputRequiredResult, Tag("input_required")],
+        RESULT_TYPE,
     ]
 )
 

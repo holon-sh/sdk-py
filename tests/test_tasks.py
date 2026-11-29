@@ -28,6 +28,7 @@ ASKED = {
         },
     }
 }
+QUESTION = {"inputRequests": ASKED, "requestState": "asked"}
 ANSWER = {"q": {"action": "accept", "content": {"size": "large"}}}
 UNKNOWN = {"code": INVALID_PARAMS, "message": "Failed to retrieve task: Task not found"}
 CALLED = {"name": "ship", "arguments": {"id": "A-1"}}
@@ -145,6 +146,12 @@ CASES = {
         start,
         {"resultType": "complete", **SHIPPED},
         ("CallToolResult", RETURNED),
+        ("tools/call", "ship", True, CALLED),
+    ),
+    "start_task returns a question sent beside content as the question": (
+        start,
+        {"resultType": "input_required", "content": [], **QUESTION},
+        ("InputRequiredResult", {"resultType": "input_required", **QUESTION}),
         ("tools/call", "ship", True, CALLED),
     ),
     "get_task returns a working task": (

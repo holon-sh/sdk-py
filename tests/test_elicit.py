@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from holon.client import Apps, ToolCallError
 
 QUESTION = "Which size should I ship?"
+APPROVAL = "Allow checkout to use refund?"
 ID_ONLY = {
     "type": "object",
     "properties": {"id": {"type": "string"}},
@@ -34,7 +35,31 @@ CONTRACT = {
             },
         },
         {"name": "nag", "inputSchema": ID_ONLY},
+        {
+            "name": "refund",
+            "inputSchema": ID_ONLY,
+            "outputSchema": {
+                "type": "object",
+                "properties": {"approved": {"type": "string"}},
+                "required": ["approved"],
+            },
+        },
     ]
+}
+ASKED = {
+    "resultType": "input_required",
+    "content": [],
+    "inputRequests": {
+        "choice": {
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": APPROVAL,
+                "requestedSchema": {"type": "object", "properties": {}},
+            },
+        }
+    },
+    "requestState": "asked",
 }
 
 
@@ -50,9 +75,23 @@ def ask_size() -> Elicit[Choice]:
     return Elicit(QUESTION, Choice)
 
 
+async def refund(ctx, call_next):
+    if ctx.method != "tools/call" or ctx.params["name"] != "refund":
+        return await call_next(ctx)
+    answer = (ctx.params.get("inputResponses") or {}).get("choice")
+    if ctx.params.get("requestState") != "asked" or answer is None:
+        return ASKED
+    return {
+        "resultType": "complete",
+        "content": [],
+        "structuredContent": {"approved": answer["content"]["choice"]},
+    }
+
+
 def exercise(body):
     async def run():
         server = MCPServer("orders")
+        server.middleware.insert(0, refund)
 
         @server.tool()
         async def ship(
@@ -94,15 +133,15 @@ def test_elicit_answers_in_place_and_the_call_returns_typed_output():
 
     async def elicit(params):
         asked.append(params.message)
-        return ElicitResult(action="accept", content={"size": "large"})
+        return ElicitResult(action="accept", content={"choice": "ALLOW_ONCE"})
 
     async def body(orders):
-        assert await orders.tools.ship({"elicit": elicit}, id="A-1") == {
-            "shipped": "large"
+        assert await orders.tools.refund({"elicit": elicit}, id="A-1") == {
+            "approved": "ALLOW_ONCE"
         }
 
     exercise(body)
-    assert asked == [QUESTION]
+    assert asked == [APPROVAL]
 
 
 def test_a_server_that_keeps_asking_stops_and_the_call_raises():

@@ -358,18 +358,20 @@ class Transfers:
         try:
             async with anyio.create_task_group() as group:
 
-                async def transfer(file: File, entry: dict[str, Any]) -> None:
+                async def transfer(
+                    target: UploadTarget, file: File, entry: dict[str, Any]
+                ) -> None:
                     try:
-                        await self._transfer(targets[entry["id"]], file, entry)
+                        await self._transfer(target, file, entry)
                     except BaseException:
                         group.cancel_scope.cancel()
                         raise
                     slots.release()
 
-                for file, entry in self.owed.values():
+                for file_id, (file, entry) in self.owed.items():
                     await slots.acquire()
                     await anyio.lowlevel.checkpoint_if_cancelled()
-                    group.start_soon(transfer, file, entry)
+                    group.start_soon(transfer, targets[file_id], file, entry)
         except* FileTransferError as failed:
             raise failed.exceptions[0] from None
         self.uploaded = True

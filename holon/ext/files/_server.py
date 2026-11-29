@@ -518,13 +518,11 @@ class LocalStorage:
         self, key: str, size: int, mime_type: str, expires_at: float
     ) -> UploadTarget:
         self._sweep()
-        now = time.time()
-        start_by = now + (expires_at - now) / 2
         return {
-            "path": f"{self._path}/u/{self._seal('u', start_by, key, size, expires_at)}",
+            "path": f"{self._path}/u/{self._seal('u', expires_at, key, size, expires_at)}",
             "method": "PUT",
             "credentials": "omit",
-            "expiresAt": _rfc3339(start_by),
+            "expiresAt": _rfc3339(expires_at),
         }
 
     async def confirm(self, key: str, size: int, digest: str | None) -> Path | None:

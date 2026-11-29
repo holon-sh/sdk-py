@@ -183,22 +183,28 @@ def walk_files(
 ) -> Any:
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
 
-    def expand(node: Any, seen: set[int]) -> list[Mapping[str, Any]]:
-        """``node`` and the schemas its local ``$ref``, ``anyOf`` and ``oneOf`` add."""
-        if not isinstance(node, Mapping) or id(node) in seen:
-            return []
-        seen.add(id(node))
-        nested = [*node.get("anyOf", ()), *node.get("oneOf", ())]
-        if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
-            try:
-                nested.insert(0, resolver.lookup(ref).contents)
-            except (Unresolvable, LookupError, TypeError):
-                pass
-        return [node, *(found for child in nested for found in expand(child, seen))]
+    def expand(schemas: list[Any]) -> list[Mapping[str, Any]]:
+        """Visit each schema once in node, local ref, anyOf, oneOf order."""
+        pending = schemas[::-1]
+        seen: set[int] = set()
+        applicable: list[Mapping[str, Any]] = []
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, Mapping) or id(node) in seen:
+                continue
+            seen.add(id(node))
+            applicable.append(node)
+            nested = [*node.get("anyOf", ()), *node.get("oneOf", ())]
+            pending.extend(reversed(nested))
+            if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
+                try:
+                    pending.append(resolver.lookup(ref).contents)
+                except (Unresolvable, LookupError, TypeError):
+                    pass
+        return applicable
 
     def walk(schemas: list[Any], value: Any) -> Any:
-        seen: set[int] = set()
-        applicable = [found for schema in schemas for found in expand(schema, seen)]
+        applicable = expand(schemas)
         if not applicable:
             return value
         for marked in applicable:
@@ -207,11 +213,17 @@ def walk_files(
                 if replaced is not None:
                     return replaced
         if isinstance(value, dict):
-            properties = [s.get("properties") for s in applicable]
+            property_schemas: dict[Any, list[Any]] = {}
+            keys = value.keys()
+            for candidate in applicable:
+                properties = candidate.get("properties")
+                if isinstance(properties, Mapping):
+                    for key in keys & properties.keys():
+                        property_schemas.setdefault(key, []).append(properties.get(key))
             return {
-                key: walk(
-                    [p.get(key) for p in properties if isinstance(p, Mapping)], item
-                )
+                key: walk(property_schemas[key], item)
+                if key in property_schemas
+                else item
                 for key, item in value.items()
             }
         if isinstance(value, list):

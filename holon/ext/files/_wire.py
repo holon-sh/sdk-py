@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired, TypeVar
+from typing import Annotated, Any, Literal, NotRequired, TypeAlias, TypeVar
 
 import httpx2
 from mcp.types import (
@@ -97,17 +97,14 @@ class UploadRequiredResult(Result):
 
 
 # https://modelcontextprotocol.io/specification/2026-07-28/basic#result-responses
-RESULT_TYPE = Discriminator(lambda result: result["resultType"])
+RESULT_TYPE = Discriminator(lambda result: result.get("resultType", "complete"))
 
-CALL_RESULT: TypeAdapter[UploadRequiredResult | CallToolResult | InputRequiredResult]
-CALL_RESULT = TypeAdapter(
-    Annotated[
-        Annotated[UploadRequiredResult, Tag("upload_required")]
-        | Annotated[CallToolResult, Tag("complete")]
-        | Annotated[InputRequiredResult, Tag("input_required")],
-        RESULT_TYPE,
-    ]
+CallResult: TypeAlias = (
+    Annotated[UploadRequiredResult, Tag("upload_required")]
+    | Annotated[CallToolResult, Tag("complete")]
+    | Annotated[InputRequiredResult, Tag("input_required")]
 )
+CALL_RESULT: TypeAdapter[CallResult] = TypeAdapter(Annotated[CallResult, RESULT_TYPE])
 
 
 def file_input_schema(

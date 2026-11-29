@@ -7,7 +7,6 @@ from mcp.types import (
     CallToolResult,
     ErrorData,
     InputRequests,
-    InputRequiredResult,
     InputResponses,
     Request,
     RequestParams,
@@ -16,7 +15,7 @@ from mcp.types import (
 )
 from pydantic import Field, Tag, TypeAdapter
 
-from holon.ext.files._wire import RESULT_TYPE, UploadRequiredResult
+from holon.ext.files._wire import RESULT_TYPE, CallResult
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 TASKS = advertise("io.modelcontextprotocol/tasks")
@@ -59,18 +58,8 @@ class CancelledTask(_Task):
     status: Literal["cancelled"]
 
 
-_Started: TypeAlias = (
-    UploadRequiredResult | CreateTaskResult | CallToolResult | InputRequiredResult
-)
-STARTED: TypeAdapter[_Started] = TypeAdapter(
-    Annotated[
-        Annotated[UploadRequiredResult, Tag("upload_required")]
-        | Annotated[CreateTaskResult, Tag("task")]
-        | Annotated[CallToolResult, Tag("complete")]
-        | Annotated[InputRequiredResult, Tag("input_required")],
-        RESULT_TYPE,
-    ]
-)
+_Started: TypeAlias = CallResult | Annotated[CreateTaskResult, Tag("task")]
+STARTED: TypeAdapter[_Started] = TypeAdapter(Annotated[_Started, RESULT_TYPE])
 
 DetailedTask: TypeAlias = (
     WorkingTask | InputRequiredTask | CompletedTask | FailedTask | CancelledTask

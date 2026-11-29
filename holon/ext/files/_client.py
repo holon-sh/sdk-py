@@ -354,7 +354,7 @@ class Transfers:
             raise self.fail(
                 "the upload request does not list each file sent without data exactly once"
             )
-        slots = anyio.Semaphore(_UPLOAD_CONCURRENCY, fast_acquire=True)
+        slots = anyio.Semaphore(_UPLOAD_CONCURRENCY)
         try:
             async with anyio.create_task_group() as group:
 
@@ -362,11 +362,9 @@ class Transfers:
                     try:
                         await self._transfer(targets[entry["id"]], file, entry)
                     except BaseException:
-                        # Stop admission before releasing a failed transfer's slot.
                         group.cancel_scope.cancel()
                         raise
-                    finally:
-                        slots.release()
+                    slots.release()
 
                 for file, entry in self.owed.values():
                     await slots.acquire()

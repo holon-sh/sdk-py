@@ -6,7 +6,9 @@ import atexit
 import base64
 import contextvars
 import hashlib
+import heapq
 import json
+import math
 import os
 import secrets
 import shutil
@@ -14,6 +16,8 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from itertools import count
+from operator import itemgetter
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, final
 from urllib.parse import quote
@@ -505,8 +509,11 @@ class LocalStorage:
         self._root = None if root is None else Path(root)
         self._path = path.rstrip("/")
         self._codec = AESGCMRequestStateCodec([os.urandom(32)])
-        self._files: dict[Path, float] = {}
-        self._nonces: dict[str, float] = {}
+        self._files: dict[Path, tuple[float, int, Path]] = {}
+        self._file_deadlines: list[tuple[float, int, Path]] = []
+        self._file_order = count()
+        self._nonces: set[str] = set()
+        self._nonce_deadlines: list[tuple[float, str]] = []
         self.app = Router(
             routes=[
                 Route("/u/{token}", self._put, methods=["PUT"]),
@@ -541,7 +548,10 @@ class LocalStorage:
         self._sweep()
         if nonce in self._nonces:
             return False
-        self._nonces[nonce] = expires_at
+        # A NaN nonce deadline fails the `until > now` retention check.
+        deadline = max(-math.inf, expires_at)
+        self._nonces.add(nonce)
+        heapq.heappush(self._nonce_deadlines, (deadline, nonce))
         return True
 
     async def publish(
@@ -553,7 +563,7 @@ class LocalStorage:
             await anyio.Path(path).write_bytes(source)
         else:
             await anyio.to_thread.run_sync(shutil.copyfile, source, path)
-        self._files[path] = expires_at
+        self._track_file(path, expires_at)
         token = self._seal("d", expires_at, path.name, name, mime_type)
         target: DownloadTarget = {
             "mimeType": mime_type,
@@ -578,12 +588,51 @@ class LocalStorage:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         return directory
 
+    def _track_file(self, path: Path, expires_at: float) -> None:
+        previous = self._files.get(path)
+        if previous is None:
+            order = next(self._file_order)
+        else:
+            _, order, path = previous
+        # A NaN file deadline never passes the `until <= now` cutoff.
+        deadline = (min(math.inf, expires_at), order, path)
+        self._files[path] = deadline
+        heapq.heappush(self._file_deadlines, deadline)
+        self._compact_file_deadlines()
+
+    def _compact_file_deadlines(self) -> None:
+        # Replacements leave stale entries until they reach the head or accumulate.
+        if len(self._file_deadlines) > 2 * len(self._files):
+            self._file_deadlines = list(self._files.values())
+            heapq.heapify(self._file_deadlines)
+
     def _sweep(self) -> None:
         now = time.time()
-        for path in [path for path, until in self._files.items() if until <= now]:
-            del self._files[path]
-            path.unlink(missing_ok=True)
-        self._nonces = {n: until for n, until in self._nonces.items() if until > now}
+        self._sweep_files(now)
+        while self._nonce_deadlines and self._nonce_deadlines[0][0] <= now:
+            _, nonce = heapq.heappop(self._nonce_deadlines)
+            self._nonces.remove(nonce)
+
+    def _sweep_files(self, now: float) -> None:
+        expired = []
+        while self._file_deadlines and self._file_deadlines[0][0] <= now:
+            deadline = heapq.heappop(self._file_deadlines)
+            if self._files.get(deadline[2]) is deadline:
+                expired.append(deadline)
+        if not expired:
+            return
+
+        # Unlink in registration order so the first error leaves later files tracked.
+        expired.sort(key=itemgetter(1))
+        pending = iter(expired)
+        try:
+            for _, _, path in pending:
+                del self._files[path]
+                path.unlink(missing_ok=True)
+        finally:
+            for deadline in pending:
+                heapq.heappush(self._file_deadlines, deadline)
+        self._compact_file_deadlines()
 
     def _seal(self, kind: str, until: float, *claims: object) -> str:
         return self._codec.seal(json.dumps([kind, until, *claims]).encode())
@@ -622,7 +671,7 @@ class LocalStorage:
                     raise ValueError("less than the declared size")
         except (ValueError, OSError, ClientDisconnect):
             return Response(status_code=status.HTTP_400_BAD_REQUEST)
-        self._files[staged] = keep_until
+        self._track_file(staged, keep_until)
         return Response(status_code=status.HTTP_201_CREATED)
 
     async def _get(self, request: Request) -> Response:

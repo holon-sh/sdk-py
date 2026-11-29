@@ -368,7 +368,8 @@ class Events(Extension):
     def __init__(self) -> None:
         # Cursors are valid only in this process.
         self._epoch = secrets.token_hex(6)
-        self._types: dict[str, EventType[Any, Any]] = {}
+        self._type_positions: dict[str, int] = {}
+        self._catalog: list[EventType[Any, Any]] = []
         self._held: Counter[str] = Counter()
         self._sending = 0
         self._sent = asyncio.Event()
@@ -386,7 +387,7 @@ class Events(Extension):
         """
         self._on_loop()
         self._closed = True
-        for declared in self._types.values():
+        for declared in self._catalog:
             for hold in declared._holds(None):
                 hold.wake.set()
 
@@ -421,7 +422,7 @@ class Events(Extension):
             on_subscribe: ``(context, arguments, subscription_id)``: called when a subscription begins.
                 May return a zero-argument cleanup function, called when the subscription ends.
         """
-        if name in self._types:
+        if name in self._type_positions:
             raise ValueError(f"Event {name} is already declared.")
         if not delivery:
             raise ValueError(f"Event {name} must be delivered by poll, push or both.")
@@ -442,7 +443,12 @@ class Events(Extension):
             authorize,
             on_subscribe,
         )
-        self._types[name] = declared
+        end = len(self._catalog)
+        position = self._type_positions.setdefault(name, end)
+        if position == end:
+            self._catalog.append(declared)
+        else:
+            self._catalog[position] = declared
         return declared
 
     def settings(self) -> dict[str, Any]:
@@ -487,14 +493,15 @@ class Events(Extension):
         if not cursor.isdigit():
             raise MCPError(INVALID_PARAMS, "Invalid cursor for events/list")
         start = int(cursor)
-        listed = list(self._types.values())[start : start + _LIST_PAGE_SIZE]
+        end = start + _LIST_PAGE_SIZE
         result: dict[str, Any] = {
             "events": [
-                {**each._descriptor, "delivery": each._delivery} for each in listed
+                {**each._descriptor, "delivery": each._delivery}
+                for each in self._catalog[start:end]
             ]
         }
-        if start + _LIST_PAGE_SIZE < len(self._types):
-            result["nextCursor"] = str(start + _LIST_PAGE_SIZE)
+        if end < len(self._catalog):
+            result["nextCursor"] = str(end)
         return result
 
     async def _poll(self, ctx: Context, params: _SubscribeParams) -> HandlerResult:
@@ -538,9 +545,10 @@ class Events(Extension):
         self, ctx: Context, params: _SubscribeParams, delivery: Delivery
     ) -> _Request:
         self._loop = self._loop or asyncio.get_running_loop()
-        declared = self._types.get(params.name)
-        if declared is None:
+        position = self._type_positions.get(params.name)
+        if position is None:
             raise MCPError.from_error_data(_NOT_FOUND)
+        declared = self._catalog[position]
         if delivery not in declared._delivery:
             raise MCPError(
                 UNSUPPORTED,

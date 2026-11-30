@@ -30,7 +30,7 @@ only-include = ["holon"]
 
 [tool.hatch.build.targets.sdist]
 include = ["holon", "tests", "scripts", "pyproject.toml"]
-exclude = ["tests/typ", "tests/caller.json", "tests/test_package.py"]
+exclude = ["tests/typ"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

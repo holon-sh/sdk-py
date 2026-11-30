@@ -11,8 +11,8 @@ import pytest
 from wasmtime import Engine, ExitTrap, Linker, Module, Store, WasiConfig
 
 TESTS = Path(__file__).parent
-TYP_VERSION = "v0.0.4"
-TYP_SHA256 = "e0a87de48d149f87da11b5e4d06b4c6706f1ad7a208be2ca8461c5732eb46193"
+TYP_VERSION = "v0.0.5"
+TYP_SHA256 = "5453a9f9552a87328927efa3a623750d8bf99dc9fa6d50c4592fa87f0814f387"
 
 
 def generate(apps: Path) -> None:

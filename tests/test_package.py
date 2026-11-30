@@ -83,7 +83,7 @@ async def invalid() -> None:
     await apps.orders.call_tool("find", id=1)  # type: ignore
     await apps.orders.tools.find(id="x", email="user@example.com")  # type: ignore
     apps.missing  # type: ignore
-    apps.orders.missing
+    apps.orders.missing  # type: ignore[attr-defined]
 
 def hand_over(call: ToolCall) -> None:
     carried: list[dict[str, object]] = [call]
@@ -93,14 +93,10 @@ def hand_over(call: ToolCall) -> None:
     env = os.environ.copy()
     env.pop("MYPYPATH", None)
     env.pop("PYTHONPATH", None)
-    result = subprocess.run(
-        [sys.executable, "-m", "mypy", "--strict", "--no-error-summary", "check.py"],
+    subprocess.run(
+        [sys.executable, "-m", "mypy", "--strict", "check.py"],
         cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+        check=True,
     )
-    assert result.returncode == 1
-    assert len(result.stdout.splitlines()) == 1, result.stdout
     subprocess.run([sys.executable, "check.py"], cwd=tmp_path, env=env, check=True)

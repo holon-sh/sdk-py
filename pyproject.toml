@@ -30,16 +30,16 @@ only-include = ["holon"]
 
 [tool.hatch.build.targets.sdist]
 include = ["holon", "tests", "scripts", "pyproject.toml"]
+exclude = ["tests/typ", "tests/caller.json", "tests/test_package.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.ruff]
 target-version = "py311"
-extend-exclude = ["tests/fixtures"]
 
 [dependency-groups]
-dev = ["mypy==2.4.0", "pytest==9.1.1", "ruff==0.16.8", "types-jsonschema"]
+dev = ["mypy==2.4.0", "pytest==9.1.1", "ruff==0.16.8", "types-jsonschema", "wasmtime==51.0.0"]
 
 [tool.mypy]
 untyped_calls_exclude = ["jsonschema.validators.extend"]

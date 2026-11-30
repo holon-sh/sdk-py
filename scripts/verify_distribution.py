@@ -27,6 +27,8 @@ for artifact in artifacts:
             f"pytest=={version('pytest')}",
             "--with",
             f"mypy=={version('mypy')}",
+            "--with",
+            f"wasmtime=={version('wasmtime')}",
             "python",
             "-m",
             "pytest",

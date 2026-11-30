@@ -22,9 +22,9 @@ uv add --dev holon-types
 uvx create-holon-app foo
 ```
 
-## Invoking MCP Servers
+## Invoking MCP servers
 
-Declare dependencies under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) beside the server, here the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
+List the MCP servers your app uses under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) next to your server. This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
 
 ```json
 {
@@ -49,7 +49,7 @@ Declare dependencies under `sh.holon.requires` in a [`server.json`](https://mode
 uv run holon types check
 ```
 
-A wrong tool name or argument is a type error:
+This checks your calls against each server's tools. A misspelled tool name or a wrong argument fails the check:
 
 ```python
 from holon.apps import apps

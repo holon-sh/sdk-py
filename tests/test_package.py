@@ -8,25 +8,18 @@ import sys
 from pathlib import Path
 
 import pytest
+from typ import MODULE, SHA256, VERSION
 from wasmtime import Engine, ExitTrap, Linker, Module, Store, WasiConfig
-
-TESTS = Path(__file__).parent
-TYP_VERSION = "v0.0.5"
-TYP_SHA256 = "5453a9f9552a87328927efa3a623750d8bf99dc9fa6d50c4592fa87f0814f387"
 
 
 def generate(apps: Path) -> None:
-    typ = TESTS / "typ/typ.wasm"
-    module = typ.read_bytes() if typ.is_file() else b""
-    if hashlib.sha256(module).hexdigest() != TYP_SHA256:
-        pytest.fail(
-            f"{typ} is not typ {TYP_VERSION}. Replace it with "
-            f"https://github.com/holon-sh/typ/releases/download/{TYP_VERSION}/typ.wasm"
-        )
+    module = MODULE.read_bytes() if MODULE.is_file() else b""
+    if hashlib.sha256(module).hexdigest() != SHA256:
+        pytest.fail(f"{MODULE} is not typ {VERSION}: run uv run python tests/typ.py")
     engine = Engine()
     answer = bytearray()
     wasi = WasiConfig()
-    wasi.stdin_file = TESTS / "caller.json"
+    wasi.stdin_file = Path(__file__).with_name("caller.json")
     wasi.stdout_custom = answer.extend
     store = Store(engine)
     store.set_wasi(wasi)

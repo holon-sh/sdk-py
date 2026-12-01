@@ -8,6 +8,7 @@ from functools import partial, wraps
 import httpx2
 import pytest
 import uvicorn
+from generated import generated
 from mcp.server import MCPServer, Server
 from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -27,11 +28,11 @@ from pydantic import BaseModel
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
-from holon.client import Apps
+from holon.client import App as Dependency
 from holon.ext.events import Events, EventType
 from holon.serve import App, _asgi
 
-IDENTITY = {"name": "watcher", "version": "1", "requires": {"boards": {}}}
+IDENTITY = {"name": "watcher", "version": "1"}
 
 
 class Board(BaseModel):
@@ -41,6 +42,18 @@ class Board(BaseModel):
 class Change(BaseModel):
     board: str
     text: str
+
+
+EVENTS = generated(
+    *(
+        {
+            "name": name,
+            "inputSchema": Board.model_json_schema(),
+            "outputSchema": Change.model_json_schema(),
+        }
+        for name in ["board.changed", "board.locked"]
+    )
+)
 
 
 def asynchronous(test):
@@ -128,7 +141,8 @@ def client(port, user=None, path="/mcp"):
     if user:
         headers = {"x-holon-context": signed_in(user)}
         binding["http_client"] = lambda: httpx2.AsyncClient(headers=headers)
-    return Apps(IDENTITY, {}, {"boards": binding}).boards.ext.events
+    boards = Dependency(IDENTITY, "boards", generated(), EVENTS, {"boards": binding})
+    return boards.ext.events
 
 
 def request(method, params, id=1):
@@ -176,8 +190,8 @@ async def test_a_subscription_hears_what_its_arguments_match_as_shaped_across_a_
         },
     )
     port, stop = await serve(mounted(events))
-    async with client(port).subscribe(
-        "board.changed", {"board": "b1"}, delivery=delivery
+    async with client(port).subscribe(EVENTS.board_changed, delivery=delivery)(
+        board="b1"
     ) as changes:
         say(changed, "b2", "elsewhere")
         say(changed, "b1", "one")
@@ -200,10 +214,10 @@ async def test_targeted_events_follow_shared_identity_but_isolate_anonymous_read
     )
     async with served(events) as port:
         reader = client(port, user=user)
-        async with reader.subscribe("board.changed", {"board": "b1", "n": 1}) as first:
+        async with reader.subscribe(EVENTS.board_changed)(board="b1", n=1) as first:
             subscription_id = await subscribed.get()
-            async with reader.subscribe(
-                "board.changed", {"n": 1, "board": "b1"}
+            async with reader.subscribe(EVENTS.board_changed)(
+                n=1, board="b1"
             ) as second:
                 say(changed, "b1", "private", to=subscription_id)
                 say(changed, "b1", "public")
@@ -213,18 +227,29 @@ async def test_targeted_events_follow_shared_identity_but_isolate_anonymous_read
 
 
 @asynchronous
+async def test_an_event_whose_data_breaks_the_listed_schema_ends_the_subscription():
+    events, changed = declare()
+    async with (
+        served(events) as port,
+        client(port).subscribe(EVENTS.board_changed)(board="b1") as changes,
+    ):
+        changed.emit({"board": "b1"})
+        with pytest.raises(ValueError):
+            await anext(changes)
+
+
+@asynchronous
 async def test_a_cursor_from_before_a_restart_is_a_gap():
     events, changed = declare()
     restarted, gaps = declare()[1].cursor(), []
     async with served(events) as port:
         for delivery in ["push", "poll"]:
             async with client(port, user="ann").subscribe(
-                "board.changed",
-                {"board": delivery},
+                EVENTS.board_changed,
                 delivery=delivery,
                 cursor=restarted,
                 on_gap=partial(gaps.append, delivery),
-            ) as changes:
+            )(board=delivery) as changes:
                 say(changed, delivery, "hello")
                 assert await take(changes, 1) == ["hello"]
     assert gaps == ["push", "poll"]
@@ -241,10 +266,10 @@ async def test_a_subscription_the_app_ends_is_sent_what_was_emitted_to_it_unless
     async with served(events) as port:
         boards = client(port, user="ann")
         async with (
-            boards.subscribe("board.changed", {"board": "closed"}) as closed,
-            boards.subscribe("board.changed", {"board": "revoked"}) as revoked,
-            boards.subscribe(
-                "board.changed", {"board": "polled"}, delivery="poll"
+            boards.subscribe(EVENTS.board_changed)(board="closed") as closed,
+            boards.subscribe(EVENTS.board_changed)(board="revoked") as revoked,
+            boards.subscribe(EVENTS.board_changed, delivery="poll")(
+                board="polled"
             ) as polled,
         ):
             for board, id in ids.items():
@@ -325,8 +350,8 @@ async def test_the_messages_on_the_wire_are_the_sketchs():
         ]:
             assert (await call(http, port, method, params))["error"]["code"] == code
         with pytest.raises(MCPError) as refused:
-            async with client(port).subscribe(
-                "board.locked", {"board": "b1"}, delivery="push"
+            async with client(port).subscribe(EVENTS.board_locked, delivery="push")(
+                board="b1"
             ):
                 pass
         assert refused.value.error.code == -32026
@@ -381,8 +406,8 @@ async def test_a_low_level_server_serves_the_events():
             lifespan=lambda app: manager.run(),
         )
     )
-    async with client(port, path="/mcp/").subscribe(
-        "board.changed", {"board": "b1"}
+    async with client(port, path="/mcp/").subscribe(EVENTS.board_changed)(
+        board="b1"
     ) as changes:
         say(changed, "b1", "hello")
         assert await take(changes, 1) == ["hello"]

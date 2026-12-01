@@ -57,13 +57,13 @@ from holon.apps import apps
 await apps.huggingface.tools.hub_repo_search(query="llama")
 
 await apps.huggingface.tools.hub_repo_search(limit="3")
-# error: Argument "limit" to "hub_repo_search" of "HuggingfaceTools" has incompatible type "str"; expected "float"  [arg-type]
+# error: Argument "limit" to "hub_repo_search" of "Huggingface" has incompatible type "str"; expected "float"  [arg-type]
 
 await apps.huggingface.tools.hub_repo_details()
-# error: Missing named argument "repo_ids" for "hub_repo_details" of "HuggingfaceTools"  [call-arg]
+# error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
 
 await apps.huggingface.tools.hub_search(query="llama")
-# error: "HuggingfaceTools" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
+# error: "Huggingface" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
 ```
 
 ## Community

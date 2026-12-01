@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx2
 import pytest
 import uvicorn
+from generated import generated
 from mcp.server import MCPServer
 from mcp.server.lowlevel import Server
 from mcp.server.mcpserver import Context
@@ -42,7 +43,7 @@ from starlette import status
 from starlette.responses import Response
 from starlette.routing import Mount, Route, Router
 
-from holon.client import Apps
+from holon.client import App, NoEvents
 from holon.ext.files import (
     EXTENSION,
     File,
@@ -163,11 +164,13 @@ def client(app, seen, **binding):
             cookies={"session": "secret"},
         )
 
-    return Apps(
-        {"name": "caller", "version": "1", "requires": {}},
-        {"files": {"tools": TOOLS}},
+    return App(
+        {"name": "caller", "version": "1"},
+        "files",
+        generated(*TOOLS),
+        NoEvents,
         {"files": {"endpoint": ENDPOINT, "http_client": http_client, **binding}},
-    ).files
+    )
 
 
 def tool_calls(seen):
@@ -199,8 +202,8 @@ def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
         assert inline["params"]["arguments"]["file"]["data"] == "dGlueQ=="
         seen.clear()
 
-        await files.tools.save(
-            {"elicit": answer}, file=File(tmp_path / "notes.txt"), note="ask"
+        await files.using({"elicit": answer}).save(
+            file=File(tmp_path / "notes.txt"), note="ask"
         )
         first, upload_retry, _ = tool_calls(seen)
         assert "data" not in first["params"]["arguments"]["file"]
@@ -209,6 +212,11 @@ def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
         assert put["path"].startswith("/mcp/files/") and put["body"] == b"x" * 100
         # A path target goes through the binding's client, without its credentials.
         assert not {"authorization", "cookie", "content-type"} & put["headers"].keys()
+
+        await files.tools.check(files=[File(b"tiny", name="a.txt")])
+        [*_, checked] = tool_calls(seen)
+        [signed] = checked["params"]["arguments"]["files"]
+        assert signed["digest"] == digest(b"tiny")
 
         # The retry that answered the upload request is spent.
         [replay] = [
@@ -224,7 +232,7 @@ def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
     run(app, body)
     assert (tmp_path / "saved/a.txt").read_bytes() == b"tiny"
     assert (tmp_path / "saved/notes.txt").read_bytes() == b"x" * 100
-    assert ran == ["save"] * 3
+    assert ran == ["save"] * 3 + ["check"]
 
 
 def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path):
@@ -246,7 +254,8 @@ def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path):
     app.mount("/mcp/files", storage.app)
 
     async def body():
-        await client(app, []).tools.save({"elicit": answer}, file=File(b"x" * 100))
+        files = client(app, []).using({"elicit": answer})
+        await files.save(file=File(b"x" * 100))
 
     run(app, body)
     assert read == [b"x" * 100]
@@ -528,7 +537,7 @@ def test_a_returned_file_is_fetched_checked_and_saved(tmp_path):
     folder.mkdir()
 
     async def body():
-        [download] = downloads(await client(app, seen).call_tool("export"))
+        [download] = downloads(await client(app, seen).tools.export())
         assert (download.name, download.mime_type, download.size) == (
             "report.csv",
             "text/csv",
@@ -572,7 +581,7 @@ def test_a_fetch_whose_bytes_break_what_was_declared_keeps_nothing(tmp_path):
     async def body():
         files = client(app, [])
         for _ in served:
-            [download] = downloads(await files.call_tool("export"))
+            [download] = downloads(await files.tools.export())
             with pytest.raises(FileTransferError):
                 await download.save(tmp_path, overwrite=True)
 

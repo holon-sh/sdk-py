@@ -13,6 +13,7 @@ from typing import ClassVar
 
 import httpx2
 import pytest
+from generated import generated
 from mcp import Client
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
@@ -28,7 +29,8 @@ from starlette.datastructures import Headers
 from starlette.responses import RedirectResponse, Response
 from test_events import asynchronous, request, serve, until
 
-from holon.client import Apps
+from holon.client import App as Dependency
+from holon.client import NoEvents
 from holon.context import (
     Caller,
     Principal,
@@ -43,7 +45,7 @@ PERSON = {"iss": "https://id.example", "sub": "ann", "client_id": "web"}
 PROFILE = {"email": "ann@example.com", "email_verified": True}
 REPORTER = "session/reporter"
 TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-IDENTITY = {"name": "caller", "version": "1", "requires": {"peer": {}}}
+IDENTITY = {"name": "caller", "version": "1"}
 
 
 def context(**payload):
@@ -61,14 +63,18 @@ async def served(app):
         await stop()
 
 
+def peer_app(tool, bindings=None):
+    tools = generated({"name": tool, "inputSchema": {"type": "object"}})
+    return Dependency(IDENTITY, "peer", tools, NoEvents, bindings)
+
+
 async def call(url, tool, headers):
     binding = {
         "endpoint": url,
         "http_client": lambda: httpx2.AsyncClient(headers=headers),
     }
-    result = await Apps(IDENTITY, {}, {"peer": binding}).peer.call_tool(tool)
-    assert not result.is_error, result
-    return result
+    peer = peer_app(tool, {"peer": binding})
+    await getattr(peer.tools, tool)()
 
 
 def inspector(seen):
@@ -192,7 +198,8 @@ async def test_a_peer_call_acts_for_a_named_person_or_carries_the_context_until_
             )
         await answer(scope, receive, send)
 
-    server, apps, phases, later = MCPServer("caller"), Apps(IDENTITY, {}), [], []
+    server, phases, later = MCPServer("caller"), [], []
+    ping_peer = peer_app("ping").tools.ping
 
     def phase():
         phases.append(set(received))
@@ -201,21 +208,21 @@ async def test_a_peer_call_acts_for_a_named_person_or_carries_the_context_until_
     @server.tool()
     async def relay() -> str:
         with act_as("bob"):
-            await asyncio.create_task(apps.peer.call_tool("ping"))
+            await asyncio.create_task(ping_peer())
         with act_as("bob", actor="onboarding"):
-            await apps.peer.call_tool("ping")
+            await ping_peer()
         phase()
-        await apps.peer.call_tool("ping")
+        await ping_peer()
         phase()
         bound = {"endpoint": os.environ["PEER_MCP_URL"]}
         with act_as("bob"):
-            await Apps(IDENTITY, {}, {"peer": bound}).peer.call_tool("ping")
+            await peer_app("ping", {"peer": bound}).tools.ping()
         phase()
         request = _request.get()
 
         async def afterwards():
             await until(lambda: request.ended)
-            await apps.peer.call_tool("ping")
+            await ping_peer()
 
         later.append(asyncio.create_task(afterwards()))
         return "relayed"
@@ -255,7 +262,7 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
         async with served(moved) as origin:
             monkeypatch.setenv("PEER_MCP_URL", origin + "/mcp")
             with pytest.raises(MCPError):
-                await Apps(IDENTITY, {}).peer.call_tool("ping")
+                await peer_app("ping").tools.ping()
     assert reached == []
 
 

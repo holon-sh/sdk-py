@@ -2,16 +2,13 @@ import asyncio
 
 import httpx2
 import pytest
+from generated import generated
 from mcp.server.lowlevel import Server
 
-from holon.client import Apps
+from holon.client import App, NoEvents, Own
 from holon.ext.files import File
 
-IDENTITY = {"name": "planner", "version": "1", "requires": {}}
-CONTRACTS = {
-    "approvals": {"tools": [{"name": "request", "inputSchema": {}}]},
-    "reports": {"tools": [{"name": "send_digest", "inputSchema": {}}]},
-}
+IDENTITY = {"name": "planner", "version": "1"}
 
 
 def test_prepared_calls_are_sent_as_the_wire_object():
@@ -31,19 +28,27 @@ def test_prepared_calls_are_sent_as_the_wire_object():
             transport=httpx2.ASGITransport(app=app)
         ),
     }
-    apps = Apps(IDENTITY, CONTRACTS, dict.fromkeys(CONTRACTS, binding), own="planner")
-    with pytest.raises(TypeError):
-        apps.planner.tools.plan_week()
+    bindings = {"approvals": binding}
+
+    def dependency(name, tool):
+        tools = generated({"name": tool, "inputSchema": {"type": "object"}})
+        return App(IDENTITY, name, tools, NoEvents, bindings)
+
+    approvals = dependency("approvals", "request")
+    reports = dependency("reports", "digest.send")
+    plan_week = {"name": "plan_week", "inputSchema": {"type": "object"}}
+    planner = Own("planner", generated(plan_week))
 
     async def main():
         async with app.router.lifespan_context(app):
-            await apps.approvals.tools.request(
-                calls=[apps.reports.tools.send_digest.prepare(channel="C1")],
-                then={"own": apps.planner.tools.plan_week.prepare()},
+            send = reports.Tools.digest_send
+            await approvals.tools.request(
+                calls=[reports.prepare(send, channel="C1")],
+                then={"own": planner.prepare(planner.Tools.plan_week)},
             )
             with pytest.raises(ValueError):
-                await apps.approvals.tools.request(
-                    calls=[apps.reports.tools.send_digest.prepare(body=File(b"x"))]
+                await approvals.tools.request(
+                    calls=[reports.prepare(send, body=File(b"x"))]
                 )
 
     asyncio.run(main())
@@ -52,7 +57,7 @@ def test_prepared_calls_are_sent_as_the_wire_object():
             "calls": [
                 {
                     "app": "reports",
-                    "name": "send_digest",
+                    "name": "digest.send",
                     "arguments": {"channel": "C1"},
                 }
             ],

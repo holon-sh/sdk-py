@@ -1,6 +1,6 @@
 """Files in MCP tool calls.
 
-Clients pass a :class:`File` and read returned files with :func:`downloads`. Servers accept files with
+Clients pass :func:`File` and read returned files with :func:`downloads`. Servers accept files with
 :class:`FileServer` and a :class:`Storage` such as :class:`LocalStorage`; a tool declares each file argument a
 :class:`ReceivedFile`.
 

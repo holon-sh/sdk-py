@@ -1,0 +1,230 @@
+{
+  "generate": {
+    "target": "python",
+    "identity": {
+      "name": "fixtures/caller",
+      "version": "1"
+    },
+    "requires": {
+      "orders": {
+        "name": "fixtures/orders",
+        "version": "1"
+      }
+    },
+    "contracts": {
+      "orders": {
+        "tools": [
+          {
+            "inputSchema": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "name": "counts"
+          },
+          {
+            "inputSchema": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "arguments": {
+                      "type": "string"
+                    },
+                    "class": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "options": {
+                      "type": "string"
+                    },
+                    "order-id": {
+                      "type": "string"
+                    },
+                    "self": {
+                      "type": "string"
+                    },
+                    "timeout": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "arguments": {
+                      "type": "string"
+                    },
+                    "class": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "options": {
+                      "type": "string"
+                    },
+                    "order-id": {
+                      "type": "string"
+                    },
+                    "self": {
+                      "type": "string"
+                    },
+                    "timeout": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "email": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "email"
+                  ],
+                  "type": "object"
+                }
+              ],
+              "type": "object"
+            },
+            "name": "find"
+          },
+          {
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "type": "string"
+                },
+                "class": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "limit": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "options": {
+                  "type": "string"
+                },
+                "order-id": {
+                  "type": "string"
+                },
+                "self": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "name": "get-order",
+            "outputSchema": {
+              "properties": {
+                "total": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "total"
+              ],
+              "type": "object"
+            }
+          },
+          {
+            "inputSchema": {
+              "additionalProperties": false,
+              "type": "object"
+            },
+            "name": "ping"
+          },
+          {
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "type": "string"
+                },
+                "class": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "limit": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "options": {
+                  "type": "string"
+                },
+                "order-id": {
+                  "type": "string"
+                },
+                "self": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "name": "read",
+            "outputSchema": {
+              "properties": {
+                "total": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "total"
+              ],
+              "type": "object"
+            }
+          }
+        ]
+      }
+    },
+    "app": "caller"
+  }
+}

@@ -36,10 +36,9 @@ testpaths = ["tests"]
 
 [tool.ruff]
 target-version = "py311"
-extend-exclude = ["tests/fixtures"]
 
 [dependency-groups]
-dev = ["mypy==2.4.0", "pytest==9.1.1", "ruff==0.16.8", "types-jsonschema"]
+dev = ["mypy==2.4.0", "pytest==9.1.1", "ruff==0.16.8", "types-jsonschema", "typp==0.0.1.dev1"]
 
 [tool.mypy]
 untyped_calls_exclude = ["jsonschema.validators.extend"]

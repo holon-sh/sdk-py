@@ -6,12 +6,14 @@ from importlib.metadata import version
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-artifacts = sorted(root.glob("dist/holon_sh-*.whl")) + sorted(
-    root.glob("dist/holon_sh-*.tar.gz")
-)
-if len(artifacts) != 2:
+wheels = list(root.glob("dist/holon_sh-*.whl"))
+sdists = list(root.glob("dist/holon_sh-*.tar.gz"))
+if len(wheels) != 1 or len(sdists) != 1:
     raise RuntimeError("Build exactly one wheel and one sdist before verification.")
-for artifact in artifacts:
+test_dependencies = [
+    f"--with={name}=={version(name)}" for name in ("pytest", "mypy", "typp")
+]
+for artifact in wheels + sdists:
     subprocess.run(
         [
             "uv",
@@ -23,10 +25,7 @@ for artifact in artifacts:
             sys.executable,
             "--with",
             str(artifact),
-            "--with",
-            f"pytest=={version('pytest')}",
-            "--with",
-            f"mypy=={version('mypy')}",
+            *test_dependencies,
             "python",
             "-m",
             "pytest",

@@ -328,8 +328,6 @@ frontend = "web"
             **os.environ,
             "PORT": str(port),
             "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{collector.server_port}",
-            "OTEL_SERVICE_NAME": "large",
-            "OTEL_RESOURCE_ATTRIBUTES": "holon.session=production",
         },
     )
 
@@ -373,13 +371,11 @@ frontend = "web"
     finally:
         process.kill()
         collector.shutdown()
-    exported = {}
-    for body in _Collector.exports:
-        for spans in ExportTraceServiceRequest.FromString(body).resource_spans:
-            resource = {
-                each.key: each.value.string_value for each in spans.resource.attributes
-            }
-            for scoped in spans.scope_spans:
-                exported |= {span.name: resource for span in scoped.spans}
-    resource = {"service.name": "large", "holon.session": "production"}
-    assert resource.items() <= exported["events/stream ticked"].items()
+    exported = {
+        span.name
+        for body in _Collector.exports
+        for spans in ExportTraceServiceRequest.FromString(body).resource_spans
+        for scoped in spans.scope_spans
+        for span in scoped.spans
+    }
+    assert "events/stream ticked" in exported

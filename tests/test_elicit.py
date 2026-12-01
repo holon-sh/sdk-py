@@ -3,6 +3,7 @@ from typing import Annotated
 
 import httpx2
 import pytest
+from generated import generated
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Elicit, Resolve
 from mcp.types import (
@@ -14,27 +15,13 @@ from mcp.types import (
 )
 from pydantic import BaseModel
 
-from holon.client import Apps, ToolCallError
+from holon.client import App, NoEvents, ToolCallError
 
 QUESTION = "Which size should I ship?"
 ID_ONLY = {
     "type": "object",
     "properties": {"id": {"type": "string"}},
     "required": ["id"],
-}
-CONTRACT = {
-    "tools": [
-        {
-            "name": "ship",
-            "inputSchema": ID_ONLY,
-            "outputSchema": {
-                "type": "object",
-                "properties": {"shipped": {"type": "string"}},
-                "required": ["shipped"],
-            },
-        },
-        {"name": "nag", "inputSchema": ID_ONLY},
-    ]
 }
 
 
@@ -44,6 +31,14 @@ class Choice(BaseModel):
 
 class Shipped(BaseModel):
     shipped: str
+
+
+SHIP = {
+    "name": "ship",
+    "inputSchema": ID_ONLY,
+    "outputSchema": Shipped.model_json_schema(),
+}
+NAG = {"name": "nag", "inputSchema": ID_ONLY}
 
 
 def ask_size() -> Elicit[Choice]:
@@ -73,9 +68,11 @@ def exercise(body):
         def http_client():
             return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))
 
-        apps = Apps(
-            {"name": "checkout", "version": "1", "requires": {}},
-            {"orders": CONTRACT},
+        orders = App(
+            {"name": "checkout", "version": "1"},
+            "orders",
+            generated(SHIP, NAG),
+            NoEvents,
             {
                 "orders": {
                     "endpoint": "http://127.0.0.1:8000/mcp",
@@ -84,7 +81,7 @@ def exercise(body):
             },
         )
         async with app.router.lifespan_context(app):
-            await body(apps.orders)
+            await body(orders)
 
     asyncio.run(asyncio.wait_for(run(), timeout=15))
 
@@ -97,7 +94,7 @@ def test_elicit_answers_in_place_and_the_call_returns_typed_output():
         return ElicitResult(action="accept", content={"size": "large"})
 
     async def body(orders):
-        assert await orders.tools.ship({"elicit": elicit}, id="A-1") == {
+        assert await orders.using({"elicit": elicit}).ship(id="A-1") == {
             "shipped": "large"
         }
 
@@ -111,7 +108,7 @@ def test_a_server_that_keeps_asking_stops_and_the_call_raises():
 
     async def body(orders):
         with pytest.raises(ToolCallError):
-            await orders.tools.nag({"elicit": elicit}, id="A-1")
+            await orders.using({"elicit": elicit}).nag(id="A-1")
 
     exercise(body)
 
@@ -124,7 +121,7 @@ def test_without_elicit_the_question_reaches_the_caller_who_continues():
         [key] = result.input_requests
         answer = ElicitResult(action="accept", content={"size": "small"})
         continued = await orders.call_tool(
-            "ship",
+            orders.Tools.ship,
             {"input_responses": {key: answer}, "request_state": result.request_state},
             id="A-1",
         )
@@ -139,6 +136,6 @@ def test_an_error_while_answering_reaches_the_caller_unwrapped():
 
     async def body(orders):
         with pytest.raises(LookupError):
-            await orders.tools.ship({"elicit": elicit}, id="A-1")
+            await orders.using({"elicit": elicit}).ship(id="A-1")
 
     exercise(body)

@@ -5,6 +5,7 @@ import socket
 import httpx2
 import pytest
 import uvicorn
+from generated import generated
 from mcp.server import MCPServer
 from mcp.types import (
     CLIENT_INFO_META_KEY,
@@ -13,31 +14,28 @@ from mcp.types import (
     TextContent,
 )
 
-from holon.client import Apps, ToolCallError
+from holon.client import App, NoEvents, ToolCallError
 
-CONTRACT = {
-    "tools": [
-        {
-            "name": "read",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string"},
-                    "limit": {"type": "integer", "default": 5},
-                    "name": {"type": "string"},
-                    "timeout": {"type": "integer"},
-                },
-                "required": ["id"],
-                "additionalProperties": False,
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {"total": {"type": "number"}},
-                "required": ["total"],
-            },
-        }
-    ]
+READ = {
+    "name": "read",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "limit": {"type": "integer", "default": 5},
+            "name": {"type": "string"},
+            "timeout": {"type": "integer"},
+        },
+        "required": ["id"],
+        "additionalProperties": False,
+    },
 }
+TOTAL = {
+    "type": "object",
+    "properties": {"total": {"type": "number"}},
+    "required": ["total"],
+}
+TYPED = generated({**READ, "outputSchema": TOTAL})
 
 
 def test_clients_preserve_mcp_results_and_validate(monkeypatch):
@@ -89,17 +87,23 @@ def test_clients_preserve_mcp_results_and_validate(monkeypatch):
             return client
 
         monkeypatch.delenv("MISSING_MCP_URL", raising=False)
+        monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", "http://127.0.0.1:8000/mcp")
+        monkeypatch.setenv("LEGACY_ORDERS_MCP_TOKEN", "secret")
         monkeypatch.setenv("ORDERS_MCP_TOKEN", "secret")
         binding = {"endpoint": "http://127.0.0.1:8000/mcp", "http_client": http_client}
+
+        def dependency(bindings, name="orders", tools=TYPED, caller="checkout"):
+            identity = {"name": caller, "version": "1"}
+            return App(identity, name, tools, NoEvents, bindings)
+
         bindings = {"orders": binding}
-        identity = {"name": "checkout", "version": "1", "requires": {"orders": {}}}
-        apps = Apps(identity, {"orders": CONTRACT}, bindings)
-        other = Apps({**identity, "name": "other"}, {"orders": CONTRACT}, bindings)
+        orders = dependency(bindings)
+        other = dependency(bindings, caller="other")
         async with app.router.lifespan_context(app):
             await asyncio.gather(
-                apps.orders.tools.read(id="good"),
-                other.orders.call_tool(
-                    "read",
+                orders.tools.read(id="good"),
+                other.call_tool(
+                    other.Tools.read,
                     {
                         "timeout": 5,
                         "meta": {"trace": "control"},
@@ -130,51 +134,38 @@ def test_clients_preserve_mcp_results_and_validate(monkeypatch):
             ]
             assert set(callers) == {"checkout", "other"}
             for value in ["error", "input"]:
-                raw = await apps.orders.call_tool("read", id=value)
+                raw = await orders.call_tool(orders.Tools.read, id=value)
                 with pytest.raises(ToolCallError) as error:
-                    await apps.orders.tools.read(id=value)
+                    await orders.tools.read(id=value)
                 assert type(error.value.result) is type(raw)
                 assert error.value.result.meta["preserved"] is True
                 if value == "error":
                     assert error.value.result == raw
             for value in ["bad", "empty"]:
                 with pytest.raises(ValueError):
-                    await apps.orders.tools.read(id=value)
-            undeclared = {**identity, "requires": {"orders": {}, "missing": {}}}
-            untyped = Apps(undeclared, {}, bindings)
-            raw = await untyped.orders.call_tool("read", id="good")
-            assert raw.structured_content == {"total": 5}
-            tool = {
-                k: v for k, v in CONTRACT["tools"][0].items() if k != "outputSchema"
-            }
-            plain = Apps(identity, {"orders": {"tools": [tool]}}, bindings)
-            assert (await plain.orders.tools.read(id="good")).content[0].text == "Order"
-            with pytest.raises(RuntimeError):
-                await Apps(undeclared, {}).missing.call_tool("read")
-            script = {**identity, "requires": {}}
-            with pytest.raises(ValueError):
-                Apps(script, {"orders": CONTRACT}, {"missing": binding})
-            bound = Apps(script, {"orders": CONTRACT}, bindings)
-            assert await bound.orders.tools.read(id="good") == {"total": 5}
-            with pytest.raises(ValueError):
-                await Apps(script, {"orders": CONTRACT}).orders.tools.read(id="good")
+                    await orders.tools.read(id=value)
+            plain = dependency(bindings, tools=generated(READ))
+            assert (await plain.tools.read(id="good")).content[0].text == "Order"
+            for given, name in [(None, "missing"), (bindings, "legacy-orders")]:
+                with pytest.raises(RuntimeError):
+                    await dependency(given, name=name).tools.read(id="good")
             assert set(headers) == {b"Bearer external"}
             sock = socket.create_server(("127.0.0.1", 0))
             monkeypatch.setenv(
-                "ORDERS_MCP_URL", f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+                "LEGACY_ORDERS_MCP_URL", f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
             )
             http = uvicorn.Server(
                 uvicorn.Config(listen, lifespan="off", log_level="warning")
             )
             serving = asyncio.create_task(http.serve(sockets=[sock]))
-            apps = Apps(identity, {"orders": CONTRACT})
+            orders = dependency(None, name="legacy-orders")
             try:
                 headers.clear()
-                assert await apps.orders.tools.read(id="good") == {"total": 5}
+                assert await orders.tools.read(id="good") == {"total": 5}
                 assert set(headers) == {b"Bearer secret"}
-                monkeypatch.delenv("ORDERS_MCP_TOKEN")
+                monkeypatch.delenv("LEGACY_ORDERS_MCP_TOKEN")
                 headers.clear()
-                await apps.orders.tools.read(id="good")
+                await orders.tools.read(id="good")
                 assert set(headers) == {None}
             finally:
                 http.should_exit = True

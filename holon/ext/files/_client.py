@@ -13,25 +13,27 @@ import re
 import secrets
 import socket
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 from uuid import uuid4
 
 import anyio
 import httpx2
 from mcp import Client
 from mcp.client.extension import advertise
-from mcp.types import CallToolResult, DiscoverResult, PaginatedRequestParams
+from mcp.types import CallToolResult, DiscoverResult
+from typing_extensions import TypeVar
 
 from holon.ext.files._wire import (
     DOWNLOAD,
     EXTENSION,
     MEDIA_TYPE,
     UPLOAD,
+    Digest,
     DownloadTarget,
     Rejected,
     UploadRequiredResult,
@@ -45,6 +47,9 @@ from holon.ext.files._wire import (
     walk_files,
     writing,
 )
+
+if TYPE_CHECKING:
+    from holon.client import Binding
 
 FILES = advertise(EXTENSION, {"upload": {}, "download": {}})
 _CHUNK = 1 << 16
@@ -61,27 +66,46 @@ class OutcomeUnknownError(RuntimeError):
     """The call failed after its files were sent, so the tool may have run."""
 
 
-class File:
-    """A file argument.
+class _Required(TypedDict):
+    id: str
+    mimeType: str
+    size: int
+
+
+class _FileInput(_Required):
+    name: NotRequired[str]
+    data: NotRequired[str]
+    digest: NotRequired[Digest]
+
+
+Input = TypeVar("Input", bound=_Required, default=_FileInput)
+
+
+def File(
+    source: str | os.PathLike[str] | bytes,
+    *,
+    name: str | None = None,
+    mime_type: str | None = None,
+) -> Input | Any:
+    """A file argument, typed as the tool's input schema declares it.
 
     Args:
         source: A local path, or the file's bytes.
         name: Name sent to the server. Defaults to the path's base name.
         mime_type: Media type. Guessed from ``name`` by default.
     """
+    if name is None and not isinstance(source, bytes):
+        name = Path(source).name
+    return _File(source, name, media_type(name, mime_type))
 
+
+class _File:
     def __init__(
-        self,
-        source: str | os.PathLike[str] | bytes,
-        *,
-        name: str | None = None,
-        mime_type: str | None = None,
+        self, source: str | os.PathLike[str] | bytes, name: str | None, mime_type: str
     ) -> None:
         self._source = source
-        if name is None and not isinstance(source, bytes):
-            name = Path(source).name
         self.name = name
-        self.mime_type = media_type(name, mime_type)
+        self.mime_type = mime_type
 
     def __repr__(self) -> str:
         return f"File({self.name!r}, mime_type={self.mime_type!r})"
@@ -141,26 +165,27 @@ def _loopback(host: str) -> bool:
 class Transfers:
     endpoint: httpx2.URL
     http_client: Callable[[], httpx2.AsyncClient]
+    origins: set[tuple[str, str, int]] | None
 
-    def __init__(self, label: str, file_origins: Sequence[str] | None) -> None:
+    def __init__(self, label: str) -> None:
         self.label = label
+        self.authorization: str | None = None
+        self.owed: dict[str, tuple[_File, dict[str, Any]]] = {}
+        self.uploaded = False
+
+    def bind(
+        self,
+        binding: Binding,
+        http: httpx2.AsyncClient,
+    ) -> None:
+        self.endpoint = httpx2.URL(binding["endpoint"])
+        self.http_client = binding["http_client"]
+        file_origins = binding.get("file_origins")
         self.origins = (
             None
             if file_origins is None
             else {_origin(httpx2.URL(origin)) for origin in file_origins}
         )
-        self.authorization: str | None = None
-        self.owed: dict[str, tuple[File, dict[str, Any]]] = {}
-        self.uploaded = False
-
-    def bind(
-        self,
-        endpoint: str,
-        http_client: Callable[[], httpx2.AsyncClient],
-        http: httpx2.AsyncClient,
-    ) -> None:
-        self.endpoint = httpx2.URL(endpoint)
-        self.http_client = http_client
 
         async def capture(request: httpx2.Request) -> None:
             if request.url == self.endpoint:
@@ -266,22 +291,13 @@ class Transfers:
     async def prepare(
         self,
         client: Client,
-        name: str,
-        schema: Mapping[str, Any] | None,
+        schema: Mapping[str, Any],
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
-        cursor = None
-        while schema is None:  # An untyped dependency: the schema it lists.
-            page = await client.session.list_tools(
-                params=PaginatedRequestParams(cursor=cursor)
-            )
-            schema = next((t.input_schema for t in page.tools if t.name == name), None)
-            if schema is None and (cursor := page.next_cursor) is None:
-                schema = {}
-        sent: list[tuple[File, dict[str, Any], Mapping[str, Any]]] = []
+        sent: list[tuple[_File, dict[str, Any], Mapping[str, Any]]] = []
 
         def place(value: Any, marked: Mapping[str, Any]) -> Any:
-            if not isinstance(value, File):
+            if not isinstance(value, _File):
                 return None
             entry = {"id": uuid4().hex, "mimeType": value.mime_type}
             if value.name is not None:
@@ -363,7 +379,7 @@ class Transfers:
         return state
 
     async def _transfer(
-        self, target: UploadTarget, file: File, entry: dict[str, Any]
+        self, target: UploadTarget, file: _File, entry: dict[str, Any]
     ) -> None:
         method = target.get("method", "PUT")
         deadline = expires_at(target)
@@ -395,7 +411,7 @@ class Transfers:
 
 
 def _body(
-    target: UploadTarget, file: File, entry: Mapping[str, Any]
+    target: UploadTarget, file: _File, entry: Mapping[str, Any]
 ) -> tuple[dict[str, str], AsyncIterator[bytes]]:
     size: int = entry["size"]
     headers = dict(target.get("headers", {}))
@@ -429,7 +445,7 @@ def _body(
 def holds_file(value: Any) -> bool:
     if isinstance(value, dict):
         value = list(value.values())
-    return isinstance(value, File) or (
+    return isinstance(value, _File) or (
         isinstance(value, list | tuple) and any(map(holds_file, value))
     )
 

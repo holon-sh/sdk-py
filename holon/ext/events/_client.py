@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -20,10 +20,11 @@ from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 from mcp.types import INVALID_PARAMS, ErrorData, JSONRPCNotification, Request
 from pydantic import BaseModel, ConfigDict
 
+from holon._generated import Arguments, Listed, Method, named, validate
 from holon.ext.events._wire import FORBIDDEN, NOT_FOUND, UNSUPPORTED, D, Delivery, Event
 
 if TYPE_CHECKING:
-    from holon.client import _App
+    from holon.client import App
 
 _TIMEOUT = 30.0
 # Twice the longest heartbeat interval: https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md#lifecycle
@@ -125,16 +126,11 @@ class NoCompatibleDeliveryMode(Exception):
     """The app offers no delivery mode this subscription can use."""
 
 
-class AppEvents:
+class AppEvents(Generic[Listed]):
     """An app's events, as ``app.ext.events``."""
 
-    def __init__(self, app: _App, contract: dict[str, Any] | None) -> None:
+    def __init__(self, app: App[Any, Listed]) -> None:
         self._app = app
-        self._payloads: dict[str, dict[str, Any]] = {
-            event["name"]: event["payloadSchema"]
-            for event in (contract or {}).get("events", [])
-            if "payloadSchema" in event
-        }
 
     async def list(self) -> list[dict[str, Any]]:
         """The event types the app offers."""
@@ -146,20 +142,18 @@ class AppEvents:
 
     def subscribe(
         self,
-        name: str,
-        arguments: Mapping[str, Any] | None = None,
+        event: Method[Listed, Arguments, D],
         /,
         *,
         cursor: str | None = None,
         max_age: float | None = None,
         delivery: Delivery | None = None,
         on_gap: Callable[[], object] | None = None,
-    ) -> Subscription[Any]:
+    ) -> Callable[Arguments, Subscription[D]]:
         """Subscribe to an event type.
 
         Args:
-            name: The event type.
-            arguments: The subscription's arguments.
+            event: The event type, as ``Events.<event>``.
             cursor: Where to resume from. Defaults to now.
             max_age: Seconds; older events are not replayed.
             delivery: ``"push"`` or ``"poll"``, which the app refuses when it does not offer it.
@@ -167,11 +161,19 @@ class AppEvents:
             on_gap: Called when events were skipped.
 
         Returns:
-            A :class:`Subscription` to enter with ``async with`` and iterate.
+            A function that takes the subscription's arguments and returns a :class:`Subscription` to enter
+            with ``async with`` and iterate.
         """
-        return Subscription(
-            self, name, dict(arguments or {}), cursor, max_age, delivery, on_gap
-        )
+
+        def subscribe(
+            *args: Arguments.args, **kwargs: Arguments.kwargs
+        ) -> Subscription[D]:
+            name, arguments = named(self._app.Events, event, *args, **kwargs)
+            return Subscription(
+                self._app, name, arguments, cursor, max_age, delivery, on_gap
+            )
+
+        return subscribe
 
 
 @dataclass(frozen=True)
@@ -192,13 +194,13 @@ class Subscription(Generic[D]):
     iterated.
 
     Example:
-        ``async with app.ext.events.subscribe("board.changed", {"board": "b1"}) as events:``
+        ``async with app.ext.events.subscribe(app.Events.board_changed)(board="b1") as events:``
         ``    async for event in events: ...``
     """
 
     def __init__(
         self,
-        events: AppEvents,
+        app: App[Any, Any],
         name: str,
         arguments: dict[str, Any],
         cursor: str | None,
@@ -208,9 +210,8 @@ class Subscription(Generic[D]):
     ) -> None:
         self.cursor = cursor
         self.delivery = delivery
-        self._app = events._app
+        self._app = app
         self._name = name
-        self._payload = events._payloads.get(name)
         self._request: dict[str, Any] = {"name": name, "arguments": arguments}
         if max_age is not None:
             self._request["maxAgeMs"] = round(max_age * 1000)
@@ -346,13 +347,8 @@ class Subscription(Generic[D]):
             if len(self._seen) > 1024:
                 del self._seen[next(iter(self._seen))]
         data = occurrence.get("data")
-        if self._payload is not None:
-            self._app._validate(
-                "events/" + self._name,
-                self._payload,
-                data,
-                f"data of {self._app._name} {self._name}",
-            )
+        label = f"data of {self._app._name} {self._name}"
+        validate(self._app.Events, self._name, data, label)
         # Drop the stream's routing key from the event's `_meta`.
         meta = {
             key: value

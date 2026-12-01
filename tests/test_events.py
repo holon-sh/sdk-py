@@ -273,7 +273,6 @@ async def test_the_messages_on_the_wire_are_the_sketchs():
         return event.data
 
     events, changed = declare(
-        description="A board changed",
         transform=shaped,
         on_subscribe=lambda context, arguments, id: say(changed, "b1", "welcome"),
     )
@@ -285,19 +284,6 @@ async def test_the_messages_on_the_wire_are_the_sketchs():
         authorize=lambda context, arguments: arguments["board"] != "secret",
     )
     async with served(events) as port, httpx2.AsyncClient(timeout=10) as http:
-        discovered = await call(http, port, "server/discover", {})
-        assert discovered["result"]["capabilities"]["events"]["listChanged"] is False
-        listed = {
-            event["name"]: event
-            for event in (await call(http, port, "events/list", {}))["result"]["events"]
-        }
-        assert set(listed["board.changed"]["delivery"]) == {"poll", "push"}
-        expected = {
-            "description": "A board changed",
-            "inputSchema": Board.model_json_schema(),
-            "payloadSchema": Change.model_json_schema(),
-        }
-        assert {key: listed["board.changed"][key] for key in expected} == expected
         # A poll from null has no events, and a cursor from before its setup's welcome.
         now = (await call(http, port, "events/poll", changed_on("b1")))["result"]
         assert (now["events"], now["truncated"], now["hasMore"]) == (

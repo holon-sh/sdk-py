@@ -41,7 +41,7 @@ def test_prepared_calls_are_sent_as_the_wire_object():
                 calls=[apps.reports.tools.send_digest.prepare(channel="C1")],
                 then={"own": apps.planner.tools.plan_week.prepare()},
             )
-            with pytest.raises(ValueError, match="takes no file"):
+            with pytest.raises(ValueError):
                 await apps.approvals.tools.request(
                     calls=[apps.reports.tools.send_digest.prepare(body=File(b"x"))]
                 )

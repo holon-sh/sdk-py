@@ -11,7 +11,7 @@ sdists = list(root.glob("dist/holon_sh-*.tar.gz"))
 if len(wheels) != 1 or len(sdists) != 1:
     raise RuntimeError("Build exactly one wheel and one sdist before verification.")
 test_dependencies = [
-    f"--with={name}=={version(name)}" for name in ("pytest", "mypy", "wasmtime")
+    f"--with={name}=={version(name)}" for name in ("pytest", "mypy", "typp")
 ]
 for artifact in wheels + sdists:
     subprocess.run(

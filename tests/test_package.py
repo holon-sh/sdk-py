@@ -1,37 +1,19 @@
 """Consumer contracts at the generated namespace boundary."""
 
-import hashlib
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-from typ import MODULE, SHA256, VERSION
-from wasmtime import Engine, ExitTrap, Linker, Module, Store, WasiConfig
+from typp import Answered, run
 
 
 def generate(apps: Path) -> None:
-    module = MODULE.read_bytes() if MODULE.is_file() else b""
-    if hashlib.sha256(module).hexdigest() != SHA256:
-        pytest.fail(f"{MODULE} is not typ {VERSION}: run uv run python tests/typ.py")
-    engine = Engine()
-    answer = bytearray()
-    wasi = WasiConfig()
-    wasi.stdin_file = Path(__file__).with_name("caller.json")
-    wasi.stdout_custom = answer.extend
-    store = Store(engine)
-    store.set_wasi(wasi)
-    linker = Linker(engine)
-    linker.define_wasi()
-    instance = linker.instantiate(store, Module(engine, module))
-    try:
-        instance.exports(store)["_start"](store)
-    except ExitTrap as stopped:
-        pytest.fail(f"typ exited {stopped.code}: {answer.decode()}")
+    outcome = run(Path(__file__).with_name("caller.json").read_text())
+    assert isinstance(outcome, Answered), outcome
     apps.mkdir(parents=True)
-    for name, text in json.loads(answer).items():
+    for name, text in json.loads(outcome.answer).items():
         (apps / name).write_text(text)
 
 

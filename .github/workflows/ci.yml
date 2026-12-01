@@ -17,7 +17,6 @@ jobs:
         with:
           python-version: "3.11"
       - run: uv sync
-      - run: uv run --no-sync python tests/typ.py
       - run: uv run --no-sync pytest
       - run: uv run --no-sync mypy --strict -p holon
       - run: uv build

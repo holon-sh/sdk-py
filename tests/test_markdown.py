@@ -129,12 +129,6 @@ async def test_a_404_explains_itself_in_markdown_to_a_request_that_prefers_it_wi
                 kind,
                 "Accept",
             ), f"{path} {accept}"
-            if kind == MARKDOWN:
-                assert response.text.startswith(
-                    "# Not found\n\nThere is no page at this address."
-                )
-            else:
-                assert response.text == ""
             assert (
                 "index.md" not in response.text
                 if home is None

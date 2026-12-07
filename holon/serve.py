@@ -246,7 +246,7 @@ def _page(directory: Path | None, scope: Scope) -> Response:
             own = _file(directory, _twin(path, index))
             if own and not own[1]:
                 return FileResponse(own[0], media_type=MARKDOWN_TYPE, headers=headers)
-            return _markdown_response(markdown(_read(name)), vary=True)
+            return _markdown_response(markdown(_read(name)), headers=headers)
         reference = "./" + _twin(raw.rsplit("/", 1)[-1], index)
         headers["link"] = f'<{reference}>; rel="alternate"; type="{MARKDOWN_TYPE}"'
     return FileResponse(name, media_type=kind, headers=headers)
@@ -262,8 +262,7 @@ def _type(name: Path) -> str:
     return mimetypes.guess_type(name)[0] or "application/octet-stream"
 
 
-def _markdown_response(body: str, *, status: int = 200, vary: bool = False) -> Response:
-    headers = {**_NOSNIFF, "vary": "Accept"} if vary else _NOSNIFF
+def _markdown_response(body: str, *, status: int = 200, headers: dict[str, str] = _NOSNIFF) -> Response:
     return Response(body, status_code=status, media_type=MARKDOWN_TYPE, headers=headers)
 
 
@@ -311,7 +310,7 @@ def _missing(directory: Path | None, raw: str, accept: str) -> Response:
     target = up + _INDEX_MD
     following = f"\n\nThe home page is at [{target}]({target})." if home else ""
     body = f"# Not found\n\nThere is no page at this address.{following}\n"
-    return _markdown_response(body, status=404, vary=True)
+    return _markdown_response(body, status=404, headers={**_NOSNIFF, "vary": "Accept"})
 
 
 if __name__ == "__main__":

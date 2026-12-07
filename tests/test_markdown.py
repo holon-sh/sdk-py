@@ -59,8 +59,9 @@ async def test_a_request_gets_a_pages_markdown_when_its_accept_prefers_markdown_
                 response.status_code,
                 response.headers["content-type"],
                 response.headers["vary"],
+                response.headers["x-content-type-options"],
                 response.text,
-            ) == (200, kind, "Accept", body), accept
+            ) == (200, kind, "Accept", "nosniff", body), accept
 
 
 @asynchronous
@@ -92,10 +93,14 @@ async def test_an_html_page_links_to_its_markdown_twin_which_a_md_path_serves_an
             assert (
                 response.status_code,
                 response.headers["content-type"],
+                response.headers.get("vary"),
+                response.headers["x-content-type-options"],
                 response.text,
             ) == (
                 200,
                 MARKDOWN,
+                None,
+                "nosniff",
                 markdown,
             ), page
         response = await http.get("/guide/", headers={"accept": "text/markdown"})
@@ -125,10 +130,12 @@ async def test_a_404_explains_itself_in_markdown_to_a_request_that_prefers_it_wi
                 response.status_code,
                 response.headers.get("content-type"),
                 response.headers["vary"],
+                response.headers.get("x-content-type-options"),
             ) == (
                 404,
                 kind,
                 "Accept",
+                "nosniff" if kind == MARKDOWN else None,
             ), f"{path} {accept}"
             assert (
                 "index.md" not in response.text

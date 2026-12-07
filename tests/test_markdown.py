@@ -20,9 +20,19 @@ async def site(root: Path, files: dict[str, str]):
 
 @asynchronous
 async def test_a_pages_markdown_is_what_its_main_element_shows_a_reader(tmp_path):
-    page = '<nav>Menu</nav><main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><script>run()</script></main>'
-    async with site(tmp_path / "web", {"index.html": page}) as http:
+    page = (
+        "<nav>Menu</nav><main hidden>Loading</main>"
+        '<main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><script>run()</script></main>'
+    )
+    files = {
+        "index.html": page,
+        "body.html": "<html><head><title>Tab</title></head><body><h1>Body</h1></body></html>",
+        "implicit.html": "<html><head><title>Tab</title></head><h1>Body</h1></html>",
+    }
+    async with site(tmp_path / "web", files) as http:
         assert (await http.get("/index.md")).text == "# Home\n"
+        assert (await http.get("/body.html.md")).text == "# Body\n"
+        assert (await http.get("/implicit.html.md")).text == "# Body\n"
 
 
 @asynchronous
@@ -64,14 +74,13 @@ async def test_an_html_page_links_to_its_markdown_twin_which_a_md_path_serves_an
         "guide/index.html": "<h1>Guide</h1>",
         "guide/index.md": "# Written\n",
     }
-    authored = "text/markdown; charset=utf-8"
     async with site(tmp_path / "web", files) as http:
-        for page, reference, kind, markdown in [
-            ("/", "./index.md", MARKDOWN, "# Home\n"),
-            ("/docs", "./docs/index.md", MARKDOWN, "# Docs\n"),
-            ("/docs/", "./index.md", MARKDOWN, "# Docs\n"),
-            ("/about.html", "./about.html.md", MARKDOWN, "# About\n"),
-            ("/guide/", "./index.md", authored, "# Written\n"),
+        for page, reference, markdown in [
+            ("/", "./index.md", "# Home\n"),
+            ("/docs", "./docs/index.md", "# Docs\n"),
+            ("/docs/", "./index.md", "# Docs\n"),
+            ("/about.html", "./about.html.md", "# About\n"),
+            ("/guide/", "./index.md", "# Written\n"),
         ]:
             html = await http.get(page, headers={"accept": "text/html"})
             alternate = html.links["alternate"]
@@ -86,12 +95,12 @@ async def test_an_html_page_links_to_its_markdown_twin_which_a_md_path_serves_an
                 response.text,
             ) == (
                 200,
-                kind,
+                MARKDOWN,
                 markdown,
             ), page
         response = await http.get("/guide/", headers={"accept": "text/markdown"})
         assert (response.headers["content-type"], response.text) == (
-            authored,
+            MARKDOWN,
             "# Written\n",
         )
         assert (await http.get("/docs.md")).status_code == 404

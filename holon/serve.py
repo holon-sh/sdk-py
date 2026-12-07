@@ -248,7 +248,7 @@ def _page(directory: Path | None, scope: Scope) -> Response:
                 return FileResponse(own[0], media_type=MARKDOWN_TYPE, headers=headers)
             return _markdown_response(markdown(_read(name)), vary=True)
         reference = "./" + _twin(raw.rsplit("/", 1)[-1], index)
-        headers["link"] = f'<{reference}>; rel="alternate"; type="text/markdown"'
+        headers["link"] = f'<{reference}>; rel="alternate"; type="{MARKDOWN_TYPE}"'
     return FileResponse(name, media_type=kind, headers=headers)
 
 
@@ -258,7 +258,7 @@ def _type(name: Path) -> str:
     .. _RFC 7763 §2: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
     """
     if name.suffix == ".md":
-        return "text/markdown"
+        return MARKDOWN_TYPE
     return mimetypes.guess_type(name)[0] or "application/octet-stream"
 
 

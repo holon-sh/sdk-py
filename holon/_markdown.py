@@ -7,14 +7,10 @@ import re
 from bs4 import BeautifulSoup
 from markdownify import MarkdownConverter
 
-MARKDOWN_TYPE = "text/markdown; charset=utf-8"
-"""Markdown's media type with the charset that `RFC 7763 §2`_ requires.
-
-.. _RFC 7763 §2: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
-"""
+MARKDOWN_TYPE = "text/markdown"
 
 _QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
-_UNSHOWN = "script, style, template, noscript, [hidden], [aria-hidden=true]"
+_UNSHOWN = "head, script, style, template, noscript, [hidden], [aria-hidden=true]"
 
 
 def prefers_markdown(accept: str) -> bool:
@@ -34,10 +30,10 @@ def prefers_markdown(accept: str) -> bool:
             qualities.setdefault(kind, float(q))
 
     wildcard = qualities.get("text/*", qualities.get("*/*", 0))
-    markdown = qualities.get("text/markdown", wildcard)
+    markdown = qualities.get(MARKDOWN_TYPE, wildcard)
     html = qualities.get("text/html", wildcard)
     return markdown > 0 and (
-        markdown > html or (markdown == html and "text/markdown" in qualities)
+        markdown > html or (markdown == html and MARKDOWN_TYPE in qualities)
     )
 
 

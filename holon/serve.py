@@ -7,6 +7,7 @@ import base64
 import importlib
 import mimetypes
 import os
+import posixpath
 import re
 import socket
 import sys
@@ -45,10 +46,12 @@ _MCP = re.compile(
 )
 _CONTEXT = re.compile(r"[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+")
 _CALLER = re.compile(r"([^/]+)/([^/]+)")
+_NOSNIFF = {"x-content-type-options": "nosniff"}
+_INDEX_MD = "index.md"
 _MALFORMED = PlainTextResponse(
     "Malformed Holon context\n",
     status_code=400,
-    headers={"x-content-type-options": "nosniff"},
+    headers=_NOSNIFF,
 )
 
 
@@ -232,36 +235,19 @@ def _page(directory: Path | None, scope: Scope) -> Response:
         source = _twinned(directory, path) if path.endswith(".md") else None
         if source is None:
             return _missing(directory, raw, accept)
-        return Response(
-            markdown(_read(source)),
-            headers={"content-type": CONVERTED_TYPE, **_NOSNIFF},
-        )
+        return _markdown_response(markdown(_read(source)))
     name, index = found
     kind = _type(name)
     headers = dict(_NOSNIFF)
     if kind == "text/html":
-        # A page names its Markdown twin in a Link (RFC 8288 §3), and Vary says that Accept chooses between them
-        # (RFC 9110 §12.5.5).
-        last = raw[raw.rfind("/") + 1 :]
-        reference = (
-            (f"{last}/index.md" if last else "index.md") if index else f"{last}.md"
-        )
-        headers |= {
-            "vary": "Accept",
-            "link": f'<{reference}>; rel="alternate"; type="text/markdown"',
-        }
+        headers["vary"] = "Accept"
         if prefers_markdown(accept):
-            own = _file(
-                directory,
-                (path if path.endswith("/") else path + "/") + "index.md"
-                if index
-                else path + ".md",
-            )
-            body = own[0].read_bytes() if own else markdown(_read(name)).encode()
-            own_type = MARKDOWN_TYPE if own else CONVERTED_TYPE
-            return Response(
-                body, headers={"content-type": own_type, **_NOSNIFF, "vary": "Accept"}
-            )
+            own = _file(directory, _twin(path, index))
+            if own and not own[1]:
+                return FileResponse(own[0], media_type=MARKDOWN_TYPE, headers=headers)
+            return _markdown_response(markdown(_read(name)), vary=True)
+        reference = _twin(raw.rsplit("/", 1)[-1], index)
+        headers["link"] = f'<{reference}>; rel="alternate"; type="text/markdown"'
     return FileResponse(name, media_type=kind, headers=headers)
 
 
@@ -275,11 +261,15 @@ def _type(name: Path) -> str:
     return mimetypes.guess_type(name)[0] or "application/octet-stream"
 
 
-_NOSNIFF = {"x-content-type-options": "nosniff"}
+def _markdown_response(body: str, *, status: int = 200, vary: bool = False) -> Response:
+    headers = {**_NOSNIFF, "vary": "Accept"} if vary else _NOSNIFF
+    return Response(
+        body, status_code=status, media_type=CONVERTED_TYPE, headers=headers
+    )
 
 
 def _read(name: Path) -> str:
-    return name.read_bytes().decode("utf-8", errors="replace")
+    return name.read_text(encoding="utf-8", errors="replace")
 
 
 def _file(directory: Path, path: str) -> tuple[Path, bool] | None:
@@ -298,10 +288,13 @@ def _file(directory: Path, path: str) -> tuple[Path, bool] | None:
     return None
 
 
+def _twin(path: str, index: bool) -> str:
+    return posixpath.join(path, _INDEX_MD) if index else f"{path}.md"
+
+
 def _twinned(directory: Path, path: str) -> Path | None:
-    base = path.removesuffix(".md")
-    index = base.endswith("/index")
-    source = _file(directory, base.removesuffix("index") if index else base)
+    index = path.endswith(f"/{_INDEX_MD}")
+    source = _file(directory, path.removesuffix(_INDEX_MD if index else ".md"))
     if source is None or source[1] != index or _type(source[0]) != "text/html":
         return None
     return source[0]
@@ -316,13 +309,10 @@ def _missing(directory: Path | None, raw: str, accept: str) -> Response:
         return Response(status_code=404, headers={"vary": "Accept"})
     up = "../" * (raw.count("/") - 1) or "./"
     home = directory is not None and _file(directory, "/") is not None
-    following = f"\n\nThe home page is at [{up}index.md]({up}index.md)." if home else ""
+    target = up + _INDEX_MD
+    following = f"\n\nThe home page is at [{target}]({target})." if home else ""
     body = f"# Not found\n\nThere is no page at this address.{following}\n"
-    return Response(
-        body,
-        status_code=404,
-        headers={"content-type": CONVERTED_TYPE, **_NOSNIFF, "vary": "Accept"},
-    )
+    return _markdown_response(body, status=404, vary=True)
 
 
 if __name__ == "__main__":

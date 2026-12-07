@@ -56,13 +56,13 @@
   },
   {
     "rule": "A table is a GFM table as wide as its widest row, with pipes in code escaped",
-    "html": "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td><code>x|y</code></td></tr></tbody></table>",
-    "markdown": "| A | B |\n| --- | --- |\n| `x\\|y` |  |\n"
+    "html": "<table><thead><tr><th>A</th></tr></thead><tbody><tr><td><code>x|y</code></td></tr><tr><td>B</td><td>C</td></tr></tbody></table>",
+    "markdown": "| A |  |\n| --- | --- |\n| `x\\|y` |  |\n| B | C |\n"
   },
   {
     "rule": "A break is a hard line break, and a rule a thematic break",
-    "html": "<p>a<br>b</p><hr>",
-    "markdown": "a\\\nb\n\n***\n"
+    "html": "<p>a<br>b<br>- c</p><hr>",
+    "markdown": "a\\\nb\\\n\\- c\n\n***\n"
   },
   {
     "rule": "What is not rendered, or is a script, style or form field, is left out",

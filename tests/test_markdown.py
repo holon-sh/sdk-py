@@ -2,11 +2,8 @@ import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import httpx2
-from mcp.server import MCPServer
 from test_events import asynchronous
-
-from holon.serve import App, _asgi
+from test_serve import frontend_client
 
 MARKDOWN = "text/markdown; charset=utf-8; variant=GFM"
 HTML = "text/html; charset=utf-8"
@@ -18,25 +15,8 @@ async def site(root: Path, files: dict[str, str]):
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text)
-    app = _asgi(App(MCPServer("site"), root))
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url="http://app"
-    ) as http:
-
-        async def get(path: str, accept: str | None = None):
-            response = await http.get(
-                path, headers={} if accept is None else {"accept": accept}
-            )
-            header = response.headers.get
-            return {
-                "status": response.status_code,
-                "type": header("content-type"),
-                "vary": header("vary"),
-                "link": header("link"),
-                "body": response.text,
-            }
-
-        yield get
+    async with frontend_client(root) as http:
+        yield http
 
 
 @asynchronous
@@ -46,9 +26,9 @@ async def test_a_page_converts_to_markdown_by_the_same_rules_in_every_holon_sdk(
     cases = json.loads((Path(__file__).parent / "fixtures/markdown.json").read_text())
     async with site(
         tmp_path / "web", {f"{at}.html": case["html"] for at, case in enumerate(cases)}
-    ) as get:
+    ) as http:
         for at, case in enumerate(cases):
-            assert (await get(f"/{at}.html.md"))["body"] == case["markdown"], case[
+            assert (await http.get(f"/{at}.html.md")).text == case["markdown"], case[
                 "rule"
             ]
 
@@ -57,16 +37,28 @@ async def test_a_page_converts_to_markdown_by_the_same_rules_in_every_holon_sdk(
 async def test_a_request_gets_a_pages_markdown_when_its_accept_prefers_markdown_to_html(
     tmp_path,
 ):
-    async with site(tmp_path / "web", {"index.html": "<h1>Home</h1>"}) as get:
+    files = {"index.html": "<h1>Home</h1>", "index.md/index.html": "<h1>Other</h1>"}
+    async with site(tmp_path / "web", files) as http:
         for accept, kind in [
             ("text/markdown", MARKDOWN),
             ("*/*", HTML),
             ("text/html, text/markdown", MARKDOWN),
             ("text/html, text/markdown;q=0.5", HTML),
             ("text/markdown;q=0", HTML),
+            ("text/*;q=0.9, text/markdown;q=0.2", HTML),
+            (
+                "text/html, text/markdown;q=invalid, text/markdown, text/markdown;q=0",
+                MARKDOWN,
+            ),
         ]:
-            response = await get("/", accept)
-            assert (response["type"], response["vary"]) == (kind, "Accept"), accept
+            response = await http.get("/", headers={"accept": accept})
+            body = "# Home\n" if kind == MARKDOWN else "<h1>Home</h1>"
+            assert (
+                response.status_code,
+                response.headers["content-type"],
+                response.headers["vary"],
+                response.text,
+            ) == (200, kind, "Accept", body), accept
 
 
 @asynchronous
@@ -79,34 +71,38 @@ async def test_an_html_page_links_to_its_markdown_twin_which_a_md_path_serves_an
         "about.html": "<h1>About</h1>",
         "guide/index.html": "<h1>Guide</h1>",
         "guide/index.md": "# Written\n",
-        "data.txt": "text",
     }
-    async with site(tmp_path / "web", files) as get:
-        for page, reference, twin, markdown in [
-            ("/", "<index.md>", "/index.md", "# Home\n"),
-            ("/docs", "<docs/index.md>", "/docs/index.md", "# Docs\n"),
-            ("/about.html", "<about.html.md>", "/about.html.md", "# About\n"),
+    authored = "text/markdown; charset=utf-8"
+    async with site(tmp_path / "web", files) as http:
+        for page, reference, kind, markdown in [
+            ("/", "index.md", MARKDOWN, "# Home\n"),
+            ("/docs", "docs/index.md", MARKDOWN, "# Docs\n"),
+            ("/docs/", "index.md", MARKDOWN, "# Docs\n"),
+            ("/about.html", "about.html.md", MARKDOWN, "# About\n"),
+            ("/guide/", "index.md", authored, "# Written\n"),
         ]:
-            assert (await get(page, "text/html"))[
-                "link"
-            ] == f'{reference}; rel="alternate"; type="text/markdown"', page
-            response = await get(twin)
-            assert (response["status"], response["type"], response["body"]) == (
+            html = await http.get(page, headers={"accept": "text/html"})
+            alternate = html.links["alternate"]
+            assert (alternate["url"], alternate["type"]) == (
+                reference,
+                "text/markdown",
+            ), page
+            response = await http.get(html.url.join(alternate["url"]))
+            assert (
+                response.status_code,
+                response.headers["content-type"],
+                response.text,
+            ) == (
                 200,
-                MARKDOWN,
+                kind,
                 markdown,
-            ), twin
-        for path in ["/guide/", "/guide/index.md"]:
-            response = await get(path, "text/markdown")
-            assert (response["type"], response["body"]) == (
-                "text/markdown; charset=utf-8",
-                "# Written\n",
-            ), path
-        for path in ["/docs.md", "/data.txt.md"]:
-            assert (await get(path))["status"] == 404, path
-        assert (await get("/data.txt", "text/markdown"))[
-            "type"
-        ] == "text/plain; charset=utf-8"
+            ), page
+        response = await http.get("/guide/", headers={"accept": "text/markdown"})
+        assert (response.headers["content-type"], response.text) == (
+            authored,
+            "# Written\n",
+        )
+        assert (await http.get("/docs.md")).status_code == 404
 
 
 @asynchronous
@@ -117,21 +113,30 @@ async def test_a_404_explains_itself_in_markdown_to_a_request_that_prefers_it_wi
         site(tmp_path / "home", {"index.html": "<h1>Home</h1>"}) as with_home,
         site(tmp_path / "away", {"about.html": "<h1>About</h1>"}) as without_home,
     ):
-        for get, path, accept, kind, home in [
+        for http, path, accept, kind, home in [
             (with_home, "/a/b/missing", "text/markdown", MARKDOWN, "(../../index.md)"),
             (with_home, "/missing", "text/markdown", MARKDOWN, "(./index.md)"),
             (without_home, "/missing", "text/markdown", MARKDOWN, None),
             (with_home, "/missing", "text/html", None, None),
         ]:
-            response = await get(path, accept)
-            assert (response["status"], response["type"], response["vary"]) == (
+            response = await http.get(path, headers={"accept": accept})
+            assert (
+                response.status_code,
+                response.headers.get("content-type"),
+                response.headers["vary"],
+            ) == (
                 404,
                 kind,
                 "Accept",
             ), f"{path} {accept}"
-            linked = (
-                "index.md" not in response["body"]
+            if kind == MARKDOWN:
+                assert response.text.startswith(
+                    "# Not found\n\nThere is no page at this address."
+                )
+            else:
+                assert response.text == ""
+            assert (
+                "index.md" not in response.text
                 if home is None
-                else home in response["body"]
-            )
-            assert linked, f"{path} {accept}"
+                else home in response.text
+            ), path

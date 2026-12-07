@@ -266,33 +266,48 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
     assert reached == []
 
 
+@asynccontextmanager
+async def frontend_client(root):
+    app = _asgi(App(MCPServer("site"), root))
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://app"
+    ) as http:
+        yield http
+
+
 @asynchronous
-async def test_the_frontend_serves_its_files_and_nothing_hidden_or_outside_it(
-    tmp_path,
-):
+async def test_the_frontend_serves_its_files_and_nothing_hidden_or_outside_it(tmp_path):
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text("<p>Home</p>")
     (web / "style.css").write_text("p {}")
-    (web / ".private").write_text("Hidden")
-    (tmp_path / "secret").write_text("Outside")
-    (web / "escape").symlink_to(tmp_path / "secret")
-    app = _asgi(App(MCPServer("site"), web))
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url="http://app"
-    ) as http:
+    (web / ".private.html").write_text("Hidden")
+    (tmp_path / "secret.html").write_text("Outside")
+    (web / "escape.html").symlink_to(tmp_path / "secret.html")
+    async with frontend_client(web) as http:
+        markdown = {"accept": "text/markdown"}
         for path, body, kind in [
             ("/", "<p>Home</p>", "text/html"),
             ("/style.css", "p {}", "text/css"),
         ]:
-            response = await http.get(path)
+            response = await http.get(
+                path, headers=markdown if path == "/style.css" else {}
+            )
             assert (response.status_code, response.text) == (200, body), path
             assert response.headers["content-type"].startswith(kind)
             assert response.headers["x-content-type-options"] == "nosniff"
         assert (await http.head("/style.css")).status_code == 200
-        for path in ["/.private", "/escape", "/missing"]:
+        for path in [
+            "/.private.html",
+            "/.private.html.md",
+            "/escape.html",
+            "/escape.html.md",
+            "/style.css.md",
+            "/missing",
+        ]:
             assert (await http.get(path)).status_code == 404, path
         assert (await http.post("/")).status_code == 404
+        assert (await http.post("/", headers=markdown)).status_code == 404
 
 
 class _Collector(BaseHTTPRequestHandler):

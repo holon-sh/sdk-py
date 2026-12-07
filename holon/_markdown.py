@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from xml.dom.minidom import Element, Node
 
 import html5lib
@@ -79,55 +79,47 @@ def prefers_markdown(accept: str) -> bool:
     .. _Accept: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1
     .. _qvalue: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2
     """
-    ranges: list[tuple[str, float]] = []
+    qualities: dict[str, float] = {}
     for each in accept.split(","):
         kind, *parameters = (part.strip(" \t").lower() for part in each.split(";"))
         q = next((p.removeprefix("q=") for p in parameters if p.startswith("q=")), "1")
         if _QVALUE.fullmatch(q):
-            ranges.append((kind, float(q)))
+            qualities.setdefault(kind, float(q))
 
-    def quality(kind: str) -> tuple[float, bool]:
-        major = kind.split("/")[0]
-        for name in (kind, f"{major}/*", "*/*"):
-            for found, q in ranges:
-                if found == name:
-                    return q, found == kind
-        return 0, False
-
-    markdown, named = quality("text/markdown")
-    html, _ = quality("text/html")
-    return markdown > 0 and (markdown > html or (markdown == html and named))
+    wildcard = qualities.get("text/*", qualities.get("*/*", 0))
+    markdown = qualities.get("text/markdown", wildcard)
+    html = qualities.get("text/html", wildcard)
+    return markdown > 0 and (
+        markdown > html or (markdown == html and "text/markdown" in qualities)
+    )
 
 
 def markdown(html: str) -> str:
     document = html5lib.parse(html, treebuilder="dom", namespaceHTMLElements=False)
-    head = _find(document, lambda element: element.tagName == "head")
-    meta: list[tuple[str, Callable[[Element], bool], Callable[[Element], str]]] = [
-        ("title", lambda e: e.tagName == "title", lambda e: _collapse(_text(e))),
-        (
-            "description",
+    fields = {}
+    if head := _find(document, lambda e: e.tagName == "head"):
+        if title := _find(head, lambda e: e.tagName == "title"):
+            fields["title"] = _collapse(_text(title))
+        if description := _find(
+            head,
             lambda e: (
-                e.tagName == "meta"
-                and (_attribute(e, "name") or "").lower() == "description"
+                e.tagName == "meta" and e.getAttribute("name").lower() == "description"
             ),
-            lambda e: _attribute(e, "content") or "",
-        ),
-        (
-            "canonical",
-            lambda e: e.tagName == "link" and "canonical" in _tokens(e, "rel"),
-            lambda e: _attribute(e, "href") or "",
-        ),
-    ]
-    fields = []
-    for name, matches, value in meta:
-        element = head and _find(head, matches)
-        if element:
-            fields.append(f"{name}: {json.dumps(value(element), ensure_ascii=False)}")
+        ):
+            fields["description"] = description.getAttribute("content")
+        if canonical := _find(
+            head, lambda e: e.tagName == "link" and "canonical" in _tokens(e, "rel")
+        ):
+            fields["canonical"] = canonical.getAttribute("href")
     root = _find(document, lambda e: e.tagName == "main" and _rendered(e)) or _find(
         document, lambda e: e.tagName == "body"
     )
     body = "\n\n".join(_blocks(root)) if root else ""
-    front = "---\n" + "\n".join(fields) + "\n---" if fields else ""
+    metadata = "\n".join(
+        f"{name}: {json.dumps(value, ensure_ascii=False)}"
+        for name, value in fields.items()
+    )
+    front = f"---\n{metadata}\n---" if metadata else ""
     return "\n\n".join(part for part in (front, body) if part) + "\n"
 
 
@@ -176,6 +168,12 @@ def _rendered(element: Element) -> bool:
     return _shown(element) and (not isinstance(parent, Element) or _rendered(parent))
 
 
+def _visible_children(node: Node) -> Iterator[Element]:
+    for child in node.childNodes:
+        if isinstance(child, Element) and _shown(child):
+            yield child
+
+
 def _text(node: Node) -> str:
     if node.nodeType == Node.TEXT_NODE:
         return str(getattr(node, "data", ""))
@@ -206,9 +204,9 @@ def _blocks(node: Node) -> list[str]:
 
     def flush() -> None:
         nonlocal inline
-        paragraph = "\\\n".join(_lines(inline))
+        paragraph = "\\\n".join(map(_guard, _lines(inline)))
         if paragraph:
-            out.append(_guard(paragraph))
+            out.append(paragraph)
         inline = ""
 
     for child in node.childNodes:
@@ -237,7 +235,7 @@ def _block_of(element: Element) -> list[str] | None:
     if name == "hr":
         return ["***"]
     if name == "pre":
-        return [_fenced(element)] if _collapse(_text(element)) else []
+        return [fenced] if (fenced := _fenced(element)) else []
     if name == "blockquote":
         quoted = "\n\n".join(_blocks(element))
         return (
@@ -246,11 +244,7 @@ def _block_of(element: Element) -> list[str] | None:
             else []
         )
     if name in ("ul", "ol"):
-        items = [
-            c
-            for c in element.childNodes
-            if isinstance(c, Element) and c.tagName == "li" and _shown(c)
-        ]
+        items = (child for child in _visible_children(element) if child.tagName == "li")
         rendered = []
         for index, item in enumerate(items):
             marker = f"{index + 1}. " if name == "ol" else "- "
@@ -307,9 +301,7 @@ def _table(element: Element) -> list[str]:
     rows: list[Element] = []
 
     def collect(node: Node) -> None:
-        for child in node.childNodes:
-            if not isinstance(child, Element) or not _shown(child):
-                continue
+        for child in _visible_children(node):
             if child.tagName == "tr":
                 rows.append(child)
             elif child.tagName in ("thead", "tbody", "tfoot"):
@@ -319,10 +311,8 @@ def _table(element: Element) -> list[str]:
     cells = [
         [
             " ".join(_lines(_inline_of(cell, True)))
-            for cell in row.childNodes
-            if isinstance(cell, Element)
-            and cell.tagName in ("td", "th")
-            and _shown(cell)
+            for cell in _visible_children(row)
+            if cell.tagName in ("td", "th")
         ]
         for row in rows
     ]
@@ -347,14 +337,16 @@ def _fenced(pre: Element) -> str:
     .. _CommonMark §4.5: https://spec.commonmark.org/0.31.2/#fenced-code-blocks
     .. _HTML §4.5.15: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-code-element
     """
+    content = _text(pre).removesuffix("\n")
+    if not _collapse(content):
+        return ""
     code = _find(pre, lambda e: e.tagName == "code")
     classes = _tokens(pre, "class") + (_tokens(code, "class") if code else [])
     language = next(
         (name[len("language-") :] for name in classes if name.startswith("language-")),
         "",
     )
-    content = re.sub(r"\n\Z", "", _text(pre))
-    fence = "`" * max([3, *(len(run) + 1 for run in re.findall(r"`+", content))])
+    fence = _backtick_fence(content, 3)
     return f"{fence}{language}\n{content}\n{fence}"
 
 
@@ -363,9 +355,14 @@ def _span(code: str) -> str:
 
     .. _code span: https://spec.commonmark.org/0.31.2/#code-spans
     """
-    fence = "`" * max([1, *(len(run) + 1 for run in re.findall(r"`+", code))])
+    fence = _backtick_fence(code, 1)
     pad = " " if code.startswith("`") or code.endswith("`") else ""
     return f"{fence}{pad}{code}{pad}{fence}"
+
+
+def _backtick_fence(text: str, minimum: int) -> str:
+    longest = max(map(len, re.findall(r"`+", text)), default=0)
+    return "`" * max(minimum, longest + 1)
 
 
 def _destination(href: str) -> str:

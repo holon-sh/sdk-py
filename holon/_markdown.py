@@ -123,7 +123,7 @@ def markdown(html: str) -> str:
         element = head and _find(head, matches)
         if element:
             fields.append(f"{name}: {json.dumps(value(element), ensure_ascii=False)}")
-    root = _find(document, lambda e: e.tagName == "main") or _find(
+    root = _find(document, lambda e: e.tagName == "main" and _rendered(e)) or _find(
         document, lambda e: e.tagName == "body"
     )
     body = "\n\n".join(_blocks(root)) if root else ""
@@ -167,9 +167,20 @@ def _shown(element: Element) -> bool:
     )
 
 
+def _rendered(element: Element) -> bool:
+    """Whether an element and every element around it are shown: a page may hold several `main`_ elements but shows one.
+
+    .. _main: https://html.spec.whatwg.org/multipage/grouping-content.html#the-main-element
+    """
+    parent = element.parentNode
+    return _shown(element) and (not isinstance(parent, Element) or _rendered(parent))
+
+
 def _text(node: Node) -> str:
     if node.nodeType == Node.TEXT_NODE:
         return str(getattr(node, "data", ""))
+    if isinstance(node, Element) and node.tagName == "br":
+        return "\n"
     return "".join(_text(child) for child in node.childNodes)
 
 

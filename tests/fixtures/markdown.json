@@ -1,7 +1,7 @@
 [
   {
-    "rule": "The head's title, description and canonical link are front matter, and main is the content",
-    "html": "<html><head><title>\n  Orders\n</title><meta name=\"Description\" content=\"Every &quot;order&quot;\"><link rel=\"Canonical start\" href=\"https://example.com/orders/\"></head><body><nav>Menu</nav><main><h1>Orders</h1></main><footer>Footer</footer></body></html>",
+    "rule": "The head's title, description and canonical link are front matter, and the main a page shows is the content",
+    "html": "<html><head><title>\n  Orders\n</title><meta name=\"Description\" content=\"Every &quot;order&quot;\"><link rel=\"Canonical start\" href=\"https://example.com/orders/\"></head><body><nav>Menu</nav><main hidden><h1>Loading</h1></main><main><h1>Orders</h1></main><footer>Footer</footer></body></html>",
     "markdown": "---\ntitle: \"Orders\"\ndescription: \"Every \\\"order\\\"\"\ncanonical: \"https://example.com/orders/\"\n---\n\n# Orders\n"
   },
   {
@@ -40,9 +40,9 @@
     "markdown": "Run ``a`b`` and `` `x ``\n"
   },
   {
-    "rule": "Preformatted text is a fenced block in its language, and an empty one is dropped",
-    "html": "<pre><code class=\"hljs language-sh\">echo ```\n  kept\n</code></pre><pre> </pre>",
-    "markdown": "````sh\necho ```\n  kept\n````\n"
+    "rule": "Preformatted text is a fenced block in its language, a break in it ends a line, and an empty one is dropped",
+    "html": "<pre><code class=\"hljs language-sh\">echo ```\n  kept<br>next\n</code></pre><pre> </pre>",
+    "markdown": "````sh\necho ```\n  kept\nnext\n````\n"
   },
   {
     "rule": "Lists nest under their items, numbered when ordered",

@@ -61,7 +61,7 @@ async def test_a_request_gets_a_pages_markdown_when_its_accept_prefers_markdown_
         for accept, kind in [
             ("text/markdown", MARKDOWN),
             ("*/*", HTML),
-            ("text/markdown, text/html", MARKDOWN),
+            ("text/html, text/markdown", MARKDOWN),
             ("text/html, text/markdown;q=0.5", HTML),
             ("text/markdown;q=0", HTML),
         ]:

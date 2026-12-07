@@ -1,0 +1,72 @@
+[
+  {
+    "rule": "The head's title, description and canonical link are front matter, and the main a page shows is the content",
+    "html": "<html><head><title>\n  Orders\n</title><meta name=\"Description\" content=\"Every &quot;order&quot;\"><link rel=\"Canonical start\" href=\"https://example.com/orders/\"></head><body><nav>Menu</nav><main hidden><h1>Loading</h1></main><main><h1>Orders</h1></main><footer>Footer</footer></body></html>",
+    "markdown": "---\ntitle: \"Orders\"\ndescription: \"Every \\\"order\\\"\"\ncanonical: \"https://example.com/orders/\"\n---\n\n# Orders\n"
+  },
+  {
+    "rule": "Without main the body is the content, and without metadata there is no front matter",
+    "html": "<p>Body</p>",
+    "markdown": "Body\n"
+  },
+  {
+    "rule": "Whitespace collapses and is stripped where it is ASCII, and markup characters are escaped",
+    "html": "<p>   a *b*   _c_\n [d] &lt;x&gt; #1 | e &amp; f ~g! \\ `h`</p>",
+    "markdown": " a \\*b\\* \\_c\\_ \\[d\\] \\<x\\> \\#1 \\| e \\& f \\~g\\! \\\\ \\`h\\`\n"
+  },
+  {
+    "rule": "Text that would start a list item or a break stays text",
+    "html": "<p>- one</p><p>2. two</p><p>+ three</p>",
+    "markdown": "\\- one\n\n2\\. two\n\n\\+ three\n"
+  },
+  {
+    "rule": "Headings keep their level, and an empty one is dropped",
+    "html": "<h2>Title <em>here</em></h2><h6>Six</h6><h3> </h3>",
+    "markdown": "## Title here\n\n###### Six\n"
+  },
+  {
+    "rule": "A link is its text, else its aria-label, with its destination bare unless it holds an ASCII space or control character; one with neither text nor label is dropped, and one without href is text",
+    "html": "<p><a href=\"/a\">A</a> <a href=\"/b c\">B</a> <a href=\"/f&nbsp;g\">F</a> <a href=\"/c\" aria-label=\"C\"><img src=\"x.svg\" alt=\"\"></a> <a>D</a> <a href=\"/e\"></a></p>",
+    "markdown": "[A](/a) [B](</b c>) [F](/f g) [C](/c) D\n"
+  },
+  {
+    "rule": "An image is its alt text, and one without alt text is dropped",
+    "html": "<p><img src=\"/i.png\" alt=\"An  image\"><img src=\"/d.png\" alt=\"\"></p>",
+    "markdown": "![An image](/i.png)\n"
+  },
+  {
+    "rule": "Inline code is a span fenced past the backticks inside it",
+    "html": "<p>Run <code>a`b</code> and <code>`x</code></p>",
+    "markdown": "Run ``a`b`` and `` `x ``\n"
+  },
+  {
+    "rule": "Preformatted text is a fenced block in its language, a break in it ends a line, and an empty one is dropped",
+    "html": "<pre><code class=\"hljs language-sh\">echo ```\n  kept<br>next\n</code></pre><pre> </pre>",
+    "markdown": "````sh\necho ```\n  kept\nnext\n````\n"
+  },
+  {
+    "rule": "Lists nest under their items, numbered when ordered",
+    "html": "<ul><li>One</li><li>Two<ol><li>Inner</li><li>Next</li></ol></li></ul>",
+    "markdown": "- One\n- Two\n\n  1. Inner\n  2. Next\n"
+  },
+  {
+    "rule": "A quote quotes each of its blocks",
+    "html": "<blockquote><p>Quote</p><p>Again</p></blockquote>",
+    "markdown": "> Quote\n>\n> Again\n"
+  },
+  {
+    "rule": "A table is a GFM table as wide as its widest row, with pipes in code and destinations escaped",
+    "html": "<table><thead><tr><th>A</th></tr></thead><tbody><tr><td><code>x|y</code></td></tr><tr><td>B</td><td><a href=\"/c|d\">C</a></td></tr></tbody></table>",
+    "markdown": "| A |  |\n| --- | --- |\n| `x\\|y` |  |\n| B | [C](/c\\|d) |\n"
+  },
+  {
+    "rule": "A break is a hard line break, and a rule a thematic break",
+    "html": "<p>a<br>b<br>- c</p><hr>",
+    "markdown": "a\\\nb\\\n\\- c\n\n***\n"
+  },
+  {
+    "rule": "What is not rendered, or is a script, style or form field, is left out, in code too",
+    "html": "<p>Shown <code>x<span hidden>y</span></code></p><script>x</script><style>y</style><p hidden>Hidden</p><p aria-hidden=\"true\">Aria</p><noscript>No</noscript><input value=\"v\"><textarea>t</textarea>",
+    "markdown": "Shown `x`\n"
+  }
+]

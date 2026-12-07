@@ -17,7 +17,8 @@ dependencies = [
     "opentelemetry-api>=1.28,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.28,<2",
     "opentelemetry-sdk>=1.28,<2",
-    "html5lib>=1.1,<2",
+    "beautifulsoup4>=4.13,<5",
+    "markdownify>=1.2,<2",
     "pydantic>=2.12,<3",
     "starlette>=0.48,<2",
     "uvicorn>=0.31.1,<1",
@@ -39,7 +40,7 @@ testpaths = ["tests"]
 target-version = "py311"
 
 [dependency-groups]
-dev = ["mypy==2.4.0", "pytest==9.1.1", "ruff==0.16.8", "types-html5lib", "types-jsonschema", "flong==0.0.1.dev5"]
+dev = ["mypy==2.4.0", "pytest==9.1.1", "ruff==0.16.8", "types-jsonschema", "flong==0.0.1.dev5"]
 
 [tool.mypy]
 untyped_calls_exclude = ["jsonschema.validators.extend"]

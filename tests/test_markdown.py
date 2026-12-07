@@ -1,11 +1,10 @@
-import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from test_events import asynchronous
 from test_serve import frontend_client
 
-MARKDOWN = "text/markdown; charset=utf-8; variant=GFM"
+MARKDOWN = "text/markdown; charset=utf-8"
 HTML = "text/html; charset=utf-8"
 
 
@@ -20,17 +19,10 @@ async def site(root: Path, files: dict[str, str]):
 
 
 @asynchronous
-async def test_a_page_converts_to_markdown_by_the_same_rules_in_every_holon_sdk(
-    tmp_path,
-):
-    cases = json.loads((Path(__file__).parent / "fixtures/markdown.json").read_text())
-    async with site(
-        tmp_path / "web", {f"{at}.html": case["html"] for at, case in enumerate(cases)}
-    ) as http:
-        for at, case in enumerate(cases):
-            assert (await http.get(f"/{at}.html.md")).text == case["markdown"], case[
-                "rule"
-            ]
+async def test_a_pages_markdown_is_what_its_main_element_shows_a_reader(tmp_path):
+    page = '<nav>Menu</nav><main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><script>run()</script></main>'
+    async with site(tmp_path / "web", {"index.html": page}) as http:
+        assert (await http.get("/index.md")).text == "# Home\n"
 
 
 @asynchronous

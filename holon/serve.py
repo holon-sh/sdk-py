@@ -34,7 +34,7 @@ from starlette.datastructures import Headers
 from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from holon._markdown import CONVERTED_TYPE, MARKDOWN_TYPE, markdown, prefers_markdown
+from holon._markdown import MARKDOWN_TYPE, markdown, prefers_markdown
 from holon.context import _Request, _request
 from holon.ext.events import Events
 
@@ -264,9 +264,7 @@ def _type(name: Path) -> str:
 
 def _markdown_response(body: str, *, status: int = 200, vary: bool = False) -> Response:
     headers = {**_NOSNIFF, "vary": "Accept"} if vary else _NOSNIFF
-    return Response(
-        body, status_code=status, media_type=CONVERTED_TYPE, headers=headers
-    )
+    return Response(body, status_code=status, media_type=MARKDOWN_TYPE, headers=headers)
 
 
 def _read(name: Path) -> str:

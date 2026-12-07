@@ -42,8 +42,13 @@ def markdown(html: str) -> str:
 
     .. _main: https://html.spec.whatwg.org/multipage/grouping-content.html#the-main-element
     """
-    page = BeautifulSoup(html, "html.parser")
+    page = BeautifulSoup(html, "html5lib")
     for element in page.select(_UNSHOWN):
         element.decompose()
     root = page.find("main") or page.body or page
-    return MarkdownConverter(heading_style="atx").convert_soup(root).strip() + "\n"
+    return (
+        MarkdownConverter(heading_style="atx", escape_misc=True)
+        .convert_soup(root)
+        .strip()
+        + "\n"
+    )

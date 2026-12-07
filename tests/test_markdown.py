@@ -22,7 +22,7 @@ async def site(root: Path, files: dict[str, str]):
 async def test_a_pages_markdown_is_what_its_main_element_shows_a_reader(tmp_path):
     page = (
         "<nav>Menu</nav><main hidden>Loading</main>"
-        '<main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><script>run()</script></main>'
+        '<main><h1>Home</h1><p hidden>Draft<p>Text</p><span aria-hidden="true">✓</span><script>run()</script></main>'
     )
     files = {
         "index.html": page,
@@ -30,7 +30,7 @@ async def test_a_pages_markdown_is_what_its_main_element_shows_a_reader(tmp_path
         "implicit.html": "<html><head><title>Tab</title></head><h1>Body</h1></html>",
     }
     async with site(tmp_path / "web", files) as http:
-        assert (await http.get("/index.md")).text == "# Home\n"
+        assert (await http.get("/index.md")).text == "# Home\n\nText\n"
         assert (await http.get("/body.html.md")).text == "# Body\n"
         assert (await http.get("/implicit.html.md")).text == "# Body\n"
 

@@ -262,7 +262,9 @@ def _type(name: Path) -> str:
     return mimetypes.guess_type(name)[0] or "application/octet-stream"
 
 
-def _markdown_response(body: str, *, status: int = 200, headers: dict[str, str] = _NOSNIFF) -> Response:
+def _markdown_response(
+    body: str, *, status: int = 200, headers: dict[str, str] = _NOSNIFF
+) -> Response:
     return Response(body, status_code=status, media_type=MARKDOWN_TYPE, headers=headers)
 
 

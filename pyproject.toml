@@ -18,6 +18,7 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.28,<2",
     "opentelemetry-sdk>=1.28,<2",
     "beautifulsoup4>=4.13,<5",
+    "html5lib>=1.1,<2",
     "markdownify>=1.2,<2",
     "pydantic>=2.12,<3",
     "starlette>=0.48,<2",

@@ -179,7 +179,11 @@ def _text(node: Node) -> str:
         return str(getattr(node, "data", ""))
     if isinstance(node, Element) and node.tagName == "br":
         return "\n"
-    return "".join(_text(child) for child in node.childNodes)
+    return "".join(
+        _text(child)
+        for child in node.childNodes
+        if not isinstance(child, Element) or _shown(child)
+    )
 
 
 def _block(name: str) -> bool:
@@ -274,6 +278,9 @@ def _inline_of(node: Element, cell: bool) -> str:
             for child in node.childNodes
         )
 
+    def piped(value: str) -> str:
+        return value.replace("|", "\\|") if cell else value
+
     name = node.tagName
     if name == "br":
         return "\n"
@@ -281,11 +288,13 @@ def _inline_of(node: Element, cell: bool) -> str:
         alt = _collapse(_attribute(node, "alt") or "")
         src = _attribute(node, "src")
         return (
-            f"![{_escape(alt)}]({_destination(src)})" if alt and src is not None else ""
+            f"![{_escape(alt)}]({piped(_destination(src))})"
+            if alt and src is not None
+            else ""
         )
     if name == "code":
         code = _collapse(_text(node))
-        return _span(code.replace("|", "\\|") if cell else code) if code else ""
+        return _span(piped(code)) if code else ""
     if name == "a":
         href = _attribute(node, "href")
         label = " ".join(_lines(content())) or _escape(
@@ -293,7 +302,7 @@ def _inline_of(node: Element, cell: bool) -> str:
         )
         if href is None:
             return label
-        return f"[{label}]({_destination(href)})" if label else ""
+        return f"[{label}]({piped(_destination(href))})" if label else ""
     return f" {content()} " if _block(name) else content()
 
 

@@ -14,6 +14,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
+from urllib.parse import quote
 
 import uvicorn
 from mcp.server import MCPServer
@@ -226,7 +227,7 @@ def _admit(
 
 def _page(directory: Path | None, scope: Scope) -> Response:
     path: str = scope["path"]
-    raw = (scope.get("raw_path") or path.encode()).decode("latin-1")
+    raw = quote(path)
     accept = ", ".join(Headers(scope=scope).getlist("accept"))
     if directory is None or scope["method"] not in ("GET", "HEAD"):
         return _missing(directory, raw, accept)
@@ -246,7 +247,7 @@ def _page(directory: Path | None, scope: Scope) -> Response:
             if own and not own[1]:
                 return FileResponse(own[0], media_type=MARKDOWN_TYPE, headers=headers)
             return _markdown_response(markdown(_read(name)), vary=True)
-        reference = _twin(raw.rsplit("/", 1)[-1], index)
+        reference = "./" + _twin(raw.rsplit("/", 1)[-1], index)
         headers["link"] = f'<{reference}>; rel="alternate"; type="text/markdown"'
     return FileResponse(name, media_type=kind, headers=headers)
 

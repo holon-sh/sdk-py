@@ -75,11 +75,11 @@ async def test_an_html_page_links_to_its_markdown_twin_which_a_md_path_serves_an
     authored = "text/markdown; charset=utf-8"
     async with site(tmp_path / "web", files) as http:
         for page, reference, kind, markdown in [
-            ("/", "index.md", MARKDOWN, "# Home\n"),
-            ("/docs", "docs/index.md", MARKDOWN, "# Docs\n"),
-            ("/docs/", "index.md", MARKDOWN, "# Docs\n"),
-            ("/about.html", "about.html.md", MARKDOWN, "# About\n"),
-            ("/guide/", "index.md", authored, "# Written\n"),
+            ("/", "./index.md", MARKDOWN, "# Home\n"),
+            ("/docs", "./docs/index.md", MARKDOWN, "# Docs\n"),
+            ("/docs/", "./index.md", MARKDOWN, "# Docs\n"),
+            ("/about.html", "./about.html.md", MARKDOWN, "# About\n"),
+            ("/guide/", "./index.md", authored, "# Written\n"),
         ]:
             html = await http.get(page, headers={"accept": "text/html"})
             alternate = html.links["alternate"]

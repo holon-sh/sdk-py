@@ -55,9 +55,9 @@
     "markdown": "> Quote\n>\n> Again\n"
   },
   {
-    "rule": "A table is a GFM table as wide as its widest row, with pipes in code escaped",
-    "html": "<table><thead><tr><th>A</th></tr></thead><tbody><tr><td><code>x|y</code></td></tr><tr><td>B</td><td>C</td></tr></tbody></table>",
-    "markdown": "| A |  |\n| --- | --- |\n| `x\\|y` |  |\n| B | C |\n"
+    "rule": "A table is a GFM table as wide as its widest row, with pipes in code and destinations escaped",
+    "html": "<table><thead><tr><th>A</th></tr></thead><tbody><tr><td><code>x|y</code></td></tr><tr><td>B</td><td><a href=\"/c|d\">C</a></td></tr></tbody></table>",
+    "markdown": "| A |  |\n| --- | --- |\n| `x\\|y` |  |\n| B | [C](/c\\|d) |\n"
   },
   {
     "rule": "A break is a hard line break, and a rule a thematic break",
@@ -65,8 +65,8 @@
     "markdown": "a\\\nb\\\n\\- c\n\n***\n"
   },
   {
-    "rule": "What is not rendered, or is a script, style or form field, is left out",
-    "html": "<p>Shown</p><script>x</script><style>y</style><p hidden>Hidden</p><p aria-hidden=\"true\">Aria</p><noscript>No</noscript><input value=\"v\"><textarea>t</textarea>",
-    "markdown": "Shown\n"
+    "rule": "What is not rendered, or is a script, style or form field, is left out, in code too",
+    "html": "<p>Shown <code>x<span hidden>y</span></code></p><script>x</script><style>y</style><p hidden>Hidden</p><p aria-hidden=\"true\">Aria</p><noscript>No</noscript><input value=\"v\"><textarea>t</textarea>",
+    "markdown": "Shown `x`\n"
   }
 ]

@@ -32,6 +32,7 @@ from starlette.datastructures import Headers
 from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from holon._markdown import CONVERTED_TYPE, MARKDOWN_TYPE, markdown, prefers_markdown
 from holon.context import _Request, _request
 from holon.ext.events import Events
 
@@ -135,8 +136,7 @@ def _asgi(app: App) -> ASGIApp:
             if not name.startswith(b"x-holon-") and name != b"authorization"
         ]
         if not _MCP.fullmatch(scope.get("raw_path") or scope["path"].encode()):
-            frontend = app.frontend if scope["method"] in ("GET", "HEAD") else None
-            await _page(frontend, scope["path"])(scope, receive, send)
+            await _page(app.frontend, scope)(scope, receive, send)
             return
         read = _admit(headers) if platform else ("", None)
         if read is None:
@@ -221,22 +221,108 @@ def _admit(
     )
 
 
-def _page(directory: Path | None, path: str) -> Response:
-    if directory is None or "/." in path or "\\" in path:
-        return Response(status_code=404)
+def _page(directory: Path | None, scope: Scope) -> Response:
+    path: str = scope["path"]
+    raw = (scope.get("raw_path") or path.encode()).decode("latin-1")
+    accept = ", ".join(Headers(scope=scope).getlist("accept"))
+    if directory is None or scope["method"] not in ("GET", "HEAD"):
+        return _missing(directory, raw, accept)
+    found = _file(directory, path)
+    if found is None:
+        source = _twinned(directory, path) if path.endswith(".md") else None
+        if source is None:
+            return _missing(directory, raw, accept)
+        return Response(
+            markdown(_read(source)),
+            headers={"content-type": CONVERTED_TYPE, **_NOSNIFF},
+        )
+    name, index = found
+    kind = _type(name)
+    headers = dict(_NOSNIFF)
+    if kind == "text/html":
+        # A page names its Markdown twin in a Link (RFC 8288 §3), and Vary says that Accept chooses between them
+        # (RFC 9110 §12.5.5).
+        last = raw[raw.rfind("/") + 1 :]
+        reference = (
+            (f"{last}/index.md" if last else "index.md") if index else f"{last}.md"
+        )
+        headers |= {
+            "vary": "Accept",
+            "link": f'<{reference}>; rel="alternate"; type="text/markdown"',
+        }
+        if prefers_markdown(accept):
+            own = _file(
+                directory,
+                (path if path.endswith("/") else path + "/") + "index.md"
+                if index
+                else path + ".md",
+            )
+            body = own[0].read_bytes() if own else markdown(_read(name)).encode()
+            own_type = MARKDOWN_TYPE if own else CONVERTED_TYPE
+            return Response(
+                body, headers={"content-type": own_type, **_NOSNIFF, "vary": "Accept"}
+            )
+    return FileResponse(name, media_type=kind, headers=headers)
+
+
+def _type(name: Path) -> str:
+    """A file's media type by its extension, with ``.md`` registered as Markdown's by `RFC 7763 §2`_.
+
+    .. _RFC 7763 §2: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
+    """
+    if name.suffix == ".md":
+        return "text/markdown"
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
+_NOSNIFF = {"x-content-type-options": "nosniff"}
+
+
+def _read(name: Path) -> str:
+    return name.read_bytes().decode("utf-8", errors="replace")
+
+
+def _file(directory: Path, path: str) -> tuple[Path, bool] | None:
+    if "/." in path or "\\" in path:
+        return None
     try:
         root = directory.resolve()
         name = (root / path.lstrip("/")).resolve()
-        if name.is_dir():
+        index = name.is_dir()
+        if index:
             name = (name / "index.html").resolve()
         if name.is_relative_to(root) and name.is_file():
-            kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
-            return FileResponse(
-                name, media_type=kind, headers={"x-content-type-options": "nosniff"}
-            )
+            return name, index
     except (OSError, ValueError):
         pass
-    return Response(status_code=404)
+    return None
+
+
+def _twinned(directory: Path, path: str) -> Path | None:
+    base = path.removesuffix(".md")
+    index = base.endswith("/index")
+    source = _file(directory, base.removesuffix("index") if index else base)
+    if source is None or source[1] != index or _type(source[0]) != "text/html":
+        return None
+    return source[0]
+
+
+def _missing(directory: Path | None, raw: str, accept: str) -> Response:
+    """A 404 that explains itself to a request that prefers Markdown (`RFC 9110 §15.5.5`_).
+
+    .. _RFC 9110 §15.5.5: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5
+    """
+    if not prefers_markdown(accept):
+        return Response(status_code=404, headers={"vary": "Accept"})
+    up = "../" * (raw.count("/") - 1) or "./"
+    home = directory is not None and _file(directory, "/") is not None
+    following = f"\n\nThe home page is at [{up}index.md]({up}index.md)." if home else ""
+    body = f"# Not found\n\nThere is no page at this address.{following}\n"
+    return Response(
+        body,
+        status_code=404,
+        headers={"content-type": CONVERTED_TYPE, **_NOSNIFF, "vary": "Accept"},
+    )
 
 
 if __name__ == "__main__":

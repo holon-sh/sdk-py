@@ -24,15 +24,16 @@ ABOUT = '<title>Board</title><meta name="description" content="Draw &amp; &quot;
 FORWARDED = {
     "x-forwarded-proto": "https, http",
     "x-forwarded-host": "board.example, gateway.internal",
+    "x-forwarded-prefix": "/board",
 }
 TEXT = [
     ("og:type", "website"),
     ("og:title", "Board"),
     ("og:description", "Draw &#38; &#34;share&#34;"),
-    ("og:url", "https://board.example/docs/"),
+    ("og:url", "https://board.example/board/docs/"),
 ]
 IMAGE = [
-    ("og:image", "https://board.example/og.png"),
+    ("og:image", "https://board.example/board/og.png"),
     ("og:image:width", "1200"),
     ("og:image:height", "630"),
 ]
@@ -60,13 +61,13 @@ async def test_a_page_gets_the_link_preview_tags_it_lacks_for_its_og_png_and_og_
             [
                 *TEXT,
                 *IMAGE,
-                ("og:video", "https://board.example/og.mp4"),
+                ("og:video", "https://board.example/board/og.mp4"),
                 ("og:video:type", "video/mp4"),
                 ("twitter:card", "player"),
-                ("twitter:player", "https://board.example/og-player.html"),
+                ("twitter:player", "https://board.example/board/og-player.html"),
                 ("twitter:player:width", "1200"),
                 ("twitter:player:height", "630"),
-                ("twitter:player:stream", "https://board.example/og.mp4"),
+                ("twitter:player:stream", "https://board.example/board/og.mp4"),
                 ("twitter:player:stream:content_type", "video/mp4"),
             ],
             200,

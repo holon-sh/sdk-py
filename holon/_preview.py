@@ -9,10 +9,10 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 _PROLOG = re.compile(
-    r"\A\uFEFF?(?:\s+|<!--[\s\S]*?-->|<!doctype[^>]*>|<(?:html|head)(?:\s+[^\s/>=]+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'>]+))?)*\s*/?>)*",
+    r"\A\uFEFF?(?:\s+|<!--[\s\S]*?-->|<[!?][^>]*>|<(?:html|head)(?:\s+[^\s/>=]+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'>]+))?)*\s*/?>)*",
     re.IGNORECASE,
 )
-"""Whitespace, comments, the doctype and the html and head start tags: where a head's content begins, the `head`_ start
+"""Whitespace, comments, declarations such as the doctype, and the html and head start tags: where a head's content begins, the `head`_ start
 tag being optional.
 
 .. _head: https://html.spec.whatwg.org/multipage/semantics.html#the-head-element

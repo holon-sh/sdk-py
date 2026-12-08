@@ -56,7 +56,7 @@ async def test_a_page_gets_the_link_preview_tags_it_lacks_for_its_og_png_and_og_
             "image and video",
             {"og.png": png(1200, 630), "og.mp4": "video"},
             lambda head: (
-                f'<!doctype html><!-- <head> --><html lang="en"><head>{head}{ABOUT}<script>const end = "</head>";</script></head><body></body></html>'
+                f'<?xml version=1.0?><!doctype html><!-- <head> --><html lang="en"><head>{head}{ABOUT}<script>const end = "</head>";</script></head><body></body></html>'
             ),
             [
                 *TEXT,

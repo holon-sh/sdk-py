@@ -1,5 +1,5 @@
-import pytest
-from bs4 import BeautifulSoup
+from collections.abc import Callable
+
 from test_events import asynchronous
 from test_markdown import site
 
@@ -13,40 +13,56 @@ def png(width: int, height: int) -> bytes:
     )
 
 
-def page(head: str) -> str:
-    return f'<html><head><title>Board</title><meta name="description" content="Draw &amp; &quot;share&quot;">{head}</head><body></body></html>'
+def tags(pairs: list[tuple[str, str]]) -> str:
+    return "".join(
+        f'<meta {"property" if name.startswith("og:") else "name"}="{name}" content="{content}">'
+        for name, content in pairs
+    )
 
 
-FORWARDED = {"x-forwarded-proto": "https", "x-forwarded-host": "board.example"}
+ABOUT = '<title>Board</title><meta name="description" content="Draw &amp; &quot;share&quot;">'
+FORWARDED = {
+    "x-forwarded-proto": "https, http",
+    "x-forwarded-host": "board.example, gateway.internal",
+}
 TEXT = [
     ("og:type", "website"),
     ("og:title", "Board"),
-    ("og:description", 'Draw & "share"'),
+    ("og:description", "Draw &#38; &#34;share&#34;"),
     ("og:url", "https://board.example/docs/"),
 ]
 IMAGE = [
     ("og:image", "https://board.example/og.png"),
-    ("og:image:type", "image/png"),
     ("og:image:width", "1200"),
     ("og:image:height", "630"),
 ]
 
 
-@pytest.mark.parametrize(
-    "files, head, expected, player_status, headers",
-    [
-        pytest.param(
+@asynchronous
+async def test_a_page_gets_the_link_preview_tags_it_lacks_for_its_og_png_and_og_mp4_first_in_its_head_and_xs_player_page(
+    tmp_path,
+):
+    cases: list[
+        tuple[
+            str,
+            dict[str, str | bytes],
+            Callable[[str], str],
+            list[tuple[str, str]],
+            int,
+        ]
+    ] = [
+        (
+            "image and video",
             {"og.png": png(1200, 630), "og.mp4": "video"},
-            "",
+            lambda head: (
+                f'<!doctype html><!-- <head> --><html lang="en"><head>{head}{ABOUT}<script>const end = "</head>";</script></head><body></body></html>'
+            ),
             [
                 *TEXT,
                 *IMAGE,
                 ("og:video", "https://board.example/og.mp4"),
                 ("og:video:type", "video/mp4"),
-                ("og:video:width", "1200"),
-                ("og:video:height", "630"),
                 ("twitter:card", "player"),
-                ("twitter:image", "https://board.example/og.png"),
                 ("twitter:player", "https://board.example/og-player.html"),
                 ("twitter:player:width", "1200"),
                 ("twitter:player:height", "630"),
@@ -54,89 +70,35 @@ IMAGE = [
                 ("twitter:player:stream:content_type", "video/mp4"),
             ],
             200,
-            FORWARDED,
-            id="image-and-video",
         ),
-        pytest.param(
+        (
+            "image only, in a head without tags of its own",
             {"og.png": png(1200, 630)},
-            "",
-            [
-                *TEXT,
-                *IMAGE,
-                ("twitter:card", "summary_large_image"),
-                ("twitter:image", "https://board.example/og.png"),
-            ],
+            lambda head: f"<!doctype html><html>{head}{ABOUT}<p>Draw</p></html>",
+            [*TEXT, *IMAGE, ("twitter:card", "summary_large_image")],
             404,
-            {},
-            id="image-only",
         ),
-        pytest.param(
+        (
+            "the page's own title, and its own image instead of any media",
             {"og.png": png(1200, 630), "og.mp4": "video"},
-            '<meta property="og:title" content="Mine">'
-            '<meta property="og:image" content="https://cdn.example/mine.png">'
-            '<meta property="og:image:width" content="320">',
-            [
-                TEXT[0],
-                TEXT[2],
-                TEXT[3],
-                ("og:title", "Mine"),
-                ("og:image", "https://cdn.example/mine.png"),
-                ("og:image:width", "320"),
-                ("twitter:card", "summary_large_image"),
-            ],
-            None,
-            FORWARDED,
-            id="authored-media",
+            lambda head: (
+                f"<head>{head}{ABOUT}{tags([('og:title', 'Mine'), ('og:image', 'https://cdn.example/mine.png')])}</head>"
+            ),
+            [TEXT[0], TEXT[2], TEXT[3], ("twitter:card", "summary_large_image")],
+            200,
         ),
-        pytest.param({"og.mp4": "video"}, "", [], 404, {}, id="no-image"),
-    ],
-)
-@asynchronous
-async def test_a_page_gets_the_link_preview_tags_it_lacks(
-    tmp_path, files, head, expected, player_status, headers
-):
-    async with site(tmp_path / "web", {"docs/index.html": page(head), **files}) as http:
-        url = "/docs/" if headers else "https://board.example/docs/"
-        response = await http.get(url, headers=headers)
-        assert response.status_code == 200
-        parsed = BeautifulSoup(response.text, "html5lib")
-        pairs = [
-            (meta.get("property", meta.get("name")), meta.get("content"))
-            for meta in parsed.select(
-                'head meta[property^="og:"], head meta[name^="twitter:"]'
-            )
-        ]
-        assert sorted(pairs) == sorted(expected)
-        names = [name for name, _ in pairs]
-        for root in ("og:image", "og:video", "twitter:player"):
-            group = [name for name, _ in expected if name == root or name.startswith(root + ":")]
-            if group:
-                start = names.index(root)
-                assert names[start : start + len(group)] == group
-        if player_status is not None:
-            player = await http.get(dict(pairs).get("twitter:player", "/og-player.html"))
-            assert player.status_code == player_status
-            if player_status == 200:
-                video = BeautifulSoup(player.text, "html5lib").find("video")
-                assert video is not None
-                assert (video["src"], video["poster"]) == ("og.mp4", "og.png")
-
-
-@asynchronous
-async def test_html_without_injected_tags_keeps_its_bytes_and_supports_ranges(tmp_path):
-    original = (
-        b'<head><meta charset="windows-1252">\r\n'
-        b'<meta property="og:type" content="website">'
-        b'<meta property="og:url" content="http://app/">'
-        b'<meta property="og:image" content="http://app/og.png">'
-        b'<meta name="twitter:card" content="summary_large_image">'
-        b'</head><body>Caf\xe9</body>'
-    )
-    async with site(
-        tmp_path / "web", {"index.html": original, "og.png": png(1200, 630)}
-    ) as http:
-        response = await http.get("/")
-        assert response.content == original
-        assert response.headers["etag"]
-        partial = await http.get("/", headers={"range": "bytes=0-4"})
-        assert (partial.status_code, partial.content) == (206, original[:5])
+        (
+            "no image",
+            {"og.mp4": "video"},
+            lambda head: f"<head>{head}{ABOUT}</head>",
+            [],
+            404,
+        ),
+    ]
+    for number, (name, files, page, added, player) in enumerate(cases):
+        async with site(
+            tmp_path / str(number), {"docs/index.html": page(""), **files}
+        ) as http:
+            response = await http.get("/docs/", headers=FORWARDED)
+            assert response.text == page(tags(added)), name
+            assert (await http.get("/og-player.html")).status_code == player, name

@@ -35,7 +35,7 @@ from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from holon._markdown import MARKDOWN_TYPE, markdown, prefers_markdown
-from holon._preview import PLAYER, media, with_preview
+from holon._preview import PLAYER, Media, media, with_preview
 from holon.context import _Request, _request
 from holon.ext.events import Events
 
@@ -237,8 +237,8 @@ def _page(directory: Path | None, scope: Scope) -> Response:
     if found is None:
         if (
             path == "/og-player.html"
-            and _file(directory, "/og.png")
-            and _file(directory, "/og.mp4")
+            and (preview := _previewed(directory))
+            and preview.video
         ):
             return Response(PLAYER, media_type="text/html", headers=_NOSNIFF)
         source = _twinned(directory, path) if path.endswith(".md") else None
@@ -257,13 +257,9 @@ def _page(directory: Path | None, scope: Scope) -> Response:
             return _markdown_response(markdown(_read(name)), headers=headers)
         reference = "./" + _twin(raw.rsplit("/", 1)[-1], index)
         headers["link"] = f'<{reference}>; rel="alternate"; type="{MARKDOWN_TYPE}"'
-        if png := _file(directory, "/og.png"):
-            preview = media(png[0], _file(directory, "/og.mp4") is not None)
-            scheme = request.get("x-forwarded-proto", scope["scheme"])
-            host = request.get("x-forwarded-host", request.get("host"))
-            page = with_preview(_read(name), f"{scheme}://{host}", raw, preview)
-            if page is not None:
-                return Response(page, media_type=kind, headers=headers)
+        if preview := _previewed(directory):
+            page = with_preview(_read(name), _origin(request), raw, preview)
+            return Response(page.encode(), media_type=kind, headers=headers)
     return FileResponse(name, media_type=kind, headers=headers)
 
 
@@ -301,6 +297,25 @@ def _file(directory: Path, path: str) -> tuple[Path, bool] | None:
     except (OSError, ValueError):
         pass
     return None
+
+
+def _previewed(directory: Path) -> Media | None:
+    png = _file(directory, "/og.png")
+    if png is None:
+        return None
+    try:
+        return media(png[0], _file(directory, "/og.mp4") is not None)
+    except OSError:
+        return None
+
+
+def _origin(request: Headers) -> str:
+    def forwarded(name: str, absent: str | None) -> str | None:
+        value = request.get(name)
+        return absent if value is None else value.split(",")[0].strip()
+
+    scheme = forwarded("x-forwarded-proto", "http")
+    return f"{scheme}://{forwarded('x-forwarded-host', request.get('host'))}"
 
 
 def _twin(path: str, index: bool) -> str:

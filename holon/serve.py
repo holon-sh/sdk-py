@@ -310,13 +310,13 @@ def _previewed(directory: Path) -> Media | None:
 
 
 def _origin(request: Headers) -> str:
-    def forwarded(name: str, absent: str | None) -> str | None:
+    def forwarded(name: str, absent: str) -> str:
         value = request.get(name)
         return absent if value is None else value.split(",")[0].strip()
 
     scheme = forwarded("x-forwarded-proto", "http")
-    host = forwarded("x-forwarded-host", request.get("host"))
-    return f"{scheme}://{host}{forwarded('x-forwarded-prefix', '')}"
+    host = forwarded("x-forwarded-host", request.get("host", ""))
+    return f"{scheme}://{host}{forwarded('x-forwarded-prefix', '').rstrip('/')}"
 
 
 def _twin(path: str, index: bool) -> str:

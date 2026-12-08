@@ -24,7 +24,7 @@ ABOUT = '<title>Board</title><meta name="description" content="Draw &amp; &quot;
 FORWARDED = {
     "x-forwarded-proto": "https, http",
     "x-forwarded-host": "board.example, gateway.internal",
-    "x-forwarded-prefix": "/board",
+    "x-forwarded-prefix": "/board/",
 }
 TEXT = [
     ("og:type", "website"),

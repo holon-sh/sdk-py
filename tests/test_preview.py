@@ -1,0 +1,93 @@
+from test_events import asynchronous
+from test_markdown import site
+
+
+def png(width: int, height: int) -> bytes:
+    return (
+        bytes.fromhex("89504e470d0a1a0a0000000d49484452")
+        + width.to_bytes(4)
+        + height.to_bytes(4)
+        + bytes(2)
+    )
+
+
+def page(head: str) -> str:
+    return f'<html><head><title>Board</title><meta name="description" content="Draw &amp; &quot;share&quot;">{head}</head><body></body></html>'
+
+
+def tags(pairs: list[tuple[str, str]]) -> str:
+    return "".join(
+        f'<meta {"property" if name.startswith("og:") else "name"}="{name}" content="{content}">'
+        for name, content in pairs
+    )
+
+
+FORWARDED = {"x-forwarded-proto": "https", "x-forwarded-host": "board.example"}
+TEXT = [
+    ("og:type", "website"),
+    ("og:title", "Board"),
+    ("og:description", "Draw &#38; &#34;share&#34;"),
+    ("og:url", "https://board.example/docs/"),
+]
+IMAGE = [
+    ("og:image", "https://board.example/og.png"),
+    ("og:image:type", "image/png"),
+    ("og:image:width", "1200"),
+    ("og:image:height", "630"),
+]
+
+
+@asynchronous
+async def test_a_page_gets_the_link_preview_tags_it_lacks_for_its_og_png_and_og_mp4_and_xs_player_page(
+    tmp_path,
+):
+    cases: list[tuple[str, dict[str, str | bytes], str, list[tuple[str, str]], int]] = [
+        (
+            "image and video",
+            {"og.png": png(1200, 630), "og.mp4": "video"},
+            "",
+            [
+                *TEXT,
+                *IMAGE,
+                ("og:video", "https://board.example/og.mp4"),
+                ("og:video:type", "video/mp4"),
+                ("og:video:width", "1200"),
+                ("og:video:height", "630"),
+                ("twitter:card", "player"),
+                ("twitter:image", "https://board.example/og.png"),
+                ("twitter:player", "https://board.example/og-player.html"),
+                ("twitter:player:width", "1200"),
+                ("twitter:player:height", "630"),
+                ("twitter:player:stream", "https://board.example/og.mp4"),
+                ("twitter:player:stream:content_type", "video/mp4"),
+            ],
+            200,
+        ),
+        (
+            "image only",
+            {"og.png": png(1200, 630)},
+            "",
+            [
+                *TEXT,
+                *IMAGE,
+                ("twitter:card", "summary_large_image"),
+                ("twitter:image", "https://board.example/og.png"),
+            ],
+            404,
+        ),
+        (
+            "the page's own title, and its own image instead of any media",
+            {"og.png": png(1200, 630), "og.mp4": "video"},
+            tags([("og:title", "Mine"), ("og:image", "https://cdn.example/mine.png")]),
+            [TEXT[0], TEXT[2], TEXT[3], ("twitter:card", "summary_large_image")],
+            200,
+        ),
+        ("no image", {"og.mp4": "video"}, "", [], 404),
+    ]
+    for number, (name, files, head, added, player) in enumerate(cases):
+        async with site(
+            tmp_path / str(number), {"docs/index.html": page(head), **files}
+        ) as http:
+            response = await http.get("/docs/", headers=FORWARDED)
+            assert response.text == page(head + tags(added)), name
+            assert (await http.get("/og-player.html")).status_code == player, name

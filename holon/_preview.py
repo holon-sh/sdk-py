@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 
 from bs4 import BeautifulSoup
 
 _HEAD_END = re.compile(r"</head\s*>", re.IGNORECASE)
 _WHITESPACE = re.compile(r"[ \t\n\r\f]+")
-_ESCAPED = re.compile(r'[&"<]')
 _MEDIA = {"og:image", "og:video", "twitter:image", "twitter:player"}
 
 
@@ -33,7 +33,7 @@ def media(png: Path, video: bool) -> Media:
     return Media(int.from_bytes(header[16:20]), int.from_bytes(header[20:24]), video)
 
 
-def with_preview(html: str, origin: str, path: str, media: Media) -> str:
+def with_preview(html: str, origin: str, path: str, media: Media) -> str | None:
     """A page with the `Open Graph`_ and `X card`_ tags it lacks for its og.png and og.mp4, before its ``</head>``.
 
     A tag the page has keeps its `structured properties`_ too, and a page that names its own image or video gets none of
@@ -45,54 +45,49 @@ def with_preview(html: str, origin: str, path: str, media: Media) -> str:
     """
     end = _HEAD_END.search(html)
     if end is None:
-        return html
+        return None
     page = BeautifulSoup(html, "html5lib")
-    has = {
+    blocked = {
         str(meta.get("property", meta.get("name", ""))).lower()
         for meta in page.find_all("meta")
     }
-    own = not has.isdisjoint(_MEDIA)
-    player = media.video and not own
+    if not blocked.isdisjoint(_MEDIA):
+        blocked |= _MEDIA
+    if not media.video:
+        blocked |= {"og:video", "twitter:player"}
     title = page.find("title")
     title_text = _WHITESPACE.sub(" ", title.get_text() if title else "").strip(" ")
     description = page.select_one('meta[name="description"]')
     description_text = str(description.get("content", "")) if description else ""
-    size = [
-        [(f"{name}:width", str(media.width)), (f"{name}:height", str(media.height))]
+    width, height = str(media.width), str(media.height)
+    image_size, video_size, player_size = (
+        [(f"{name}:width", width), (f"{name}:height", height)]
         for name in ("og:image", "og:video", "twitter:player")
-    ]
+    )
     image, video = f"{origin}/og.png", f"{origin}/og.mp4"
     groups = [
         [("og:type", "website")],
         [("og:title", title_text)],
         [("og:description", description_text)],
         [("og:url", origin + path)],
-        [] if own else [("og:image", image), ("og:image:type", "image/png"), *size[0]],
-        [("og:video", video), ("og:video:type", "video/mp4"), *size[1]]
-        if player
-        else [],
-        [("twitter:card", "player" if player else "summary_large_image")],
-        [] if own else [("twitter:image", image)],
+        [("og:image", image), ("og:image:type", "image/png"), *image_size],
+        [("og:video", video), ("og:video:type", "video/mp4"), *video_size],
+        [("twitter:card", "summary_large_image" if "twitter:player" in blocked else "player")],
+        [("twitter:image", image)],
         [
             ("twitter:player", f"{origin}/og-player.html"),
-            *size[2],
+            *player_size,
             ("twitter:player:stream", video),
             ("twitter:player:stream:content_type", "video/mp4"),
-        ]
-        if player
-        else [],
+        ],
     ]
     tags = "".join(
-        f'<meta {"property" if name.startswith("og:") else "name"}="{name}" content="{_escape(content)}">'
+        f'<meta {"property" if name.startswith("og:") else "name"}="{name}" content="{escape(content)}">'
         for group in groups
-        if group and group[0][1] and group[0][0] not in has
+        if group[0][1] and group[0][0] not in blocked
         for name, content in group
     )
-    return html[: end.start()] + tags + html[end.start() :]
-
-
-def _escape(value: str) -> str:
-    return _ESCAPED.sub(lambda character: f"&#{ord(character[0])};", value)
+    return html[: end.start()] + tags + html[end.start() :] if tags else None
 
 
 PLAYER = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Player</title><style>html,body{height:100%;margin:0;overflow:hidden;background:#000}video{display:block;width:100%;height:100%;object-fit:cover}</style></head><body><video src="og.mp4" poster="og.png" autoplay muted loop playsinline></video></body></html>\n'

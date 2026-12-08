@@ -35,7 +35,7 @@ from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from holon._markdown import MARKDOWN_TYPE, markdown, prefers_markdown
-from holon._preview import PLAYER, Media, media, with_preview
+from holon._preview import PLAYER, media, with_preview
 from holon.context import _Request, _request
 from holon.ext.events import Events
 
@@ -237,8 +237,8 @@ def _page(directory: Path | None, scope: Scope) -> Response:
     if found is None:
         if (
             path == "/og-player.html"
-            and (preview := _previewed(directory))
-            and preview.video
+            and _file(directory, "/og.png")
+            and _file(directory, "/og.mp4")
         ):
             return Response(PLAYER, media_type="text/html", headers=_NOSNIFF)
         source = _twinned(directory, path) if path.endswith(".md") else None
@@ -257,11 +257,13 @@ def _page(directory: Path | None, scope: Scope) -> Response:
             return _markdown_response(markdown(_read(name)), headers=headers)
         reference = "./" + _twin(raw.rsplit("/", 1)[-1], index)
         headers["link"] = f'<{reference}>; rel="alternate"; type="{MARKDOWN_TYPE}"'
-        if preview := _previewed(directory):
-            scheme = request.get("x-forwarded-proto", "http")
+        if png := _file(directory, "/og.png"):
+            preview = media(png[0], _file(directory, "/og.mp4") is not None)
+            scheme = request.get("x-forwarded-proto", scope["scheme"])
             host = request.get("x-forwarded-host", request.get("host"))
             page = with_preview(_read(name), f"{scheme}://{host}", raw, preview)
-            return Response(page.encode(), media_type=kind, headers=headers)
+            if page is not None:
+                return Response(page, media_type=kind, headers=headers)
     return FileResponse(name, media_type=kind, headers=headers)
 
 
@@ -299,13 +301,6 @@ def _file(directory: Path, path: str) -> tuple[Path, bool] | None:
     except (OSError, ValueError):
         pass
     return None
-
-
-def _previewed(directory: Path) -> Media | None:
-    png = _file(directory, "/og.png")
-    if png is None:
-        return None
-    return media(png[0], _file(directory, "/og.mp4") is not None)
 
 
 def _twin(path: str, index: bool) -> str:

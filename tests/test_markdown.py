@@ -9,11 +9,13 @@ HTML = "text/html; charset=utf-8"
 
 
 @asynccontextmanager
-async def site(root: Path, files: dict[str, str]):
+async def site(root: Path, files: dict[str, str | bytes]):
     root.mkdir()
-    for name, text in files.items():
+    for name, contents in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).write_text(text)
+        (root / name).write_bytes(
+            contents.encode() if isinstance(contents, str) else contents
+        )
     async with frontend_client(root) as http:
         yield http
 

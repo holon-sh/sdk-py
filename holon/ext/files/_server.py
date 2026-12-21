@@ -52,6 +52,7 @@ from holon.ext.files._wire import (
     EXTENSION,
     DownloadTarget,
     UploadTarget,
+    accept_lists,
     b64url,
     declared,
     digest_required,
@@ -443,12 +444,15 @@ def _inspect(
         if file.id in seen:
             raise _Refused(f"Two file arguments share the id {file.id!r}.")
         seen.add(file.id)
-        max_size, accept = rules.get("maxSize"), rules.get("accept")
+        max_size = rules.get("maxSize")
         if isinstance(max_size, int) and file.size > max_size:
             raise _Refused(
                 f"File {label} is larger than this tool accepts ({max_size} bytes)."
             )
-        if isinstance(accept, list) and not _accepted(accept, file.mimeType, file.name):
+        if any(
+            not _accepted(accept, file.mimeType, file.name)
+            for accept in accept_lists(marked)
+        ):
             raise _Refused(f"This tool does not accept the type of file {label}.")
         verify = digest_required(marked)
         digest = file.digest.value if verify and file.digest else None

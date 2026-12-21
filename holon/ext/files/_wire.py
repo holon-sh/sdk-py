@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, NotRequired, TypeVar
 
 import httpx2
-from jsonschema import Draft202012Validator, SchemaError
+from jsonschema import Draft7Validator, Draft202012Validator, SchemaError
+from jsonschema.validators import validator_for
 from mcp.types import (
     CallToolResult,
     ClientCapabilities,
@@ -189,10 +190,30 @@ def _is_json_value(value: Any) -> bool:
     return False
 
 
+def _has_tuple_items(node: Any) -> bool:
+    if isinstance(node, Mapping):
+        if isinstance(node.get("items"), list):
+            return True
+        return any(_has_tuple_items(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_tuple_items(item) for item in node)
+    return False
+
+
+def accept_lists(schema: Mapping[str, Any]) -> list[list[Any]]:
+    all_accept = schema.get("_x_mcp_file_accept_all")
+    if isinstance(all_accept, list):
+        return [group for group in all_accept if isinstance(group, list)]
+    rules = schema.get("x-mcp-file")
+    accept = rules.get("accept") if isinstance(rules, Mapping) else None
+    return [accept] if isinstance(accept, list) else []
+
+
 def _merge_file_schema(group: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
     marked = [node for node in group if isinstance(node.get("x-mcp-file"), Mapping)]
     primary = marked[0]
     descriptor: dict[str, Any] = {}
+    accepts: list[list[Any]] = []
     for node in marked:
         for key, val in node["x-mcp-file"].items():
             if (
@@ -201,6 +222,9 @@ def _merge_file_schema(group: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
                 and isinstance(descriptor.get("maxSize"), int)
             ):
                 descriptor["maxSize"] = min(descriptor["maxSize"], val)
+            elif key == "accept" and isinstance(val, list):
+                accepts.append(val)
+                descriptor["accept"] = val
             else:
                 descriptor[key] = val
     required: list[str] = []
@@ -213,6 +237,8 @@ def _merge_file_schema(group: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
     merged: dict[str, Any] = {**primary, "x-mcp-file": descriptor}
     if required:
         merged["required"] = required
+    if len(accepts) > 1:
+        merged["_x_mcp_file_accept_all"] = accepts
     return merged
 
 
@@ -222,12 +248,20 @@ def walk_files(
     visit: Callable[[Any, Mapping[str, Any]], Any],
 ) -> Any:
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
-    validator = Draft202012Validator(schema)
+    default_cls = Draft7Validator if _has_tuple_items(schema) else Draft202012Validator
+    validator: Any = validator_for(schema, default=default_cls)(schema)
 
     def matches(val: Any, branch: Mapping[str, Any]) -> bool:
         try:
             return next(validator.descend(val, branch), None) is None
-        except (Unresolvable, LookupError, TypeError, ValueError, SchemaError):
+        except (
+            Unresolvable,
+            LookupError,
+            TypeError,
+            ValueError,
+            SchemaError,
+            AttributeError,
+        ):
             return True
 
     def expand_conj(

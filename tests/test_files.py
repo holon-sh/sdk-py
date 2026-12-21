@@ -775,3 +775,117 @@ def test_union_file_and_metadata_maps_and_allof_digest_requirements(tmp_path):
     assert received_calls[1][1] == b"report"
     calls = tool_calls(seen)
     assert calls[1]["params"]["arguments"]["doc"]["digest"] == digest(b"report")
+
+
+def test_draft7_union_tuples_and_allof_accept_restrictions(tmp_path):
+    draft7_tool = {
+        "name": "upload_pair",
+        "inputSchema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "pair": {
+                    "anyOf": [
+                        {"type": "array", "items": [file_input_schema()]},
+                        {"type": "null"},
+                    ]
+                },
+                "image": {
+                    "allOf": [
+                        file_input_schema(accept=["image/*"]),
+                        file_input_schema(accept=[".txt", ".png"]),
+                    ]
+                },
+            },
+        },
+    }
+    storage = LocalStorage(tmp_path / "storage")
+    files_mw = FileServer(
+        storage, tools={"upload_pair": draft7_tool}.get, max_inline_bytes=1024
+    )
+    received: list[bytes] = []
+
+    async def list_tools(ctx, params):
+        return ListToolsResult(tools=[Tool.model_validate(draft7_tool)])
+
+    async def call_tool(ctx, params):
+        args = params.arguments or {}
+        if args.get("pair"):
+            received.append(await ReceivedFile(args["pair"][0]).read())
+        if "image" in args:
+            received.append(await ReceivedFile(args["image"]).read())
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    server = Server("d7", on_list_tools=list_tools, on_call_tool=call_tool)
+    server.extensions[EXTENSION] = files_mw.settings()
+    server.middleware.insert(0, files_mw)
+    app = server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        custom_starlette_routes=[Mount("/mcp/files", app=storage.app)],
+    )
+
+    async def body():
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as raw:
+            ok_pair = (
+                await rpc(
+                    raw,
+                    "tools/call",
+                    {"name": "upload_pair", "arguments": {"pair": [text_file(data=b"abc")]}},
+                )
+            ).json()
+            assert not ok_pair["result"].get("isError")
+
+            # note.txt matches [".txt", ".png"] but fails ["image/*"] -> rejected.
+            bad_txt = (
+                await rpc(
+                    raw,
+                    "tools/call",
+                    {
+                        "name": "upload_pair",
+                        "arguments": {
+                            "image": text_file(
+                                data=b"hi", name="note.txt", mimeType="text/plain"
+                            )
+                        },
+                    },
+                )
+            ).json()
+            assert bad_txt["result"]["isError"] is True
+
+            # photo.jpg matches ["image/*"] but fails [".txt", ".png"] -> rejected.
+            bad_jpg = (
+                await rpc(
+                    raw,
+                    "tools/call",
+                    {
+                        "name": "upload_pair",
+                        "arguments": {
+                            "image": text_file(
+                                data=b"hi", name="photo.jpg", mimeType="image/jpeg"
+                            )
+                        },
+                    },
+                )
+            ).json()
+            assert bad_jpg["result"]["isError"] is True
+
+            # photo.png matches both ["image/*"] and [".txt", ".png"] -> accepted.
+            ok_png = (
+                await rpc(
+                    raw,
+                    "tools/call",
+                    {
+                        "name": "upload_pair",
+                        "arguments": {
+                            "image": text_file(
+                                data=b"png", name="photo.png", mimeType="image/png"
+                            )
+                        },
+                    },
+                )
+            ).json()
+            assert not ok_png["result"].get("isError")
+
+    run(app, body)
+    assert received == [b"abc", b"png"]

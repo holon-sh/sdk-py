@@ -38,6 +38,8 @@ from holon.ext.files._wire import (
     Rejected,
     UploadRequiredResult,
     UploadTarget,
+    accept_lists,
+    accepted_file,
     b64url,
     check_target,
     declared,
@@ -349,7 +351,15 @@ class Transfers:
                 raise self.fail(
                     f"{_file_name(file.name)!r} is larger than the tool accepts"
                 )
-            if any(digest_required(candidate) for candidate in candidates):
+            viable = [
+                candidate
+                for candidate in candidates
+                if all(
+                    accepted_file(accept, file.mime_type, file.name)
+                    for accept in accept_lists(candidate)
+                )
+            ] or candidates
+            if any(digest_required(candidate) for candidate in viable):
                 hasher = hashlib.sha256()
                 async for chunk in file._chunks(size):
                     hasher.update(chunk)

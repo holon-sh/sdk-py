@@ -260,6 +260,16 @@ def file_alternatives(schema: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [schema]
 
 
+def accepted_file(accept: Sequence[Any], mime_type: str, name: str | None) -> bool:
+    media = mime_type.split(";")[0].strip().lower()
+    return any(
+        (name or "").lower().endswith(entry)
+        if entry.startswith(".")
+        else entry == media or (entry.endswith("/*") and media.startswith(entry[:-1]))
+        for entry in (item.strip().lower() for item in accept if isinstance(item, str))
+    )
+
+
 def _merge_file_schema(group: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
     marked = [node for node in group if isinstance(node.get("x-mcp-file"), Mapping)]
     primary = marked[0]

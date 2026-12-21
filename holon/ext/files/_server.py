@@ -53,6 +53,7 @@ from holon.ext.files._wire import (
     DownloadTarget,
     UploadTarget,
     accept_lists,
+    accepted_file,
     b64url,
     declared,
     digest_required,
@@ -438,7 +439,7 @@ def _check_alternative(
             f"File {label} is larger than this tool accepts ({max_size} bytes)."
         )
     if any(
-        not _accepted(accept, file.mimeType, file.name)
+        not accepted_file(accept, file.mimeType, file.name)
         for accept in accept_lists(candidate)
     ):
         raise _Refused(f"This tool does not accept the type of file {label}.")
@@ -497,16 +498,6 @@ def _inspect(
     if inline > max_inline_bytes:
         raise _Refused("The inline file data is larger than this server accepts.")
     return received, owed
-
-
-def _accepted(accept: list[Any], mime_type: str, name: str | None) -> bool:
-    media = mime_type.split(";")[0].strip().lower()
-    return any(
-        (name or "").lower().endswith(entry)
-        if entry.startswith(".")
-        else entry == media or (entry.endswith("/*") and media.startswith(entry[:-1]))
-        for entry in (item.strip().lower() for item in accept if isinstance(item, str))
-    )
 
 
 def _rfc3339(when: float) -> str:

@@ -1004,3 +1004,63 @@ def test_default_annotations_do_not_switch_dialect_and_anyof_file_alternatives_f
     run(app, body)
     assert seen_args[0] == {"payload": [{"title": "Report"}]}
     assert len(seen_args) == 2
+
+    # Client narrows viable alternatives by accept rules before deciding whether to compute a digest.
+    unsigned_or_signed = {
+        "name": "put_doc",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc": {
+                    "anyOf": [
+                        {
+                            "allOf": [
+                                file_input_schema(accept=["text/plain"]),
+                                {"not": {"required": ["digest"]}},
+                            ]
+                        },
+                        file_input_schema(accept=["image/*"], digest=True),
+                    ]
+                }
+            },
+            "required": ["doc"],
+        },
+    }
+    storage2 = LocalStorage(tmp_path / "storage2")
+    mw2 = FileServer(
+        storage2, tools={"put_doc": unsigned_or_signed}.get, max_inline_bytes=1024
+    )
+
+    async def list2(ctx, params):
+        return ListToolsResult(tools=[Tool.model_validate(unsigned_or_signed)])
+
+    async def call2(ctx, params):
+        await ReceivedFile((params.arguments or {})["doc"]).read()
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    srv2 = Server("dig", on_list_tools=list2, on_call_tool=call2)
+    srv2.extensions[EXTENSION] = mw2.settings()
+    srv2.middleware.insert(0, mw2)
+    app2 = srv2.streamable_http_app(stateless_http=True, json_response=True)
+    seen2: list[dict] = []
+
+    def hc2():
+        return httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=recording(app2, seen2))
+        )
+
+    c2 = App(
+        {"name": "caller", "version": "1"},
+        "dig",
+        generated(unsigned_or_signed),
+        {"dig": {"endpoint": ENDPOINT, "http_client": hc2}},
+    )
+
+    async def body2():
+        await c2.tools.put_doc(doc=File(b"hi", name="note.txt", mime_type="text/plain"))
+        await c2.tools.put_doc(doc=File(b"png", name="pic.png", mime_type="image/png"))
+
+    run(app2, body2)
+    calls2 = tool_calls(seen2)
+    assert "digest" not in calls2[0]["params"]["arguments"]["doc"]
+    assert calls2[1]["params"]["arguments"]["doc"]["digest"] == digest(b"png")

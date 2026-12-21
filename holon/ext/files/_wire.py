@@ -190,13 +190,57 @@ def _is_json_value(value: Any) -> bool:
     return False
 
 
+_SCHEMA_MAP_KEYS = frozenset(
+    {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    }
+)
+_SCHEMA_VALUE_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "unevaluatedProperties",
+        "propertyNames",
+        "contains",
+        "items",
+        "prefixItems",
+        "additionalItems",
+        "unevaluatedItems",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contentSchema",
+        "allOf",
+        "anyOf",
+        "oneOf",
+    }
+)
+
+
 def _has_tuple_items(node: Any) -> bool:
-    if isinstance(node, Mapping):
-        if isinstance(node.get("items"), list):
-            return True
-        return any(_has_tuple_items(v) for v in node.values())
-    if isinstance(node, list):
-        return any(_has_tuple_items(item) for item in node)
+    if not isinstance(node, Mapping):
+        return False
+    if isinstance(node.get("items"), list):
+        return True
+    for key, val in node.items():
+        if key in _SCHEMA_MAP_KEYS and isinstance(val, Mapping):
+            if any(
+                isinstance(sub, Mapping) and _has_tuple_items(sub)
+                for sub in val.values()
+            ):
+                return True
+        elif key in _SCHEMA_VALUE_KEYS:
+            if isinstance(val, Mapping) and _has_tuple_items(val):
+                return True
+            if isinstance(val, list) and any(
+                isinstance(sub, Mapping) and _has_tuple_items(sub) for sub in val
+            ):
+                return True
     return False
 
 
@@ -207,6 +251,13 @@ def accept_lists(schema: Mapping[str, Any]) -> list[list[Any]]:
     rules = schema.get("x-mcp-file")
     accept = rules.get("accept") if isinstance(rules, Mapping) else None
     return [accept] if isinstance(accept, list) else []
+
+
+def file_alternatives(schema: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    alts = schema.get("_x_mcp_file_alternatives")
+    if isinstance(alts, list) and alts:
+        return [alt for alt in alts if isinstance(alt, Mapping)]
+    return [schema]
 
 
 def _merge_file_schema(group: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
@@ -328,11 +379,18 @@ def walk_files(
             expanded.extend(expand_groups(group, value, json_val))
         if not expanded:
             return value
-        for group in expanded:
-            if any(isinstance(node.get("x-mcp-file"), Mapping) for node in group):
-                replaced = visit(value, _merge_file_schema(group))
-                if replaced is not None:
-                    return replaced
+        marked_groups = [
+            _merge_file_schema(group)
+            for group in expanded
+            if any(isinstance(node.get("x-mcp-file"), Mapping) for node in group)
+        ]
+        if marked_groups:
+            effective = marked_groups[0]
+            if len(marked_groups) > 1:
+                effective = {**effective, "_x_mcp_file_alternatives": marked_groups}
+            replaced = visit(value, effective)
+            if replaced is not None:
+                return replaced
         if isinstance(value, dict):
             result: dict[str, Any] = {}
             for key, item in value.items():

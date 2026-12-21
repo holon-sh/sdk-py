@@ -889,3 +889,118 @@ def test_draft7_union_tuples_and_allof_accept_restrictions(tmp_path):
 
     run(app, body)
     assert received == [b"abc", b"png"]
+
+
+def test_default_annotations_do_not_switch_dialect_and_anyof_file_alternatives_fallback(
+    tmp_path,
+):
+    tool = {
+        "name": "process",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "options": {
+                    "type": "object",
+                    "default": {"items": []},
+                },
+                "payload": {
+                    "anyOf": [
+                        {"type": "array", "prefixItems": [file_input_schema()]},
+                        {
+                            "type": "array",
+                            "prefixItems": [
+                                {
+                                    "type": "object",
+                                    "properties": {"title": {"type": "string"}},
+                                    "required": ["title"],
+                                }
+                            ],
+                        },
+                    ]
+                },
+                "attachment": {
+                    "anyOf": [
+                        {
+                            "allOf": [
+                                file_input_schema(accept=["image/*"]),
+                                file_input_schema(accept=[".png", ".txt"]),
+                            ]
+                        },
+                        file_input_schema(accept=["text/plain"]),
+                    ]
+                },
+            },
+        },
+    }
+    storage = LocalStorage(tmp_path / "storage")
+    files_mw = FileServer(storage, tools={"process": tool}.get, max_inline_bytes=1024)
+    seen_args: list[dict] = []
+
+    async def list_tools(ctx, params):
+        return ListToolsResult(tools=[Tool.model_validate(tool)])
+
+    async def call_tool(ctx, params):
+        args = params.arguments or {}
+        if "attachment" in args:
+            await ReceivedFile(args["attachment"]).read()
+        seen_args.append(args)
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    server = Server("mixed", on_list_tools=list_tools, on_call_tool=call_tool)
+    server.extensions[EXTENSION] = files_mw.settings()
+    server.middleware.insert(0, files_mw)
+    app = server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        custom_starlette_routes=[Mount("/mcp/files", app=storage.app)],
+    )
+
+    async def body():
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as raw:
+            # Default annotation {"items": []} must not switch to Draft 7 and break prefixItems metadata tuple.
+            meta_res = (
+                await rpc(
+                    raw,
+                    "tools/call",
+                    {"name": "process", "arguments": {"payload": [{"title": "Report"}]}},
+                )
+            ).json()
+            assert not meta_res["result"].get("isError")
+
+            # Stricter first anyOf alternative fails, second accepts text/plain -> succeeds.
+            txt_res = (
+                await rpc(
+                    raw,
+                    "tools/call",
+                    {
+                        "name": "process",
+                        "arguments": {
+                            "attachment": text_file(
+                                data=b"hi", name="note.txt", mimeType="text/plain"
+                            )
+                        },
+                    },
+                )
+            ).json()
+            assert not txt_res["result"].get("isError")
+
+            # File matching neither anyOf alternative still fails.
+            jpg_res = (
+                await rpc(
+                    raw,
+                    "tools/call",
+                    {
+                        "name": "process",
+                        "arguments": {
+                            "attachment": text_file(
+                                data=b"hi", name="photo.jpg", mimeType="image/jpeg"
+                            )
+                        },
+                    },
+                )
+            ).json()
+            assert jpg_res["result"]["isError"] is True
+
+    run(app, body)
+    assert seen_args[0] == {"payload": [{"title": "Report"}]}
+    assert len(seen_args) == 2

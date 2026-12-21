@@ -43,6 +43,7 @@ from holon.ext.files._wire import (
     declared,
     digest_required,
     expires_at,
+    file_alternatives,
     media_type,
     walk_files,
     writing,
@@ -336,12 +337,19 @@ class Transfers:
             raise self.fail("the server does not accept file arguments")
         for file, entry, marked in sent:
             entry["size"] = size = await file._size()
-            max_size = marked["x-mcp-file"].get("maxSize")
-            if isinstance(max_size, int) and size > max_size:
+            candidates = [
+                candidate
+                for candidate in file_alternatives(marked)
+                if not (
+                    isinstance(max_size := candidate["x-mcp-file"].get("maxSize"), int)
+                    and size > max_size
+                )
+            ]
+            if not candidates:
                 raise self.fail(
                     f"{_file_name(file.name)!r} is larger than the tool accepts"
                 )
-            if digest_required(marked):
+            if any(digest_required(candidate) for candidate in candidates):
                 hasher = hashlib.sha256()
                 async for chunk in file._chunks(size):
                     hasher.update(chunk)

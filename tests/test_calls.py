@@ -5,7 +5,7 @@ import pytest
 from generated import generated
 from mcp.server.lowlevel import Server
 
-from holon.client import App, NoEvents, Own
+from holon.client import App, Own
 from holon.ext.files import File
 
 IDENTITY = {"name": "planner", "version": "1"}
@@ -32,7 +32,7 @@ def test_prepared_calls_are_sent_as_the_wire_object():
 
     def dependency(name, tool):
         tools = generated({"name": tool, "inputSchema": {"type": "object"}})
-        return App(IDENTITY, name, tools, NoEvents, bindings)
+        return App(IDENTITY, name, tools, bindings)
 
     approvals = dependency("approvals", "request")
     reports = dependency("reports", "digest.send")

@@ -66,6 +66,15 @@ await apps.huggingface.tools.hub_search(query="llama")
 # error: "Huggingface" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
 ```
 
+## Acting on behalf of a user or the app
+
+Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically. To call another app on behalf of a specific user (RFC 8693) or as the application itself—including from background tasks after a request ends—narrow the client view:
+
+```python
+await apps.agent.act_as(subject, actor="scheduler").tools.run(prompt=prompt)
+await apps.agent.as_app().tools.health()
+```
+
 ## Community
 
 Ask questions and share what you're building on the [Holon Discord](https://discord.gg/jXExyBdy).

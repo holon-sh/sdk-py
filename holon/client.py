@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -23,6 +30,7 @@ from mcp.client import Transport
 from mcp.client.extension import ClientExtension
 from mcp.client.session import ClientRequestContext
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import (
     LATEST_PROTOCOL_VERSION,
     CallToolRequest,
@@ -45,7 +53,6 @@ from pydantic import TypeAdapter
 from holon._generated import (
     Arguments,
     Generated,
-    Listed,
     Method,
     Output,
     definition,
@@ -67,8 +74,7 @@ from holon._tasks import (
     UpdateParams,
     WorkingTask,
 )
-from holon.context import _acting, _request
-from holon.ext.events._client import AppEvents
+from holon.context import _request
 from holon.ext.files._client import (
     FILES,
     OutcomeUnknownError,
@@ -88,7 +94,6 @@ __all__ = [
     "DetailedTask",
     "FailedTask",
     "InputRequiredTask",
-    "NoEvents",
     "Own",
     "ToolCall",
     "ToolCallError",
@@ -154,8 +159,11 @@ class ToolCall(dict[str, object]):
     """
 
 
-class ToolCallError(RuntimeError):
+class ToolCallError(ToolError, RuntimeError):
     """Raised by ``tools.<name>`` when a tool fails or needs input.
+
+    Subclasses ``mcp.server.mcpserver.exceptions.ToolError`` so uncaught peer errors inside
+    an ``MCPServer`` tool surface their detail to callers instead of a generic failure.
 
     Attributes:
         result: The error or input-required result.
@@ -181,6 +189,47 @@ class ToolCallError(RuntimeError):
         if detail:
             message = f"{message}: {detail}"
         super().__init__(f"{app}.{tool}: {message}")
+
+
+@dataclass(frozen=True)
+class _UserIdentity:
+    subject: str
+    actor: str | None = None
+
+
+@dataclass(frozen=True)
+class _AppIdentity:
+    pass
+
+
+_Identity: TypeAlias = _UserIdentity | _AppIdentity
+
+
+class _HolonAuth(httpx2.Auth):
+    def __init__(self, override: _Identity | None, token: str | None) -> None:
+        self._override = override
+        self._token = token
+
+    def auth_flow(
+        self, request: httpx2.Request
+    ) -> Generator[httpx2.Request, httpx2.Response, None]:
+        if self._token:
+            request.headers["Authorization"] = f"Bearer {self._token}"
+        if isinstance(self._override, _UserIdentity):
+            request.headers["X-Holon-Subject"] = self._override.subject
+            if self._override.actor is not None:
+                request.headers["X-Holon-Actor"] = self._override.actor
+        elif not isinstance(self._override, _AppIdentity):
+            current = _request.get()
+            if current is not None:
+                if current.ended:
+                    if current.token and current.authenticated:
+                        raise RuntimeError(
+                            "Cannot call an environment-bound dependency after its request has ended without act_as(...) or as_app()."
+                        )
+                elif current.token:
+                    request.headers["X-Holon-Context"] = current.token
+        yield request
 
 
 async def _declare_elicitation(
@@ -226,17 +275,18 @@ async def _send(
             continue
         if not (elicit and answered < 10 and isinstance(result, InputRequiredResult)):
             return result
+        requests = result.input_requests or {}
+        if not requests or any(
+            not isinstance(req, ElicitRequest) for req in requests.values()
+        ):
+            return result
         answered += 1
         responses = {
-            key: await elicit(request.params)
-            for key, request in (result.input_requests or {}).items()
-            if isinstance(request, ElicitRequest)
+            key: await elicit(req.params)
+            for key, req in requests.items()
+            if isinstance(req, ElicitRequest)
         }
         state = result.request_state
-
-
-class NoEvents:
-    """The event types of a dependency that lists none."""
 
 
 class Own(Generic[Tools]):
@@ -263,18 +313,17 @@ class Own(Generic[Tools]):
         return ToolCall(app=self._name, name=name, arguments=arguments)
 
 
-class App(Own[Tools], Generic[Tools, Listed]):
+class App(Own[Tools], Generic[Tools]):
     """A dependency, as ``apps.<name>``.
 
-    ``tools.<tool>`` returns structured output or raises :class:`ToolCallError`, ``call_tool`` returns the full
-    result, and ``ext.events`` lists and subscribes to the dependency's events.
+    ``tools.<tool>`` returns structured output or raises :class:`ToolCallError`, and ``call_tool``
+    returns the full result. Environment-bound apps inherit the caller of the active request and
+    expose ``act_as(...)`` and ``as_app()`` views to override identity per call.
 
     Args:
         identity: The application's name and version.
         name: The dependency's name.
         tools: The generated class of its tools. Refer to a tool as ``apps.<name>.Tools.<tool>``.
-        events: The generated class of its event types, or :class:`NoEvents`. Refer to an event type as
-            ``apps.<name>.Events.<event>``.
         bindings: Connection settings by name. When given, only these dependencies are available.
     """
 
@@ -283,15 +332,50 @@ class App(Own[Tools], Generic[Tools, Listed]):
         identity: Mapping[str, str],
         name: str,
         tools: type[Tools],
-        events: type[Listed],
-        bindings: Mapping[str, Binding] | None,
+        bindings: Mapping[str, Binding] | None = None,
+        *,
+        _override: _Identity | None = None,
     ) -> None:
         super().__init__(name, tools)
-        self.Events = events
         self.tools = self.using({})
-        self.ext = _Ext(AppEvents(self))
         self._identity = identity
         self._bindings = bindings
+        self._override = _override
+
+    def act_as(self, subject: str, *, actor: str | None = None) -> App[Tools]:
+        """Return a view of this app calling on behalf of ``subject`` (RFC 8693).
+
+        Args:
+            subject: The person's ``principal.subject``.
+            actor: The app acting for ``subject``, when it is not this app. Empty strings are omitted.
+        """
+        if self._bindings is not None:
+            raise TypeError("act_as is only available on environment-bound apps")
+        trimmed = subject.strip() if isinstance(subject, str) else ""
+        if not trimmed:
+            raise ValueError("act_as requires a non-empty subject")
+        clean_actor = actor.strip() if isinstance(actor, str) else None
+        if not clean_actor:
+            clean_actor = None
+        return App(
+            self._identity,
+            self._name,
+            self.Tools,
+            None,
+            _override=_UserIdentity(trimmed, clean_actor),
+        )
+
+    def as_app(self) -> App[Tools]:
+        """Return a view of this app calling as this application itself, with no user principal."""
+        if self._bindings is not None:
+            raise TypeError("as_app is only available on environment-bound apps")
+        return App(
+            self._identity,
+            self._name,
+            self.Tools,
+            None,
+            _override=_AppIdentity(),
+        )
 
     def using(self, options: CallOptions) -> Tools:
         """Return the tools, called with ``options``."""
@@ -323,22 +407,7 @@ class App(Own[Tools], Generic[Tools, Listed]):
         *args: Arguments.args,
         **kwargs: Arguments.kwargs,
     ) -> object:
-        """Call a tool and return its full MCP result.
-
-        Args:
-            tool: The tool, as ``Tools.<tool>``.
-            options: Timeout, input responses, request state, metadata, and ``elicit``.
-            **kwargs: Tool input. Pass a ``holon.ext.files.File`` where the tool takes a file.
-
-        Returns:
-            The complete result, or an input-required result for questions left unanswered.
-
-        Raises:
-            ValueError: The output does not match the tool's output schema.
-            RuntimeError: The dependency has no endpoint.
-            holon.ext.files.FileTransferError: A file was not sent; the tool did not run.
-            holon.ext.files.OutcomeUnknownError: The call failed after its files were sent.
-        """
+        """Call a tool and return its full MCP result."""
         name, arguments = named(self.Tools, tool, *args, **kwargs)
         return await self._complete(name, options or {}, arguments)
 
@@ -458,21 +527,13 @@ class App(Own[Tools], Generic[Tools, Listed]):
             raise RuntimeError(
                 f"Dependency {self._name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
             )
-        token = os.environ.get(prefix + "TOKEN")
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        request = _request.get()
-        if acting := _acting.get():
-            headers["X-Holon-Subject"] = acting.subject
-            if acting.actor is not None:
-                headers["X-Holon-Actor"] = acting.actor
-        elif request is not None and not request.ended and request.token:
-            headers["X-Holon-Context"] = request.token
+        token = os.environ.get(prefix + "TOKEN") or None
+        auth = _HolonAuth(self._override, token)
         return {
             "endpoint": endpoint,
-            "http_client": partial(http_client, headers=headers),
+            "http_client": partial(http_client, auth=auth),
         }
 
-    # Raises an error from the block as itself, not in the session's ExceptionGroup.
     @asynccontextmanager
     async def _session(
         self,
@@ -505,6 +566,11 @@ class App(Own[Tools], Generic[Tools, Listed]):
                         yield client
                     except Exception as error:  # noqa: BLE001
                         failure = error
+        except ExceptionGroup as group:
+            if failure is None:
+                if len(group.exceptions) == 1:
+                    raise group.exceptions[0] from None
+                raise
         except Exception:
             if failure is None:
                 raise
@@ -513,13 +579,8 @@ class App(Own[Tools], Generic[Tools, Listed]):
 
 
 @dataclass(frozen=True)
-class _Ext(Generic[Listed]):
-    events: AppEvents[Listed]
-
-
-@dataclass(frozen=True)
 class _Calls:
-    app: App[Any, Any]
+    app: App[Any]
     options: CallOptions
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:

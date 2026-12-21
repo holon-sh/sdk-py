@@ -15,7 +15,7 @@ from mcp.types import (
 )
 from pydantic import BaseModel
 
-from holon.client import App, NoEvents, ToolCallError
+from holon.client import App, ToolCallError
 
 QUESTION = "Which size should I ship?"
 ID_ONLY = {
@@ -72,7 +72,6 @@ def exercise(body):
             {"name": "checkout", "version": "1"},
             "orders",
             generated(SHIP, NAG),
-            NoEvents,
             {
                 "orders": {
                     "endpoint": "http://127.0.0.1:8000/mcp",

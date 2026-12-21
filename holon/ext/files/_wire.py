@@ -192,7 +192,11 @@ def walk_files(
             if not isinstance(node, Mapping) or (schema_id := id(node)) in applicable:
                 continue
             applicable[schema_id] = node
-            nested = [*node.get("anyOf", ()), *node.get("oneOf", ())]
+            nested = [
+                *node.get("anyOf", ()),
+                *node.get("oneOf", ()),
+                *node.get("allOf", ()),
+            ]
             pending.extend(reversed(nested))
             if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
                 try:
@@ -211,22 +215,30 @@ def walk_files(
                 if replaced is not None:
                     return replaced
         if isinstance(value, dict):
-            properties = [
-                props
-                for candidate in applicable
-                if isinstance(props := candidate.get("properties"), Mapping)
-            ]
-            return {
-                key: walk(
-                    [
-                        child
-                        for props in properties
-                        if (child := props.get(key)) is not None
-                    ],
-                    item,
-                )
-                for key, item in value.items()
-            }
+            result: dict[str, Any] = {}
+            for key, item in value.items():
+                children: list[Any] = []
+                for candidate in applicable:
+                    matched = False
+                    props = candidate.get("properties")
+                    if isinstance(props, Mapping) and key in props:
+                        children.append(props[key])
+                        matched = True
+                    patterns = candidate.get("patternProperties")
+                    if isinstance(patterns, Mapping):
+                        for pattern, sub in patterns.items():
+                            try:
+                                if re.search(pattern, key):
+                                    children.append(sub)
+                                    matched = True
+                            except re.error:
+                                pass
+                    if not matched and isinstance(
+                        extra := candidate.get("additionalProperties"), Mapping
+                    ):
+                        children.append(extra)
+                result[key] = walk(children, item)
+            return result
         if isinstance(value, list):
             return [
                 walk([_item_schema(schema, index) for schema in applicable], item)

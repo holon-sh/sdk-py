@@ -43,7 +43,7 @@ from starlette import status
 from starlette.responses import Response
 from starlette.routing import Mount, Route, Router
 
-from holon.client import App, NoEvents
+from holon.client import App
 from holon.ext.files import (
     EXTENSION,
     File,
@@ -168,7 +168,6 @@ def client(app, seen, **binding):
         {"name": "caller", "version": "1"},
         "files",
         generated(*TOOLS),
-        NoEvents,
         {"files": {"endpoint": ENDPOINT, "http_client": http_client, **binding}},
     )
 
@@ -354,13 +353,14 @@ def test_the_client_checks_every_upload_request_and_retries_only_after_success()
                 (listed, {"url": origin.replace("//", "//user@") + "/ok"}),
                 (listed, {"url": f"{origin}/ok", "credentials": "include"}),
                 (client(app, seen), {"url": f"{origin}/ok"}),  # plain http, unlisted
+                (client(app, seen), {"url": "https://[64:ff9b::127.0.0.1]:4433/ok"}),  # NAT64 private IPv4
                 (listed, {"path": "/files/ok", "fileId": "another"}),
                 (listed, {"path": "/files/ok", "requestState": None}),  # on the result
             ]:
                 replies.append(upload(**target))
                 with pytest.raises(FileTransferError):
                     await call(files)
-            assert attempts == [] and len(tool_calls(seen)) == 11
+            assert attempts == [] and len(tool_calls(seen)) == 12
 
             # A failed PUT is repeated a bounded number of times, a POST never; no retry.
             seen.clear()
@@ -588,3 +588,30 @@ def test_a_fetch_whose_bytes_break_what_was_declared_keeps_nothing(tmp_path):
     run(app, body)
     assert os.listdir(tmp_path) == ["report.csv"]
     assert (tmp_path / "report.csv").read_bytes() == b"kept"
+
+
+def test_env_bound_file_download_with_omit_drops_holon_headers(monkeypatch):
+    seen_headers: list[tuple[str, dict[str, str]]] = []
+    app = scripted([offer("report")], sink([], {"report": CSV}))
+
+    async def recording_asgi(scope, receive, send):
+        if scope["type"] == "http":
+            seen_headers.append(
+                (scope["path"], {k.decode(): v.decode() for k, v in scope["headers"]})
+            )
+        await app(scope, receive, send)
+
+    async def body():
+        async with listening(recording_asgi) as origin:
+            monkeypatch.setenv("FILES_MCP_URL", f"{origin}/mcp")
+            files = App({"name": "caller", "version": "1"}, "files", generated(*TOOLS))
+            [download] = downloads(await files.act_as("bob").tools.export())
+            assert await download.read() == CSV
+
+    run(app, body)
+    mcp_headers = [h for p, h in seen_headers if p == "/mcp"]
+    dl_headers = [h for p, h in seen_headers if p == "/mcp/files/report"]
+    assert any(h.get("x-holon-subject") == "bob" for h in mcp_headers)
+    assert dl_headers and all(
+        not any(k.startswith("x-holon-") for k in h) for h in dl_headers
+    )

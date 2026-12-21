@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 FILES = advertise(EXTENSION, {"upload": {}, "download": {}})
 _CHUNK = 1 << 16
 _TIMEOUT = httpx2.Timeout(60.0, connect=10.0)
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 # Filename escapes: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
 _QUOTE = {ord('"'): "%22"} | {c: f"%{c:02X}" for c in range(32)}
 
@@ -243,9 +244,21 @@ class Transfers:
                         content=content,
                     )
                     listed = {name.lower() for name in headers}
-                    for name in ("authorization", "cookie", "content-type"):
+                    for name in (
+                        "authorization",
+                        "cookie",
+                        "content-type",
+                        "x-holon-context",
+                        "x-holon-subject",
+                        "x-holon-actor",
+                    ):
                         if name not in listed:
                             request.headers.pop(name, None)
+                    send_auth: httpx2.Auth | httpx2._client.UseClientDefault | None = (
+                        httpx2.USE_CLIENT_DEFAULT
+                        if target["credentials"] == "include"
+                        else None
+                    )
                 else:
                     url = httpx2.URL(target["url"])
                     client = await stack.enter_async_context(
@@ -258,8 +271,9 @@ class Transfers:
                         content=content,
                         extensions={"sni_hostname": url.raw_host.decode()},
                     )
+                    send_auth = None
                 response = await client.send(
-                    request, stream=True, auth=None, follow_redirects=False
+                    request, stream=True, auth=send_auth, follow_redirects=False
                 )
                 stack.push_async_callback(response.aclose)
                 yield response
@@ -276,8 +290,11 @@ class Transfers:
             raise Rejected("its host does not resolve") from None
         for *_, sockaddr in found:
             address = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
-            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-                address = address.ipv4_mapped
+            if isinstance(address, ipaddress.IPv6Address):
+                if address.ipv4_mapped:
+                    address = address.ipv4_mapped
+                elif address in _NAT64:
+                    address = ipaddress.IPv4Address(address.packed[12:])
             if url.scheme == "http":
                 usable = address.is_loopback
             else:

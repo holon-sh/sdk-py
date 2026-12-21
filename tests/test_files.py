@@ -615,3 +615,163 @@ def test_env_bound_file_download_with_omit_drops_holon_headers(monkeypatch):
     assert dl_headers and all(
         not any(k.startswith("x-holon-") for k in h) for h in dl_headers
     )
+
+
+def test_explicit_binding_preserves_holon_headers_on_include_and_drops_on_omit():
+    seen_headers: list[dict[str, str]] = []
+
+    async def transfer(request):
+        seen_headers.append(dict(request.headers))
+        return Response(CSV)
+
+    app = scripted(
+        [
+            offer("inc", credentials="include"),
+            offer("om", credentials="omit"),
+        ],
+        Router(routes=[Route("/{name}", transfer, methods=["GET"])]),
+    )
+
+    def http_client():
+        return httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            headers={"X-Holon-Context": "static-ctx"},
+        )
+
+    files = App(
+        {"name": "caller", "version": "1"},
+        "files",
+        generated(*TOOLS),
+        {"files": {"endpoint": ENDPOINT, "http_client": http_client}},
+    )
+
+    async def body():
+        [inc] = downloads(await files.tools.export())
+        assert await inc.read() == CSV
+        [om] = downloads(await files.tools.export())
+        assert await om.read() == CSV
+
+    run(app, body)
+    assert seen_headers[0].get("x-holon-context") == "static-ctx"
+    assert "x-holon-context" not in seen_headers[1]
+
+
+def test_nat64_address_validation_preserves_ipv6_dial_destination(monkeypatch):
+    import anyio
+
+    from holon.ext.files._client import Transfers
+    from holon.ext.files._wire import Rejected
+
+    transfers = Transfers("files.save")
+    transfers.origins = None
+
+    async def fake_resolve(addr):
+        async def getaddrinfo(host, port, *, type=0):
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (addr, 0, 0, 0))]
+
+        monkeypatch.setattr(anyio, "getaddrinfo", getaddrinfo)
+        return await transfers._address(httpx2.URL("https://storage.example/file"))
+
+    assert asyncio.run(fake_resolve("64:ff9b::808:808")) == "64:ff9b::808:808"
+    with pytest.raises(Rejected):
+        asyncio.run(fake_resolve("64:ff9b::127.0.0.1"))
+
+
+def test_union_file_and_metadata_maps_and_allof_digest_requirements(tmp_path):
+    union_tool = {
+        "name": "tag",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "labels": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": file_input_schema(),
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}},
+                                "required": ["name"],
+                            },
+                        },
+                    ]
+                },
+                "doc": {
+                    "allOf": [
+                        file_input_schema(),
+                        {"required": ["digest"]},
+                    ]
+                },
+            },
+        },
+    }
+    storage = LocalStorage(tmp_path / "storage")
+    files_mw = FileServer(
+        storage, tools={"tag": union_tool}.get, max_inline_bytes=1024
+    )
+    received_calls: list[tuple[dict, bytes | None]] = []
+
+    async def list_tools(ctx, params):
+        return ListToolsResult(tools=[Tool.model_validate(union_tool)])
+
+    async def call_tool(ctx, params):
+        args = params.arguments or {}
+        doc_bytes = None
+        if "doc" in args:
+            doc_bytes = await ReceivedFile(args["doc"]).read()
+        if "labels" in args:
+            for val in args["labels"].values():
+                if isinstance(val, dict) and "id" in val:
+                    await ReceivedFile(val).read()
+        received_calls.append((args, doc_bytes))
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    server = Server("union", on_list_tools=list_tools, on_call_tool=call_tool)
+    server.extensions[EXTENSION] = files_mw.settings()
+    server.middleware.insert(0, files_mw)
+    app = server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        custom_starlette_routes=[Mount("/mcp/files", app=storage.app)],
+    )
+    seen: list[dict] = []
+
+    def http_client():
+        return httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=recording(app, seen))
+        )
+
+    union_client = App(
+        {"name": "caller", "version": "1"},
+        "union",
+        generated(union_tool),
+        {"union": {"endpoint": ENDPOINT, "http_client": http_client}},
+    )
+
+    async def body():
+        # Metadata map branch passes through FileServer without file validation error.
+        await union_client.tools.tag(labels={"region": {"name": "North"}})
+        # File map branch and allOf sibling required:["digest"] both work end-to-end.
+        await union_client.tools.tag(
+            labels={"attach": File(b"hello", name="a.txt")},
+            doc=File(b"report", name="r.txt"),
+        )
+        # Missing digest on wire is rejected by FileServer for allOf-composed schema.
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as raw:
+            bad = (
+                await rpc(
+                    raw,
+                    "tools/call",
+                    {"name": "tag", "arguments": {"doc": text_file(data=b"report")}},
+                )
+            ).json()
+        assert bad["result"]["isError"] is True
+
+    run(app, body)
+    assert received_calls[0] == ({"labels": {"region": {"name": "North"}}}, None)
+    assert received_calls[1][1] == b"report"
+    calls = tool_calls(seen)
+    assert calls[1]["params"]["arguments"]["doc"]["digest"] == digest(b"report")

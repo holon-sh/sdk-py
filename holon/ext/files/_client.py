@@ -244,14 +244,15 @@ class Transfers:
                         content=content,
                     )
                     listed = {name.lower() for name in headers}
-                    for name in (
-                        "authorization",
-                        "cookie",
-                        "content-type",
-                        "x-holon-context",
-                        "x-holon-subject",
-                        "x-holon-actor",
-                    ):
+                    drop: tuple[str, ...] = ("authorization", "cookie", "content-type")
+                    if target["credentials"] == "omit":
+                        drop = (
+                            *drop,
+                            "x-holon-context",
+                            "x-holon-subject",
+                            "x-holon-actor",
+                        )
+                    for name in drop:
                         if name not in listed:
                             request.headers.pop(name, None)
                     send_auth: httpx2.Auth | httpx2._client.UseClientDefault | None = (
@@ -289,20 +290,22 @@ class Transfers:
         except OSError:
             raise Rejected("its host does not resolve") from None
         for *_, sockaddr in found:
-            address = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
-            if isinstance(address, ipaddress.IPv6Address):
-                if address.ipv4_mapped:
-                    address = address.ipv4_mapped
-                elif address in _NAT64:
-                    address = ipaddress.IPv4Address(address.packed[12:])
+            raw = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
+            checked: ipaddress.IPv4Address | ipaddress.IPv6Address = raw
+            dial: ipaddress.IPv4Address | ipaddress.IPv6Address = raw
+            if isinstance(raw, ipaddress.IPv6Address):
+                if raw.ipv4_mapped:
+                    checked = dial = raw.ipv4_mapped
+                elif raw in _NAT64:
+                    checked = ipaddress.IPv4Address(raw.packed[12:])
             if url.scheme == "http":
-                usable = address.is_loopback
+                usable = checked.is_loopback
             else:
                 usable = self._listed(url) or (
-                    address.is_global and not address.is_multicast
+                    checked.is_global and not checked.is_multicast
                 )
             if usable:
-                return str(address)
+                return str(dial)
         raise Rejected("its address is not globally reachable")
 
     async def prepare(

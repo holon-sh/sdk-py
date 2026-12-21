@@ -426,9 +426,24 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
 
 def test_load_supports_absolute_paths(tmp_path):
     script = tmp_path / "abs_server.py"
-    script.write_text('from mcp.server import MCPServer\nserver = MCPServer("abs")\n')
+    script.write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "from mcp.server import MCPServer\n"
+        "@dataclass\n"
+        "class Config:\n"
+        "    name: str\n"
+        'server = MCPServer(Config(name="abs").name)\n'
+    )
     loaded = load(str(script))
     assert loaded.server.name == "abs"
+
+    broken = tmp_path / "broken_server.py"
+    broken.write_text('raise RuntimeError("boom")\n')
+    before = set(sys.modules)
+    with pytest.raises(RuntimeError, match="boom"):
+        load(str(broken))
+    assert set(sys.modules) == before
 
 
 class _Collector(BaseHTTPRequestHandler):

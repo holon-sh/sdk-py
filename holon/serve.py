@@ -10,6 +10,7 @@ import mimetypes
 import os
 import posixpath
 import re
+import secrets
 import socket
 import sys
 from dataclasses import dataclass
@@ -70,11 +71,17 @@ def load(entry: str) -> App:
     """
     path = Path(entry)
     if path.is_absolute():
-        spec = importlib.util.spec_from_file_location(path.stem, path)
+        name = f"_holon_entry_{secrets.token_hex(8)}"
+        spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load {entry}")
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
     else:
         sys.path.insert(0, os.getcwd())
         name = ".".join(PurePath(entry.removesuffix(".py")).parts)

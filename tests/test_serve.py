@@ -23,6 +23,7 @@ from helpers import (
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context, Elicit, Resolve
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -80,7 +81,15 @@ def inspector(seen):
     async def inspect(ctx: Context) -> str:
         trace = {}
         propagate.inject(trace)
-        seen.append((get_context(), set(ctx.headers), trace.get("traceparent")))
+        access = get_access_token()
+        seen.append(
+            (
+                get_context(),
+                access.token if access is not None else None,
+                set(ctx.headers),
+                trace.get("traceparent"),
+            )
+        )
         return "seen"
 
     return server
@@ -105,8 +114,8 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
     )
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
-        for path, headers, expected in [
-            ("/mcp", {"x-holon-context": signed_in}, RequestContext(ann, None)),
+        for path, headers, expected, expected_token in [
+            ("/mcp", {"x-holon-context": signed_in}, RequestContext(ann, None), ""),
             (
                 "/mcp/inspector",
                 {
@@ -117,19 +126,33 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
                     Principal("https://id.example", "ann", "web", [], {}),
                     Caller("reporter", "session"),
                 ),
+                "",
+            ),
+            (
+                "/mcp",
+                {"x-holon-context": holon_context(), "x-holon-caller": REPORTER},
+                RequestContext(None, Caller("reporter", "session")),
+                "",
             ),
             (
                 "/mcp",
                 {"x-holon-caller": REPORTER},
                 RequestContext(None, Caller("reporter", "session")),
+                "",
             ),
-            ("/mcp", {"x-holon-context": holon_context()}, RequestContext(None, None)),
+            (
+                "/mcp",
+                {"x-holon-context": holon_context()},
+                RequestContext(None, None),
+                None,
+            ),
         ]:
             forged = {"x-holon-other": "forged", "authorization": "Bearer forged"}
             headers = {**headers, **forged, "traceparent": TRACEPARENT}
             await call(origin + path, "inspect", headers)
-            admitted, names, traceparent = seen.pop()
+            admitted, token, names, traceparent = seen.pop()
             assert admitted == expected
+            assert token == expected_token
             assert not {name for name in names if name.startswith("x-holon-")}
             assert "authorization" not in names
             assert traceparent == TRACEPARENT
@@ -174,8 +197,9 @@ async def test_outside_holon_the_same_headers_make_an_anonymous_request(monkeypa
             "authorization": "Bearer forged",
         }
         await call(origin + "/mcp", "inspect", headers)
-    [(admitted, _, _)] = seen
+    [(admitted, token, _, _)] = seen
     assert admitted == RequestContext(None, None)
+    assert token is None
 
 
 @asynchronous

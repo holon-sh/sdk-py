@@ -18,6 +18,7 @@ from mcp.server import MCPServer
 from mcp.server.lowlevel import Server
 from mcp.server.mcpserver import Context
 from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
+from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import (
     MCP_METHOD_HEADER,
     MCP_NAME_HEADER,
@@ -33,6 +34,7 @@ from mcp.types import (
     CallToolResult,
     ElicitRequest,
     ElicitRequestFormParams,
+    ElicitRequestURLParams,
     ElicitResult,
     InputRequiredResult,
     ListToolsResult,
@@ -1071,3 +1073,55 @@ def test_default_annotations_do_not_switch_dialect_and_anyof_file_alternatives_f
     calls2 = tool_calls(seen2)
     assert "digest" not in calls2[0]["params"]["arguments"]["doc"]
     assert calls2[1]["params"]["arguments"]["doc"]["digest"] == digest(b"png")
+
+
+def test_file_call_defers_discovery_auth_challenges_to_tools_call_elicitation():
+    elicited: list[str] = []
+
+    async def discover(ctx, params):
+        raise MCPError(code=1002, message="Let caller act as you")
+
+    async def call_tool(ctx, params):
+        if not params.input_responses:
+            return InputRequiredResult(
+                input_requests={
+                    "allow": ElicitRequest(
+                        params=ElicitRequestURLParams(
+                            mode="url",
+                            message="Let caller act as you",
+                            url="https://console.example/delegations",
+                            elicitation_id="allow-1",
+                        )
+                    )
+                },
+                request_state="allow-state",
+            )
+        return CallToolResult(content=[TextContent(type="text", text="done")])
+
+    server = Server("gated", on_call_tool=call_tool)
+
+    async def intercept(ctx, call_next):
+        if ctx.method == "server/discover":
+            return await discover(ctx, ctx.params)
+        return await call_next(ctx)
+
+    server.middleware.insert(0, intercept)
+    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    seen: list[dict] = []
+    dep = client(app, seen)
+
+    async def answer(params):
+        elicited.append(params.url)
+        return ElicitResult(action="accept")
+
+    async def body():
+        res = await dep.call_tool(
+            dep.Tools.save,
+            {"elicit": answer},
+            file=File(b"hello", name="a.txt"),
+        )
+        assert res.result_type == "complete"
+        assert res.content[0].text == "done"
+
+    run(app, body)
+    assert elicited == ["https://console.example/delegations"]

@@ -25,6 +25,7 @@ import anyio
 import httpx2
 from mcp import Client
 from mcp.client.extension import advertise
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, DiscoverResult
 from typing_extensions import TypeVar
 
@@ -333,10 +334,18 @@ class Transfers:
             raise ValueError(
                 f"{self.label}: a File was passed where the tool takes no file"
             )
-        raw = await client.session.send_discover(client.protocol_version)
-        settings = declared(DiscoverResult.model_validate(raw).capabilities)
-        if settings is None:
-            raise self.fail("the server does not accept file arguments")
+        settings: Mapping[str, Any]
+        try:
+            raw = await client.session.send_discover(client.protocol_version)
+        except MCPError as error:
+            if error.error.code not in (1001, 1002):
+                raise
+            settings = {"upload": {}}
+        else:
+            advertised = declared(DiscoverResult.model_validate(raw).capabilities)
+            if advertised is None:
+                raise self.fail("the server does not accept file arguments")
+            settings = advertised
         for file, entry, marked in sent:
             entry["size"] = size = await file._size()
             candidates = [

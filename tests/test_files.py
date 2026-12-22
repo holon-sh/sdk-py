@@ -22,12 +22,14 @@ from helpers import (
 from mcp.server import MCPServer
 from mcp.server.lowlevel import Server
 from mcp.server.mcpserver import Context
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     INVALID_PARAMS,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     CallToolResult,
     ElicitRequest,
     ElicitRequestFormParams,
+    ElicitRequestURLParams,
     ElicitResult,
     InputRequiredResult,
     ListToolsResult,
@@ -172,7 +174,7 @@ def asking():
     )
 
 
-def serve(tmp_path):
+def serve(tmp_path, *, middleware=None):
     """A server whose tools save, check and export files; returns (app, ran)."""
     storage = _TestStorage(tmp_path / "storage")
     files = FileServer(
@@ -200,6 +202,8 @@ def serve(tmp_path):
     server = Server("files", on_list_tools=list_tools, on_call_tool=call_tool)
     server.extensions[EXTENSION] = files.settings()
     server.middleware.insert(0, files)
+    if middleware is not None:
+        server.middleware.insert(0, middleware)
     app = server.streamable_http_app(
         stateless_http=True,
         json_response=True,
@@ -990,3 +994,80 @@ async def test_union_draft7_and_allof_file_schemas(tmp_path):
     assert calls[1]["params"]["arguments"]["doc"]["digest"] == digest(b"report")
     assert "digest" not in calls[2]["params"]["arguments"]["doc"]
     assert calls[3]["params"]["arguments"]["doc"]["digest"] == digest(b"png")
+
+
+@asynchronous
+async def test_file_call_defers_discovery_auth_challenges_and_preserves_bound_continuations(
+    tmp_path,
+):
+    elicited: list[str] = []
+    authorized = False
+    received_data: list[str | None] = []
+
+    async def gate(ctx, call_next):
+        if ctx.method == "server/discover" and not authorized:
+            raise MCPError(code=1002, message="Let caller act as you")
+        return await call_next(ctx)
+
+    async def call_tool(ctx, params):
+        if not params.input_responses:
+            return InputRequiredResult(
+                input_requests={
+                    "allow": ElicitRequest(
+                        params=ElicitRequestURLParams(
+                            mode="url",
+                            message="Let caller act as you",
+                            url="https://console.example/delegations",
+                            elicitation_id="allow-1",
+                        )
+                    )
+                },
+            )
+        received_data.append((params.arguments or {}).get("file", {}).get("data"))
+        return CallToolResult(content=[TextContent(type="text", text="done")])
+
+    # Stateless auth challenge (no request_state): deferred discovery encodes inline bytes after approval.
+    server = Server("gated", on_call_tool=call_tool)
+    server.extensions[EXTENSION] = {"maxInlineBytes": 1024}
+    server.middleware.insert(0, gate)
+    inline_app = server.streamable_http_app(stateless_http=True, json_response=True)
+
+    async def approve(params):
+        nonlocal authorized
+        if isinstance(params, ElicitRequestURLParams):
+            elicited.append(params.url)
+        authorized = True
+        return ElicitResult(action="accept", content={})
+
+    async with inline_app.router.lifespan_context(inline_app):
+        res = await client(inline_app, []).call_tool(
+            client(inline_app, []).Tools.save,
+            {"elicit": approve},
+            file=File(b"hello", name="a.txt"),
+        )
+        assert res.result_type == "complete"
+        assert res.content[0].text == "done"
+
+    assert elicited == ["https://console.example/delegations"]
+    assert received_data == [base64.b64encode(b"hello").decode()]
+
+    # Post-upload stateful continuation (request_state present): original file args stay unchanged.
+    authorized = False
+    app, ran = serve(tmp_path, middleware=gate)
+    seen: list[dict] = []
+    dep = client(app, seen)
+    async with app.router.lifespan_context(app):
+        res = await dep.call_tool(
+            dep.Tools.save,
+            {"elicit": approve},
+            file=File(b"hello", name="a.txt"),
+            note="ask",
+        )
+        assert res.result_type == "complete"
+        assert res.content[0].text == "ok"
+
+    assert (tmp_path / "saved" / "a.txt").read_bytes() == b"hello"
+    assert ran == ["save", "save"]
+    assert all(
+        "data" not in call["params"]["arguments"]["file"] for call in tool_calls(seen)
+    )

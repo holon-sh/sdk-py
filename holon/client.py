@@ -317,7 +317,8 @@ async def _send(
             for key, req in requests.items()
             if isinstance(req, ElicitRequest)
         }
-        await transfers.finish_deferred(client)
+        if not transfers.uploaded and result.request_state is None:
+            await transfers.finish_deferred(client, timeout=options.get("timeout"))
         state = result.request_state
 
 
@@ -532,7 +533,9 @@ class App(Own[Tools], Generic[Tools]):
                 )
             if holds_file(arguments):
                 schema = definition(self.Tools, name)["inputSchema"]
-                arguments = await transfers.prepare(client, schema, arguments)
+                arguments = await transfers.prepare(
+                    client, schema, arguments, timeout=options.get("timeout")
+                )
             result = await _send(client, name, arguments, options, transfers, decode)
         if isinstance(result, CallToolResult):
             remember(result, transfers)

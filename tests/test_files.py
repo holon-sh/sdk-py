@@ -1067,7 +1067,6 @@ def test_file_call_defers_discovery_auth_challenges_to_tools_call_elicitation():
                         )
                     )
                 },
-                request_state="allow-state",
             )
         received_data.append((params.arguments or {}).get("file", {}).get("data"))
         return CallToolResult(content=[TextContent(type="text", text="done")])
@@ -1103,3 +1102,75 @@ def test_file_call_defers_discovery_auth_challenges_to_tools_call_elicitation():
     run(app, body)
     assert elicited == ["https://console.example/delegations"]
     assert received_data == [base64.b64encode(b"hello").decode()]
+
+
+def test_file_call_keeps_arguments_unchanged_for_stateful_post_upload_continuation(
+    tmp_path,
+):
+    app, ran = serve(tmp_path)
+    authorized = False
+
+    async def gated(scope, receive, send):
+        if scope["type"] != "http" or authorized or scope["method"] != "POST":
+            return await app(scope, receive, send)
+        body = b""
+        while True:
+            message = await receive()
+            body += message.get("body", b"")
+            if not message.get("more_body"):
+                break
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("method") == "server/discover":
+            error = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id"),
+                    "error": {"code": 1002, "message": "Let caller act as you"},
+                }
+            ).encode()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": error})
+            return
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await app(scope, replay, send)
+
+    seen: list[dict] = []
+    dep = client(gated, seen)
+
+    async def answer(params):
+        nonlocal authorized
+        authorized = True
+        return ElicitResult(action="accept", content={})
+
+    async def body():
+        res = await dep.call_tool(
+            dep.Tools.save,
+            {"elicit": answer},
+            file=File(b"hello", name="a.txt"),
+            note="ask",
+        )
+        assert res.result_type == "complete"
+        assert res.content[0].text == "ok"
+
+    run(app, body)
+    assert (tmp_path / "saved" / "a.txt").read_bytes() == b"hello"
+    assert ran == ["save", "save"]
+    calls = tool_calls(seen)
+    assert all("data" not in call["params"]["arguments"]["file"] for call in calls)

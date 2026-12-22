@@ -422,6 +422,7 @@ class Transfers:
         client: Client,
         schema: Mapping[str, Any],
         arguments: dict[str, Any],
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         sent: list[tuple[_File, dict[str, Any], Mapping[str, Any]]] = []
 
@@ -441,7 +442,8 @@ class Transfers:
             )
         settings: Mapping[str, Any] | None
         try:
-            raw = await client.session.send_discover(client.protocol_version)
+            with anyio.fail_after(timeout):
+                raw = await client.session.send_discover(client.protocol_version)
         except MCPError as error:
             if error.error.code not in (1001, 1002):
                 raise
@@ -491,11 +493,14 @@ class Transfers:
         await self._encode_inline(settings, entries)
         return replaced
 
-    async def finish_deferred(self, client: Client) -> None:
-        if self._deferred is None:
+    async def finish_deferred(
+        self, client: Client, timeout: float | None = None
+    ) -> None:
+        if self.uploaded or self._deferred is None:
             return
         try:
-            raw = await client.session.send_discover(client.protocol_version)
+            with anyio.fail_after(timeout):
+                raw = await client.session.send_discover(client.protocol_version)
         except MCPError as error:
             if error.error.code in (1001, 1002):
                 return

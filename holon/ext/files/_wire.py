@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal, NotRequired
 
-from jsonschema import Draft7Validator, Draft202012Validator, SchemaError
+from jsonschema import Draft202012Validator, SchemaError
 from jsonschema.validators import validator_for
 from mcp.types import (
     CallToolResult,
@@ -199,74 +199,16 @@ def _is_json_value(value: Any) -> bool:
     return False
 
 
-_SCHEMA_MAP_KEYS = frozenset(
-    {
-        "properties",
-        "patternProperties",
-        "$defs",
-        "definitions",
-        "dependentSchemas",
-        "dependencies",
-    }
-)
-_SCHEMA_VALUE_KEYS = frozenset(
-    {
-        "additionalProperties",
-        "unevaluatedProperties",
-        "propertyNames",
-        "contains",
-        "items",
-        "prefixItems",
-        "additionalItems",
-        "unevaluatedItems",
-        "not",
-        "if",
-        "then",
-        "else",
-        "contentSchema",
-        "allOf",
-        "anyOf",
-        "oneOf",
-    }
-)
-
-
-def _has_tuple_items(node: Any) -> bool:
-    if not isinstance(node, Mapping):
-        return False
-    if isinstance(node.get("items"), list):
-        return True
-    for key, val in node.items():
-        if key in _SCHEMA_MAP_KEYS and isinstance(val, Mapping):
-            if any(
-                isinstance(sub, Mapping) and _has_tuple_items(sub)
-                for sub in val.values()
-            ):
-                return True
-        elif key in _SCHEMA_VALUE_KEYS:
-            if isinstance(val, Mapping) and _has_tuple_items(val):
-                return True
-            if isinstance(val, list) and any(
-                isinstance(sub, Mapping) and _has_tuple_items(sub) for sub in val
-            ):
-                return True
-    return False
-
-
 def accept_lists(schema: Mapping[str, Any]) -> list[list[Any]]:
-    all_accept = schema.get("_x_mcp_file_accept_all")
-    if isinstance(all_accept, list):
-        return [group for group in all_accept if isinstance(group, list)]
+    if (all_accept := schema.get("_x_mcp_file_accept_all")) is not None:
+        return all_accept
     rules = schema.get("x-mcp-file")
     accept = rules.get("accept") if isinstance(rules, Mapping) else None
     return [accept] if isinstance(accept, list) else []
 
 
 def file_alternatives(schema: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    alts = schema.get("_x_mcp_file_alternatives")
-    if isinstance(alts, list) and alts:
-        return [alt for alt in alts if isinstance(alt, Mapping)]
-    return [schema]
+    return schema.get("_x_mcp_file_alternatives") or [schema]
 
 
 def accepted_file(accept: Sequence[Any], mime_type: str, name: str | None) -> bool:
@@ -318,8 +260,7 @@ def walk_files(
     visit: Callable[[Any, Mapping[str, Any]], Any],
 ) -> Any:
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
-    default_cls = Draft7Validator if _has_tuple_items(schema) else Draft202012Validator
-    validator: Any = validator_for(schema, default=default_cls)(schema)
+    validator: Any = validator_for(schema, default=Draft202012Validator)(schema)
 
     def matches(val: Any, branch: Mapping[str, Any]) -> bool:
         try:

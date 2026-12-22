@@ -1,23 +1,7 @@
-from contextlib import asynccontextmanager
-from pathlib import Path
-
-from test_events import asynchronous
-from test_serve import frontend_client
+from helpers import asynchronous, site
 
 MARKDOWN = "text/markdown; charset=utf-8"
 HTML = "text/html; charset=utf-8"
-
-
-@asynccontextmanager
-async def site(root: Path, files: dict[str, str | bytes]):
-    root.mkdir()
-    for name, contents in files.items():
-        (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).write_bytes(
-            contents.encode() if isinstance(contents, str) else contents
-        )
-    async with frontend_client(root) as http:
-        yield http
 
 
 @asynchronous

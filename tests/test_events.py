@@ -1,29 +1,16 @@
 import asyncio
-import base64
 import json
-import socket
-from contextlib import asynccontextmanager
-from functools import partial, wraps
+from functools import partial
 
 import httpx2
 import pytest
-import uvicorn
 from generated import generated
+from helpers import asynchronous, holon_context, mcp_request, serve, served
 from mcp.server import MCPServer, Server
-from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.shared.exceptions import MCPError
-from mcp.shared.inbound import MCP_METHOD_HEADER, MCP_PROTOCOL_VERSION_HEADER
 from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
-from mcp.types import (
-    CLIENT_CAPABILITIES_META_KEY,
-    INTERNAL_ERROR,
-    INVALID_PARAMS,
-    JSONRPC_VERSION,
-    LATEST_PROTOCOL_VERSION,
-    PROTOCOL_VERSION_META_KEY,
-    ErrorData,
-)
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
 from pydantic import BaseModel
 from starlette.applications import Starlette
 from starlette.routing import Mount
@@ -56,14 +43,6 @@ EVENTS = generated(
 )
 
 
-def asynchronous(test):
-    @wraps(test)
-    def run(*args, **kwargs):
-        asyncio.run(asyncio.wait_for(test(*args, **kwargs), timeout=20))
-
-    return run
-
-
 def declare(events=None, **hooks) -> tuple[Events, EventType[dict[str, str], Change]]:
     events = events or Events()
     return events, events.event(
@@ -83,30 +62,6 @@ async def take(changes, count):
     return [(await anext(changes)).event_id for _ in range(count)]
 
 
-async def until(condition):
-    while not condition():
-        await asyncio.sleep(0.01)
-
-
-async def serve(app, port=0, *, timeout_graceful_shutdown=0):
-    sock = socket.create_server(("127.0.0.1", port))
-    server = uvicorn.Server(
-        uvicorn.Config(
-            app,
-            log_level="warning",
-            timeout_graceful_shutdown=timeout_graceful_shutdown,
-        )
-    )
-    task = asyncio.create_task(server.serve(sockets=[sock]))
-    await until(lambda: server.started)
-
-    async def stop():
-        server.should_exit = True
-        await task
-
-    return sock.getsockname()[1], stop
-
-
 @pytest.fixture(autouse=True)
 def inside_holon(monkeypatch):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
@@ -116,60 +71,20 @@ def mounted(events):
     return _asgi(App(MCPServer("boards", extensions=[events], middleware=[events])))
 
 
-def signed_in(user):
-    principal = {"iss": "https://id.example", "sub": user, "client_id": "c"}
-    claims = {
-        "exp": 1900000000,
-        "aud": "https://boards.example",
-        "principal": principal,
-    }
-    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
-    return f"e30.{payload.decode()}.signature"
-
-
-@asynccontextmanager
-async def served(events):
-    port, stop = await serve(mounted(events))
-    try:
-        yield port
-    finally:
-        await stop()
-
-
-def client(port, user=None, path="/mcp"):
-    binding = {"endpoint": f"http://127.0.0.1:{port}{path}"}
+def client(origin, user=None, path="/mcp"):
+    binding = {"endpoint": f"{origin}{path}"}
     if user:
-        headers = {"x-holon-context": signed_in(user)}
+        token = holon_context(
+            principal={"iss": "https://id.example", "sub": user, "client_id": "c"}
+        )
+        headers = {"x-holon-context": token}
         binding["http_client"] = lambda: httpx2.AsyncClient(headers=headers)
     boards = Dependency(IDENTITY, "boards", generated(), EVENTS, {"boards": binding})
     return boards.ext.events
 
 
-def request(method, params, id=1):
-    return {
-        "json": {
-            "jsonrpc": JSONRPC_VERSION,
-            "id": id,
-            "method": method,
-            "params": {
-                **params,
-                "_meta": {
-                    PROTOCOL_VERSION_META_KEY: LATEST_PROTOCOL_VERSION,
-                    CLIENT_CAPABILITIES_META_KEY: {},
-                },
-            },
-        },
-        "headers": {
-            "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-            MCP_PROTOCOL_VERSION_HEADER: LATEST_PROTOCOL_VERSION,
-            MCP_METHOD_HEADER: method,
-        },
-    }
-
-
-async def call(http, port, method, params):
-    url = f"http://127.0.0.1:{port}/mcp"
-    return (await http.post(url, **request(method, params))).json()
+async def call(http, origin, method, params):
+    return (await http.post(f"{origin}/mcp", **mcp_request(method, params))).json()
 
 
 def changed_on(board, cursor=None):
@@ -190,9 +105,9 @@ async def test_a_subscription_hears_what_its_arguments_match_as_shaped_across_a_
         },
     )
     port, stop = await serve(mounted(events))
-    async with client(port).subscribe(EVENTS.board_changed, delivery=delivery)(
-        board="b1"
-    ) as changes:
+    async with client(f"http://127.0.0.1:{port}").subscribe(
+        EVENTS.board_changed, delivery=delivery
+    )(board="b1") as changes:
         say(changed, "b2", "elsewhere")
         say(changed, "b1", "one")
         assert (await anext(changes)).data == {"board": "b1", "text": "ONE"}
@@ -212,8 +127,8 @@ async def test_targeted_events_follow_shared_identity_but_isolate_anonymous_read
     events, changed = declare(
         on_subscribe=lambda context, arguments, id: subscribed.put_nowait(id)
     )
-    async with served(events) as port:
-        reader = client(port, user=user)
+    async with served(mounted(events)) as origin:
+        reader = client(origin, user=user)
         async with reader.subscribe(EVENTS.board_changed)(board="b1", n=1) as first:
             subscription_id = await subscribed.get()
             async with reader.subscribe(EVENTS.board_changed)(
@@ -230,8 +145,8 @@ async def test_targeted_events_follow_shared_identity_but_isolate_anonymous_read
 async def test_an_event_whose_data_breaks_the_listed_schema_ends_the_subscription():
     events, changed = declare()
     async with (
-        served(events) as port,
-        client(port).subscribe(EVENTS.board_changed)(board="b1") as changes,
+        served(mounted(events)) as origin,
+        client(origin).subscribe(EVENTS.board_changed)(board="b1") as changes,
     ):
         changed.emit({"board": "b1"})
         with pytest.raises(ValueError):
@@ -242,9 +157,9 @@ async def test_an_event_whose_data_breaks_the_listed_schema_ends_the_subscriptio
 async def test_a_cursor_from_before_a_restart_is_a_gap():
     events, changed = declare()
     restarted, gaps = declare()[1].cursor(), []
-    async with served(events) as port:
+    async with served(mounted(events)) as origin:
         for delivery in ["push", "poll"]:
-            async with client(port, user="ann").subscribe(
+            async with client(origin, user="ann").subscribe(
                 EVENTS.board_changed,
                 delivery=delivery,
                 cursor=restarted,
@@ -263,8 +178,8 @@ async def test_a_subscription_the_app_ends_is_sent_what_was_emitted_to_it_unless
         ids[arguments["board"]] = id
 
     events, changed = declare(on_subscribe=on_subscribe)
-    async with served(events) as port:
-        boards = client(port, user="ann")
+    async with served(mounted(events)) as origin:
+        boards = client(origin, user="ann")
         async with (
             boards.subscribe(EVENTS.board_changed)(board="closed") as closed,
             boards.subscribe(EVENTS.board_changed)(board="revoked") as revoked,
@@ -308,9 +223,12 @@ async def test_the_messages_on_the_wire_are_the_sketchs():
         delivery=["poll"],
         authorize=lambda context, arguments: arguments["board"] != "secret",
     )
-    async with served(events) as port, httpx2.AsyncClient(timeout=10) as http:
+    async with (
+        served(mounted(events)) as origin,
+        httpx2.AsyncClient(timeout=10) as http,
+    ):
         # A poll from null has no events, and a cursor from before its setup's welcome.
-        now = (await call(http, port, "events/poll", changed_on("b1")))["result"]
+        now = (await call(http, origin, "events/poll", changed_on("b1")))["result"]
         assert (now["events"], now["truncated"], now["hasMore"]) == (
             [],
             False,
@@ -320,7 +238,7 @@ async def test_the_messages_on_the_wire_are_the_sketchs():
             say(changed, "b1", text)
         page = await call(
             http,
-            port,
+            origin,
             "events/poll",
             {**changed_on("b1", now["cursor"]), "maxEvents": 2},
         )
@@ -331,7 +249,7 @@ async def test_the_messages_on_the_wire_are_the_sketchs():
             True,
         )
         rest = await call(
-            http, port, "events/poll", changed_on("b1", page["result"]["cursor"])
+            http, origin, "events/poll", changed_on("b1", page["result"]["cursor"])
         )
         assert [event["eventId"] for event in rest["result"]["events"]] == [
             "two",
@@ -348,17 +266,17 @@ async def test_the_messages_on_the_wire_are_the_sketchs():
                 -32024,
             ),
         ]:
-            assert (await call(http, port, method, params))["error"]["code"] == code
+            assert (await call(http, origin, method, params))["error"]["code"] == code
         with pytest.raises(MCPError) as refused:
-            async with client(port).subscribe(EVENTS.board_locked, delivery="push")(
+            async with client(origin).subscribe(EVENTS.board_locked, delivery="push")(
                 board="b1"
             ):
                 pass
         assert refused.value.error.code == -32026
 
-        url, opened = f"http://127.0.0.1:{port}/mcp", changed.cursor()
+        url, opened = f"{origin}/mcp", changed.cursor()
         async with http.stream(
-            "POST", url, **request("events/stream", changed_on("b1"), id=7)
+            "POST", url, **mcp_request("events/stream", changed_on("b1"), id=7)
         ) as stream:
             frames = (
                 json.loads(frame.data) async for frame in httpx2.EventSource(stream)
@@ -400,15 +318,15 @@ async def test_a_low_level_server_serves_the_events():
     server = Server("boards")
     events.serve(server)
     manager = StreamableHTTPSessionManager(server, stateless=True)
-    port, stop = await serve(
-        Starlette(
-            routes=[Mount("/mcp", app=manager.handle_request)],
-            lifespan=lambda app: manager.run(),
-        )
+    app = Starlette(
+        routes=[Mount("/mcp", app=manager.handle_request)],
+        lifespan=lambda app: manager.run(),
     )
-    async with client(port, path="/mcp/").subscribe(EVENTS.board_changed)(
-        board="b1"
-    ) as changes:
+    async with (
+        served(app) as origin,
+        client(origin, path="/mcp/").subscribe(EVENTS.board_changed)(
+            board="b1"
+        ) as changes,
+    ):
         say(changed, "b1", "hello")
         assert await take(changes, 1) == ["hello"]
-    await stop()

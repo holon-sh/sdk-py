@@ -1,35 +1,28 @@
 """The files extension end to end: a low-level server behind Starlette, with
 its storage under the MCP address, called by holon's client."""
 
-import asyncio
 import base64
 import hashlib
 import json
 import os
-import socket
-from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx2
 import pytest
-import uvicorn
 from generated import generated
+from helpers import (
+    ENDPOINT,
+    asgi_binding,
+    asynchronous,
+    mcp_request,
+    served,
+)
 from mcp.server import MCPServer
 from mcp.server.lowlevel import Server
 from mcp.server.mcpserver import Context
-from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
-from mcp.shared.inbound import (
-    MCP_METHOD_HEADER,
-    MCP_NAME_HEADER,
-    MCP_PROTOCOL_VERSION_HEADER,
-)
 from mcp.types import (
-    CLIENT_CAPABILITIES_META_KEY,
     INVALID_PARAMS,
-    JSONRPC_VERSION,
-    LATEST_PROTOCOL_VERSION,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
-    PROTOCOL_VERSION_META_KEY,
     CallToolResult,
     ElicitRequest,
     ElicitRequestFormParams,
@@ -56,7 +49,6 @@ from holon.ext.files import (
     file_input_schema,
 )
 
-ENDPOINT = "http://127.0.0.1:8000/mcp"
 CSV = b"a,b\n1,2\n"
 TOOLS = [
     {
@@ -157,19 +149,17 @@ def recording(app, seen):
 
 
 def client(app, seen, **binding):
-    def http_client():
-        return httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=recording(app, seen)),
-            headers={"Authorization": "Bearer mcp"},
-            cookies={"session": "secret"},
-        )
-
+    bound = asgi_binding(
+        recording(app, seen),
+        headers={"Authorization": "Bearer mcp"},
+        cookies={"session": "secret"},
+    )
     return App(
         {"name": "caller", "version": "1"},
         "files",
         generated(*TOOLS),
         NoEvents,
-        {"files": {"endpoint": ENDPOINT, "http_client": http_client, **binding}},
+        {"files": {**bound, **binding}},
     )
 
 
@@ -178,25 +168,18 @@ def tool_calls(seen):
     return [body for body in bodies if body["method"] == "tools/call"]
 
 
-def run(app, body):
-    async def main():
-        async with app.router.lifespan_context(app):
-            await body()
-
-    asyncio.run(asyncio.wait_for(main(), timeout=20))
-
-
 async def answer(params):
     return ElicitResult(action="accept", content={})
 
 
-def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
+@asynchronous
+async def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
     (tmp_path / "notes.txt").write_bytes(b"x" * 100)
     app, ran = serve(tmp_path)
     seen = []
     files = client(app, seen)
 
-    async def body():
+    async with app.router.lifespan_context(app):
         await files.tools.save(file=File(b"tiny", name="a.txt"), cover=None)
         [inline] = tool_calls(seen)
         assert inline["params"]["arguments"]["file"]["data"] == "dGlueQ=="
@@ -229,13 +212,13 @@ def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
             response = await raw.post(ENDPOINT, content=replay["body"], headers=headers)
         assert response.json()["error"]["code"] == INVALID_PARAMS
 
-    run(app, body)
     assert (tmp_path / "saved/a.txt").read_bytes() == b"tiny"
     assert (tmp_path / "saved/notes.txt").read_bytes() == b"x" * 100
     assert ran == ["save"] * 3 + ["check"]
 
 
-def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path):
+@asynchronous
+async def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path):
     storage, server, read = LocalStorage(tmp_path), MCPServer("files"), []
 
     async def save(file: ReceivedFile, ctx: Context) -> str:
@@ -245,7 +228,7 @@ def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path):
         return "ok"
 
     server.add_tool(save)
-    [tool] = asyncio.run(server.list_tools())
+    [tool] = await server.list_tools()
     declared = tool.model_dump(by_alias=True, exclude_none=True)
     files = FileServer(storage, tools=lambda name: declared, max_inline_bytes=16)
     server._lowlevel_server.extensions[EXTENSION] = files.settings()
@@ -253,11 +236,9 @@ def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path):
     app = server.streamable_http_app(stateless_http=True, json_response=True)
     app.mount("/mcp/files", storage.app)
 
-    async def body():
-        files = client(app, []).using({"elicit": answer})
-        await files.save(file=File(b"x" * 100))
+    async with app.router.lifespan_context(app):
+        await client(app, []).using({"elicit": answer}).save(file=File(b"x" * 100))
 
-    run(app, body)
     assert read == [b"x" * 100]
 
 
@@ -295,19 +276,6 @@ def scripted(replies, transfers):
     )
 
 
-@asynccontextmanager
-async def listening(app):
-    """Serves ``app`` on a loopback port, for url targets; yields its origin."""
-    sock = socket.create_server(("127.0.0.1", 0))
-    http = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="warning"))
-    serving = asyncio.create_task(http.serve(sockets=[sock]))
-    try:
-        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
-    finally:
-        http.should_exit = True
-        await serving
-
-
 def upload(requestState="s", **target):
     def reply(arguments):
         file_id = arguments["file"]["id"]
@@ -329,72 +297,74 @@ def broken(arguments):
     raise RuntimeError("lost")
 
 
-def test_the_client_checks_every_upload_request_and_retries_only_after_success():
+@asynchronous
+async def test_the_client_checks_every_upload_request_and_retries_only_after_success():
     replies, attempts, seen = [], [], []
     transfers = sink(attempts)
     app = scripted(replies, transfers)
     form = {"fields": [], "fileField": "file"}
 
-    async def body():
-        async with listening(transfers) as origin:
-            listed = client(app, seen, file_origins=[origin])
+    async with (
+        app.router.lifespan_context(app),
+        served(transfers, lifespan="off") as origin,
+    ):
+        listed = client(app, seen, file_origins=[origin])
 
-            async def call(files=listed):
-                return await files.tools.save(file=File(b"0123456789"))
+        async def call(files=listed):
+            return await files.tools.save(file=File(b"0123456789"))
 
-            # Every target is reachable, so only the rule it breaks keeps the
-            # bytes from it.
-            for files, target in [
-                (listed, {"path": "/files/ok", "headers": {"Authorization": "x"}}),
-                (listed, {"path": "/files/ok", "headers": {"X-Forwarded-Host": "e"}}),
-                (listed, {"path": "/files/../files/ok"}),
-                (listed, {"path": "/files/ok", "url": f"{origin}/ok"}),
-                (listed, {"path": "/files/ok", "size": 3}),
-                (listed, {"path": "/files/ok", "form": form}),
-                (listed, {"url": origin.replace("//", "//user@") + "/ok"}),
-                (listed, {"url": f"{origin}/ok", "credentials": "include"}),
-                (client(app, seen), {"url": f"{origin}/ok"}),  # plain http, unlisted
-                (listed, {"path": "/files/ok", "fileId": "another"}),
-                (listed, {"path": "/files/ok", "requestState": None}),  # on the result
-            ]:
-                replies.append(upload(**target))
-                with pytest.raises(FileTransferError):
-                    await call(files)
-            assert attempts == [] and len(tool_calls(seen)) == 11
-
-            # A failed PUT is repeated a bounded number of times, a POST never; no retry.
-            seen.clear()
-            replies.append(upload(path="/files/busy"))
+        # Every target is reachable, so only the rule it breaks keeps the
+        # bytes from it.
+        for files, target in [
+            (listed, {"path": "/files/ok", "headers": {"Authorization": "x"}}),
+            (listed, {"path": "/files/ok", "headers": {"X-Forwarded-Host": "e"}}),
+            (listed, {"path": "/files/../files/ok"}),
+            (listed, {"path": "/files/ok", "url": f"{origin}/ok"}),
+            (listed, {"path": "/files/ok", "size": 3}),
+            (listed, {"path": "/files/ok", "form": form}),
+            (listed, {"url": origin.replace("//", "//user@") + "/ok"}),
+            (listed, {"url": f"{origin}/ok", "credentials": "include"}),
+            (client(app, seen), {"url": f"{origin}/ok"}),  # plain http, unlisted
+            (listed, {"path": "/files/ok", "fileId": "another"}),
+            (listed, {"path": "/files/ok", "requestState": None}),  # on the result
+        ]:
+            replies.append(upload(**target))
             with pytest.raises(FileTransferError):
-                await call()
-            replies.append(upload(path="/files/busy", method="POST", form=form))
-            with pytest.raises(FileTransferError):
-                await call()
-            assert attempts.count(("PUT", None)) > 1
-            assert attempts.count(("POST", None)) == 1
-            assert len(tool_calls(seen)) == 2
+                await call(files)
+        assert attempts == [] and len(tool_calls(seen)) == 11
 
-            # Once the files are sent, failures leave the outcome unknown.
-            attempts.clear()
-            seen.clear()
-            replies.extend([upload(path="/files/ok"), upload(path="/files/ok")])
-            with pytest.raises(OutcomeUnknownError):
-                await call()
-            replies.extend([upload(path="/files/ok"), broken])
-            with pytest.raises(OutcomeUnknownError):
-                await call()
-            assert len(attempts) == 2 and len(tool_calls(seen)) == 4
-
-            # include attaches the credential the client sends to the MCP address.
-            attempts.clear()
-            replies.extend([upload(path="/files/ok", credentials="include"), done])
+        # A failed PUT is repeated a bounded number of times, a POST never; no retry.
+        seen.clear()
+        replies.append(upload(path="/files/busy"))
+        with pytest.raises(FileTransferError):
             await call()
-            assert attempts == [("PUT", "Bearer mcp")]
+        replies.append(upload(path="/files/busy", method="POST", form=form))
+        with pytest.raises(FileTransferError):
+            await call()
+        assert attempts.count(("PUT", None)) > 1
+        assert attempts.count(("POST", None)) == 1
+        assert len(tool_calls(seen)) == 2
 
-    run(app, body)
+        # Once the files are sent, failures leave the outcome unknown.
+        attempts.clear()
+        seen.clear()
+        replies.extend([upload(path="/files/ok"), upload(path="/files/ok")])
+        with pytest.raises(OutcomeUnknownError):
+            await call()
+        replies.extend([upload(path="/files/ok"), broken])
+        with pytest.raises(OutcomeUnknownError):
+            await call()
+        assert len(attempts) == 2 and len(tool_calls(seen)) == 4
+
+        # include attaches the credential the client sends to the MCP address.
+        attempts.clear()
+        replies.extend([upload(path="/files/ok", credentials="include"), done])
+        await call()
+        assert attempts == [("PUT", "Bearer mcp")]
 
 
-def test_a_form_target_on_an_allowed_origin_gets_a_multipart_post():
+@asynchronous
+async def test_a_form_target_on_an_allowed_origin_gets_a_multipart_post():
     received = []
 
     async def receive(request):
@@ -405,16 +375,17 @@ def test_a_form_target_on_an_allowed_origin_gets_a_multipart_post():
     app = scripted(replies, Router())
     fields = [{"name": "key", "value": "k"}, {"name": "policy", "value": "signed"}]
     pdf = File(b"%PDF-1.7 report", name='q3/Q3 "final".pdf')
+    storage = Router(routes=[Route("/upload", receive, methods=["POST"])])
 
-    async def body():
-        storage = Router(routes=[Route("/upload", receive, methods=["POST"])])
-        async with listening(storage) as origin:
-            form = {"fields": fields, "fileField": "file"}
-            url = f"{origin}/upload"
-            replies.extend([upload(url=url, method="POST", form=form), done])
-            await client(app, [], file_origins=[origin]).tools.save(file=pdf)
+    async with (
+        app.router.lifespan_context(app),
+        served(storage, lifespan="off") as origin,
+    ):
+        form = {"fields": fields, "fileField": "file"}
+        url = f"{origin}/upload"
+        replies.extend([upload(url=url, method="POST", form=form), done])
+        await client(app, [], file_origins=[origin]).tools.save(file=pdf)
 
-    run(app, body)
     [(raw, headers)] = received
     boundary = headers["content-type"].split("boundary=")[1].encode()
     assert headers["content-length"] == str(len(raw))
@@ -431,21 +402,10 @@ def test_a_form_target_on_an_allowed_origin_gets_a_multipart_post():
 
 
 def rpc(http, method, params=None, *, declare=True):
-    capabilities = {"extensions": {EXTENSION: {"upload": {}, "download": {}}}}
-    meta = {
-        PROTOCOL_VERSION_META_KEY: LATEST_PROTOCOL_VERSION,
-        CLIENT_CAPABILITIES_META_KEY: capabilities if declare else {},
-    }
-    params = {**(params or {}), "_meta": meta}
-    headers = {
-        "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-        MCP_PROTOCOL_VERSION_HEADER: LATEST_PROTOCOL_VERSION,
-        MCP_METHOD_HEADER: method,
-    }
-    if "name" in params:
-        headers[MCP_NAME_HEADER] = params["name"]
-    body = {"jsonrpc": JSONRPC_VERSION, "id": 1, "method": method, "params": params}
-    return http.post(ENDPOINT, json=body, headers=headers)
+    capabilities = (
+        {"extensions": {EXTENSION: {"upload": {}, "download": {}}}} if declare else {}
+    )
+    return http.post(ENDPOINT, **mcp_request(method, params, capabilities=capabilities))
 
 
 def text_file(file_id="f", data=None, **fields):
@@ -460,83 +420,85 @@ def digest(data):
     return {"algorithm": "sha-256", "value": value.rstrip("=")}
 
 
-def test_the_server_checks_metadata_bytes_and_state_before_the_tool_runs(tmp_path):
+@asynchronous
+async def test_the_server_checks_metadata_bytes_and_state_before_the_tool_runs(
+    tmp_path,
+):
     app, ran = serve(tmp_path)
     good = b"0123456789"
 
-    async def body():
-        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http,
+    ):
 
-            async def call(arguments, name="save", declare=True, **extra):
-                params = {"name": name, "arguments": arguments, **extra}
-                return (await rpc(http, "tools/call", params, declare=declare)).json()
+        async def call(arguments, name="save", declare=True, **extra):
+            params = {"name": name, "arguments": arguments, **extra}
+            return (await rpc(http, "tools/call", params, declare=declare)).json()
 
-            listed = (await rpc(http, "tools/list", declare=False)).json()
-            assert [tool["name"] for tool in listed["result"]["tools"]] == ["export"]
+        listed = (await rpc(http, "tools/list", declare=False)).json()
+        assert [tool["name"] for tool in listed["result"]["tools"]] == ["export"]
 
-            missing = await call({"file": text_file()}, declare=False)
-            assert missing["error"]["code"] == MISSING_REQUIRED_CLIENT_CAPABILITY
-            required = missing["error"]["data"]["requiredCapabilities"]
-            assert required == {"extensions": {EXTENSION: {"upload": {}}}}
+        missing = await call({"file": text_file()}, declare=False)
+        assert missing["error"]["code"] == MISSING_REQUIRED_CLIENT_CAPABILITY
+        required = missing["error"]["data"]["requiredCapabilities"]
+        assert required == {"extensions": {EXTENSION: {"upload": {}}}}
 
-            for name, arguments in [
-                ("save", {"file": text_file(size=5000)}),
-                ("save", {"file": text_file(data=b"0123456789abcdefg")}),
-                ("save", {"file": text_file(data=good) | {"size": 9}}),
-                ("save", {"file": text_file(data=good) | {"data": "not base64!"}}),
-                ("save", {"file": text_file(data=good) | {"data": "é" * 16}}),
-                ("save", {"file": text_file(data=good) | {"data": None}}),
-                (
-                    "check",
-                    {
-                        "files": [
-                            text_file(
-                                data=good, mimeType="image/png", digest=digest(good)
-                            )
-                        ]
-                    },
-                ),
-                ("check", {"files": [text_file(data=good)]}),
-                ("check", {"files": [text_file(data=good, digest=digest(b"x"))]}),
-                ("check", {"files": [text_file(size=0, digest=digest(b"x"))]}),
-                (
-                    "check",
-                    {"files": [text_file("same", b"0123", digest=digest(b"0123"))] * 2},
-                ),
-            ]:
-                result = await call(arguments, name=name)
-                assert result["result"]["isError"] is True, arguments
-            assert ran == []
+        for name, arguments in [
+            ("save", {"file": text_file(size=5000)}),
+            ("save", {"file": text_file(data=b"0123456789abcdefg")}),
+            ("save", {"file": text_file(data=good) | {"size": 9}}),
+            ("save", {"file": text_file(data=good) | {"data": "not base64!"}}),
+            ("save", {"file": text_file(data=good) | {"data": "é" * 16}}),
+            ("save", {"file": text_file(data=good) | {"data": None}}),
+            (
+                "check",
+                {
+                    "files": [
+                        text_file(data=good, mimeType="image/png", digest=digest(good))
+                    ]
+                },
+            ),
+            ("check", {"files": [text_file(data=good)]}),
+            ("check", {"files": [text_file(data=good, digest=digest(b"x"))]}),
+            ("check", {"files": [text_file(size=0, digest=digest(b"x"))]}),
+            (
+                "check",
+                {"files": [text_file("same", b"0123", digest=digest(b"0123"))] * 2},
+            ),
+        ]:
+            result = await call(arguments, name=name)
+            assert result["result"]["isError"] is True, arguments
+        assert ran == []
 
-            # Bytes that do not match the declared size never reach the tool.
-            arguments = {"file": text_file()}
-            requested = (await call(arguments))["result"]
-            [target] = requested["uploads"]
-            assert target["fileId"] == "f" and target["credentials"] == "omit"
-            put = await http.put(f"{ENDPOINT}{target['path']}", content=good[:9])
-            assert put.status_code == status.HTTP_400_BAD_REQUEST
-            state = requested["requestState"]
-            result = await call(arguments, requestState=state)
-            assert result["result"]["isError"] is True and ran == []
-            changed = await call({**arguments, "note": "x"}, requestState=state)
-            forged = await call(arguments, requestState="files.forged")
-            assert changed["error"]["code"] == forged["error"]["code"] == INVALID_PARAMS
+        # Bytes that do not match the declared size never reach the tool.
+        arguments = {"file": text_file()}
+        requested = (await call(arguments))["result"]
+        [target] = requested["uploads"]
+        assert target["fileId"] == "f" and target["credentials"] == "omit"
+        put = await http.put(f"{ENDPOINT}{target['path']}", content=good[:9])
+        assert put.status_code == status.HTTP_400_BAD_REQUEST
+        state = requested["requestState"]
+        result = await call(arguments, requestState=state)
+        assert result["result"]["isError"] is True and ran == []
+        changed = await call({**arguments, "note": "x"}, requestState=state)
+        forged = await call(arguments, requestState="files.forged")
+        assert changed["error"]["code"] == forged["error"]["code"] == INVALID_PARAMS
 
-            exported = (await call({}, name="export", declare=False))["result"]
-            [_, resource] = exported["content"]
-            assert base64.b64decode(resource["resource"]["blob"]) == CSV
-            assert EXTENSION not in exported.get("_meta", {})
-
-    run(app, body)
+        exported = (await call({}, name="export", declare=False))["result"]
+        [_, resource] = exported["content"]
+        assert base64.b64decode(resource["resource"]["blob"]) == CSV
+        assert EXTENSION not in exported.get("_meta", {})
 
 
-def test_a_returned_file_is_fetched_checked_and_saved(tmp_path):
+@asynchronous
+async def test_a_returned_file_is_fetched_checked_and_saved(tmp_path):
     app, ran = serve(tmp_path)
     seen = []
     folder = tmp_path / "downloads"
     folder.mkdir()
 
-    async def body():
+    async with app.router.lifespan_context(app):
         [download] = downloads(await client(app, seen).tools.export())
         assert (download.name, download.mime_type, download.size) == (
             "report.csv",
@@ -551,7 +513,6 @@ def test_a_returned_file_is_fetched_checked_and_saved(tmp_path):
         fetches = [e for e in seen if e["method"] == "GET"]
         assert fetches and not any("authorization" in e["headers"] for e in fetches)
 
-    run(app, body)
     assert ran == ["export"]
 
 
@@ -572,19 +533,23 @@ def offer(name, **target):
     return reply
 
 
-def test_a_fetch_whose_bytes_break_what_was_declared_keeps_nothing(tmp_path):
-    served = {"tampered": b"a,b\n1,3\n", "longer": CSV + b"3,4\n", "shorter": CSV[:-1]}
+@asynchronous
+async def test_a_fetch_whose_bytes_break_what_was_declared_keeps_nothing(tmp_path):
+    served_files = {
+        "tampered": b"a,b\n1,3\n",
+        "longer": CSV + b"3,4\n",
+        "shorter": CSV[:-1],
+    }
     replies = [offer("tampered", digest=digest(CSV)), offer("longer"), offer("shorter")]
-    app = scripted(replies, sink([], served))
+    app = scripted(replies, sink([], served_files))
     (tmp_path / "report.csv").write_bytes(b"kept")
 
-    async def body():
+    async with app.router.lifespan_context(app):
         files = client(app, [])
-        for _ in served:
+        for _ in served_files:
             [download] = downloads(await files.tools.export())
             with pytest.raises(FileTransferError):
                 await download.save(tmp_path, overwrite=True)
 
-    run(app, body)
     assert os.listdir(tmp_path) == ["report.csv"]
     assert (tmp_path / "report.csv").read_bytes() == b"kept"

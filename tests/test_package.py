@@ -122,7 +122,7 @@ async def invalid() -> None:
     await orders.call_tool(orders.Tools.read, id=1)  # type: ignore[call-overload]
     await orders.call_tool(orders.Tools.read)  # type: ignore[call-overload]
     await orders.call_tool(orders.Tools.find, id=1)  # type: ignore[call-overload]
-    await orders.call_tool(orders.Tools.missing)  # type: ignore[attr-defined, call-overload]
+    await orders.call_tool(orders.Tools.missing)  # type: ignore[attr-defined]
     await orders.call_tool("read", id="order-1")  # type: ignore[call-overload]
     await orders.call_tool(orders.tools.read, id="order-1")  # type: ignore[call-overload]
     await orders.call_tool(billing.Tools.charge, amount=1.5)  # type: ignore[call-overload]
@@ -131,12 +131,24 @@ async def invalid() -> None:
     orders.prepare(billing.Tools.charge, amount=1.5)  # type: ignore[arg-type]
     planner.prepare(planner.Tools.plan_week, week="one")  # type: ignore[arg-type]
     planner.tools  # type: ignore[attr-defined]
+    await dynamic.call_tool("plan.week")  # type: ignore[call-overload]
+    await dynamic.call_tool(prepared, extra=1)  # type: ignore[call-overload]
+    await dynamic.tools.plan_week(week=1)  # type: ignore[attr-defined]
     create_apps({"orders": {"url": "http://127.0.0.1:1"}})  # type: ignore[typeddict-item]
 
 carried: list[dict[str, object]] = [
     orders.prepare(orders.Tools.get_order, id="order-1"),
     planner.prepare(planner.Tools.plan_week, week=1),
 ]
+prepared: ToolCall = planner.prepare(planner.Tools.plan_week, week=1)
+from holon.client import App
+
+dynamic = App({"name": "fixtures/scheduler", "version": "1"}, "planner")
+
+async def dispatch() -> ToolResult[object]:
+    await dynamic.start_task(prepared)
+    return await dynamic.act_as("alice", actor="planner").call_tool(prepared, {"timeout": 5})
+
 assert carried == [
     {"app": "orders", "name": "get-order", "arguments": {"id": "order-1"}},
     {"app": "planner", "name": "plan.week", "arguments": {"week": 1}},

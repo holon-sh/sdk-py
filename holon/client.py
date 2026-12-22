@@ -58,6 +58,7 @@ from pydantic import TypeAdapter
 import holon.context as _holon_context
 from holon._generated import (
     Arguments,
+    Caller,
     Generated,
     Method,
     Output,
@@ -162,7 +163,8 @@ class CallOptions(TypedDict, total=False):
 class ToolCall(dict[str, object]):
     """A tool call as data, ``{"app", "name", "arguments"}``, from ``apps.<app>.prepare``.
 
-    It never runs here: pass it in another tool call's arguments, and the app that receives it runs it.
+    It never runs here: pass it in another tool call's arguments, and the receiving app runs it
+    through ``App.call_tool`` or ``App.start_task``.
     """
 
 
@@ -344,20 +346,27 @@ class Own(Generic[Tools]):
         return ToolCall(app=self._name, name=name, arguments=arguments)
 
 
+class _DynamicTools:
+    def __init__(self, caller: Caller) -> None:
+        pass
+
+
 class App(Own[Tools], Generic[Tools]):
     """A dependency, as ``apps.<name>``.
 
     ``tools.<tool>`` returns structured output or raises :class:`ToolCallError`, and ``call_tool``
     returns the full result. Environment-bound apps inherit the caller of the active request and
-    expose ``act_as(...)`` and ``as_app()`` views to override identity per call.
+    expose ``act_as(...)`` and ``as_app()`` views to override identity per call. Construct without
+    ``tools`` to execute dynamic :class:`ToolCall` payloads against a peer known only at runtime.
 
     Args:
         identity: The application's name and version.
         name: The dependency's name.
-        tools: The generated class of its tools. Refer to a tool as ``apps.<name>.Tools.<tool>``.
+        tools: The generated class of its tools, or ``None`` for dynamic :class:`ToolCall` dispatch.
         bindings: Connection settings by name. When given, only these dependencies are available.
     """
 
+    @overload
     def __init__(
         self,
         identity: Mapping[str, str],
@@ -366,9 +375,29 @@ class App(Own[Tools], Generic[Tools]):
         bindings: Mapping[str, Binding] | None = None,
         *,
         _override: _Identity | None = None,
+    ) -> None: ...
+    @overload
+    def __init__(
+        self: App[_DynamicTools],
+        identity: Mapping[str, str],
+        name: str,
+        tools: None = None,
+        bindings: Mapping[str, Binding] | None = None,
+        *,
+        _override: _Identity | None = None,
+    ) -> None: ...
+    def __init__(
+        self,
+        identity: Mapping[str, str],
+        name: str,
+        tools: type[Tools] | None = None,
+        bindings: Mapping[str, Binding] | None = None,
+        *,
+        _override: _Identity | None = None,
     ) -> None:
-        super().__init__(name, tools)
-        self.tools = self.using({})
+        resolved: type[Any] = _DynamicTools if tools is None else tools
+        super().__init__(name, resolved)
+        self.tools: Tools = self.using({})
         self._identity = identity
         self._bindings = bindings
         self._override = _override
@@ -412,6 +441,38 @@ class App(Own[Tools], Generic[Tools]):
         """Return the tools, called with ``options``."""
         return self.Tools(_Calls(self, options))
 
+    def _resolve_call(
+        self,
+        tool: ToolCall | Method[Tools, Arguments, object],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        if isinstance(tool, Mapping):
+            if args or kwargs:
+                raise TypeError(
+                    "ToolCall carries its own arguments; pass options only."
+                )
+            app = tool.get("app")
+            if app != self._name:
+                raise ValueError(f"ToolCall targets app {app!r}, not {self._name!r}.")
+            name = tool.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError("ToolCall requires a non-empty string 'name'.")
+            raw_args = tool.get("arguments", {})
+            if raw_args is None:
+                return name, {}
+            if not isinstance(raw_args, Mapping):
+                raise TypeError("ToolCall 'arguments' must be a mapping.")
+            return name, dict(raw_args)
+        return named(self.Tools, tool, *args, **kwargs)
+
+    @overload
+    async def call_tool(
+        self,
+        tool: ToolCall,
+        options: CallOptions | None = None,
+        /,
+    ) -> ToolResult[object]: ...
     @overload
     async def call_tool(
         self,
@@ -432,16 +493,23 @@ class App(Own[Tools], Generic[Tools]):
     ) -> ToolResult[Output]: ...
     async def call_tool(
         self,
-        tool: Method[Tools, Arguments, object],
+        tool: ToolCall | Method[Tools, Arguments, object],
         options: CallOptions | None = None,
         /,
         *args: Arguments.args,
         **kwargs: Arguments.kwargs,
     ) -> object:
-        """Call a tool and return its full MCP result."""
-        name, arguments = named(self.Tools, tool, *args, **kwargs)
+        """Call a tool or execute a prepared :class:`ToolCall` and return its full MCP result."""
+        name, arguments = self._resolve_call(tool, args, kwargs)
         return await self._complete(name, options or {}, arguments)
 
+    @overload
+    async def start_task(
+        self,
+        tool: ToolCall,
+        options: CallOptions | None = None,
+        /,
+    ) -> ToolResult[object] | CreateTaskResult: ...
     @overload
     async def start_task(
         self,
@@ -462,13 +530,13 @@ class App(Own[Tools], Generic[Tools]):
     ) -> ToolResult[Output] | CreateTaskResult: ...
     async def start_task(
         self,
-        tool: Method[Tools, Arguments, object],
+        tool: ToolCall | Method[Tools, Arguments, object],
         options: CallOptions | None = None,
         /,
         *args: Arguments.args,
         **kwargs: Arguments.kwargs,
     ) -> object:
-        name, arguments = named(self.Tools, tool, *args, **kwargs)
+        name, arguments = self._resolve_call(tool, args, kwargs)
         started: CallToolResult | InputRequiredResult | CreateTaskResult
         started = await self._call(
             name, options or {}, arguments, [FILES, TASKS], STARTED
@@ -530,7 +598,18 @@ class App(Own[Tools], Generic[Tools]):
                     complete=True,
                 )
             if holds_file(arguments):
-                schema = definition(self.Tools, name)["inputSchema"]
+                tool_def = definition(self.Tools, name)
+                if tool_def is not None:
+                    schema: Mapping[str, Any] = tool_def["inputSchema"]
+                else:
+                    listed_tools = await client.session.list_tools()
+                    matched = next(
+                        (item for item in listed_tools.tools if item.name == name),
+                        None,
+                    )
+                    if matched is None:
+                        raise ValueError(f"Unknown tool {self._name}.{name}.")
+                    schema = matched.input_schema
                 arguments = await transfers.prepare(client, schema, arguments)
             result = await _send(client, name, arguments, options, transfers, decode)
         if isinstance(result, CallToolResult):

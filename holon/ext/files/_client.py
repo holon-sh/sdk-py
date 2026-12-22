@@ -35,15 +35,12 @@ from holon.ext.files._wire import (
     TOKEN,
     Digest,
     DownloadTarget,
+    FileRules,
     UploadForm,
     UploadRequiredResult,
     UploadTarget,
-    accept_lists,
-    accepted_file,
     b64url,
     declared,
-    digest_required,
-    file_alternatives,
     media_type,
     walk_files,
     writing,
@@ -352,18 +349,11 @@ class Transfers:
                         headers=headers,
                         content=content,
                     )
-                    listed = {name.lower() for name in headers}
-                    drop: tuple[str, ...] = ("authorization", "cookie", "content-type")
+                    drop = {"authorization", "cookie", "content-type"}
                     if target.credentials == "omit":
-                        drop = (
-                            *drop,
-                            "x-holon-context",
-                            "x-holon-subject",
-                            "x-holon-actor",
-                        )
-                    for name in drop:
-                        if name not in listed:
-                            request.headers.pop(name, None)
+                        drop |= {"x-holon-context", "x-holon-subject", "x-holon-actor"}
+                    for name in drop - {name.lower() for name in headers}:
+                        request.headers.pop(name, None)
                     send_auth: httpx2.Auth | httpx2._client.UseClientDefault | None = (
                         httpx2.USE_CLIENT_DEFAULT
                         if target.credentials == "include"
@@ -439,46 +429,38 @@ class Transfers:
         arguments: dict[str, Any],
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        sent: list[tuple[_File, dict[str, Any], Mapping[str, Any]]] = []
+        sent: list[tuple[_File, dict[str, Any], list[FileRules]]] = []
 
-        def place(value: Any, marked: Mapping[str, Any]) -> Any:
+        def place(value: Any, rules: list[FileRules]) -> Any:
             if not isinstance(value, _File):
                 return None
             entry = {"id": uuid4().hex, "mimeType": value.mime_type}
             if value.name is not None:
                 entry["name"] = value.name
-            sent.append((value, entry, marked))
+            sent.append((value, entry, rules))
             return entry
 
-        replaced: dict[str, Any] = walk_files(schema, arguments, place)
+        replaced: dict[str, Any] = walk_files(schema, arguments, place, narrow=False)
         if holds_file(replaced):
             raise ValueError(
                 f"{self.label}: a File was passed where the tool takes no file"
             )
         settings = await self._discover(client, timeout)
-        for file, entry, marked in sent:
+        for file, entry, alternatives in sent:
             entry["size"] = size = await file._size()
-            candidates = [
-                candidate
-                for candidate in file_alternatives(marked)
-                if not (
-                    isinstance(max_size := candidate["x-mcp-file"].get("maxSize"), int)
-                    and size > max_size
-                )
+            fitting = [
+                rules
+                for rules in alternatives
+                if rules.max_size is None or size <= rules.max_size
             ]
-            if not candidates:
+            if not fitting:
                 raise self.fail(
                     f"{_file_name(file.name)!r} is larger than the tool accepts"
                 )
-            viable = [
-                candidate
-                for candidate in candidates
-                if all(
-                    accepted_file(accept, file.mime_type, file.name)
-                    for accept in accept_lists(candidate)
-                )
-            ] or candidates
-            if any(digest_required(candidate) for candidate in viable):
+            accepting = [
+                rules for rules in fitting if rules.accepts(file.mime_type, file.name)
+            ]
+            if any(rules.digest for rules in accepting or fitting):
                 hasher = hashlib.sha256()
                 async for chunk in file._chunks(size):
                     hasher.update(chunk)
@@ -486,14 +468,12 @@ class Transfers:
                     "algorithm": "sha-256",
                     "value": b64url(hasher.digest()),
                 }
-        entries = [(file, entry) for file, entry, _ in sent]
+            if size:
+                self.owed[entry["id"]] = (file, entry)
         if settings is None:
             self._deferred = True
-            for file, entry in entries:
-                if entry["size"]:
-                    self.owed[entry["id"]] = (file, entry)
-            return replaced
-        await self._encode_inline(settings, entries)
+        else:
+            await self._encode_inline(settings)
         return replaced
 
     async def finish_deferred(
@@ -501,28 +481,22 @@ class Transfers:
     ) -> None:
         if self.uploaded or not self._deferred:
             return
-        advertised = await self._discover(client, timeout)
-        if advertised is None:
-            return
-        self._deferred = False
-        entries = list(self.owed.values())
-        self.owed.clear()
-        await self._encode_inline(advertised, entries)
+        settings = await self._discover(client, timeout)
+        if settings is not None:
+            self._deferred = False
+            await self._encode_inline(settings)
 
-    async def _encode_inline(
-        self,
-        settings: Mapping[str, Any],
-        entries: list[tuple[_File, dict[str, Any]]],
-    ) -> None:
+    async def _encode_inline(self, settings: Mapping[str, Any]) -> None:
+        """Put the smallest files owed in the request itself, as far as the server allows."""
         budget = settings.get("maxInlineBytes")
         budget = budget if isinstance(budget, int) else 0
-        for file, entry in sorted(entries, key=lambda item: item[1]["size"]):
-            if 0 < entry["size"] <= budget:
-                budget -= entry["size"]
-                data = b"".join([chunk async for chunk in file._chunks(entry["size"])])
-                entry["data"] = base64.b64encode(data).decode()
-            elif entry["size"]:
-                self.owed[entry["id"]] = (file, entry)
+        for file, entry in sorted(self.owed.values(), key=lambda item: item[1]["size"]):
+            if entry["size"] > budget:
+                break
+            budget -= entry["size"]
+            data = b"".join([chunk async for chunk in file._chunks(entry["size"])])
+            entry["data"] = base64.b64encode(data).decode()
+            del self.owed[entry["id"]]
         if self.owed and not isinstance(settings.get("upload"), dict):
             raise self.fail("the server takes no file this large")
 

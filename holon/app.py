@@ -30,11 +30,12 @@ from __future__ import annotations
 import dataclasses
 import functools
 import inspect
+import json
 import logging
+import os
 import re
 import types
 import typing
-import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import (
@@ -55,8 +56,10 @@ from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
 from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Elicit, Resolve
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
+from mcp.server.request_state import RequestStateSecurity
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import is_typeddict
 
 from holon.context import RequestContext, get_context
@@ -102,7 +105,7 @@ installation's decision, so either may be ``None``.
 """
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass
 class _Declared:
     effect: Literal["read", "write", "destructive"]
     fn: Callable[..., Any]
@@ -111,11 +114,20 @@ class _Declared:
     idempotent: bool | None = None
     authorize: _Check | None = None
     confirm: _Question | None = None
+    made: Callable[..., Any] | None = None
 
 
-_declared: weakref.WeakKeyDictionary[Callable[..., Any], _Declared] = (
-    weakref.WeakKeyDictionary()
-)
+def _declaration(given: Any) -> _Declared | None:
+    declared: _Declared | None = getattr(given, "__holon__", None)
+    if declared is None or declared.made is given:
+        return declared
+    if declared.made is getattr(given, "__func__", None):
+        return dataclasses.replace(
+            declared, fn=types.MethodType(declared.fn, given.__self__)
+        )
+    raise TypeError(
+        f"{given.__name__} is wrapped after it is declared {declared.effect}, which would drop the declaration: put @{declared.effect} above the other decorators"
+    )
 
 
 class _Confirmed(BaseModel):
@@ -127,9 +139,9 @@ def _declare(declared: _Declared) -> Callable[..., Any]:
     if not callable(fn):
         raise TypeError(f"{declared.effect} takes the function it declares")
     # A second declaration would replace the first, and with it what the first asks before the function runs.
-    if fn in _declared:
+    if (already := getattr(fn, "__holon__", None)) is not None:
         raise TypeError(
-            f"A function is declared once: this one is already declared {_declared[fn].effect}"
+            f"A function is declared once: this one is already declared {already.effect}"
         )
     for name, check in (
         ("authorize", declared.authorize),
@@ -151,7 +163,17 @@ def _declare(declared: _Declared) -> Callable[..., Any]:
             )
         return fn(*args, **kwargs)
 
-    _declared[made] = declared
+    if inspect.iscoroutinefunction(fn) and not guarded:
+        called = made
+
+        @functools.wraps(fn)
+        async def made(*args: Any, **kwargs: Any) -> Any:
+            return await called(*args, **kwargs)
+
+    made.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+    del made.__wrapped__
+    declared.made = made
+    made.__holon__ = declared  # type: ignore[attr-defined]
     return made
 
 
@@ -252,6 +274,19 @@ def destructive(
     return declare
 
 
+def _who(_: Any) -> str:
+    """Everything Holon says of who is calling, which an answer to a question is bound to."""
+    return json.dumps(
+        [
+            (p.issuer, p.subject, p.client_id, p.actor)
+            if (p := get_context().principal)
+            else None,
+            c.app if (c := get_context().caller) else None,
+        ],
+        sort_keys=True,
+    )
+
+
 class App(MCPServer[Any]):
     """An app's ``MCPServer``, with the directory of its page's files when it has a page."""
 
@@ -275,6 +310,16 @@ def define_app(
         page: The directory ``holon-ui/vite`` builds the app's page into: ``Path(__file__).parent / "dist"``.
         **options: What ``MCPServer`` takes besides, such as ``description`` and ``instructions``.
     """
+    for each in ("auth", "token_verifier", "auth_server_provider"):
+        if each in options:
+            # Stated here, it would be a rule that Holon never reads and the installation can contradict.
+            raise TypeError(
+                f"define_app does not take {each}: who may call an app is set on its installation, with holon access set"
+            )
+    options.setdefault(
+        "request_state_security",
+        RequestStateSecurity(keys=[os.urandom(32)], bind_principal=_who),
+    )
     server = App(name, version=version, **options)
     if page is not None:
         server.frontend = page / "web"
@@ -299,7 +344,7 @@ def add_functions(
     paged = getattr(server, "frontend", None) is not None
     listed: set[str] = set()
     for given in functions:
-        declared = _declared.get(given) if callable(given) else None
+        declared = _declaration(given)
         fn = declared.fn if declared else given
         if not callable(fn) or not hasattr(fn, "__name__"):
             raise TypeError(
@@ -329,6 +374,14 @@ def add_functions(
                 f"{name} shows the app's page, but the app defines none: give define_app its page"
             )
         hints = _hints(fn, name)
+        for parameter in inspect.signature(fn).parameters.values():
+            if parameter.kind not in (
+                parameter.POSITIONAL_OR_KEYWORD,
+                parameter.KEYWORD_ONLY,
+            ):
+                raise TypeError(
+                    f"{name}({parameter}): callers give arguments by name; write each one out"
+                )
         arguments = [
             each
             for each in inspect.signature(fn).parameters
@@ -339,12 +392,17 @@ def add_functions(
                 raise TypeError(
                     f"{name}: {each} is not a name for an argument; annotate a parameter with Context to be given who is calling"
                 )
-            _stated(hints.get(each, inspect.Parameter.empty), f"{name}({each})")
+            if each not in hints:
+                raise TypeError(
+                    f"{name}({each}): needs a type, which is what callers are told to send"
+                )
         effect = declared.effect if declared else None
-        server.add_tool(
+        # Asked first: a function that does not say what it returns is refused for that, before anything is made of it.
+        structured = _structured(hints.get("return", inspect.Parameter.empty), name)
+        tool = Tool.from_function(
             _guarded(fn, name, arguments, hints, declared)
             if declared and (declared.authorize or declared.confirm)
-            else fn,
+            else _served(fn, hints, name),
             name=name,
             title=declared.title if declared else None,
             description=description,
@@ -355,10 +413,21 @@ def add_functions(
                 idempotent_hint=declared.idempotent if declared else None,
             ),
             meta={"ui": {"resourceUri": _PAGE}} if declared and declared.page else None,
-            structured_output=_structured(
-                hints.get("return", inspect.Parameter.empty), name
-            ),
+            structured_output=structured,
         )
+
+        arg_model = tool.fn_metadata.arg_model
+        arg_model.model_config["extra"] = "forbid"
+        arg_model.model_rebuild(force=True)
+        tool.parameters = arg_model.model_json_schema(by_alias=True)
+        _stated({"type": "object", **tool.parameters}, name, {})
+        if tool.output_schema is not None:
+            if tool.output_schema.get("type") != "object":
+                raise TypeError(
+                    f"{name} result: a function returns an object, text or nothing"
+                )
+            _stated(tool.output_schema, f"{name} result", {})
+        server._tool_manager._tools[name] = tool
 
 
 def _hints(fn: Callable[..., Any], name: str) -> dict[str, Any]:
@@ -376,49 +445,40 @@ def _injected(annotation: Any) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, McpContext)
 
 
-def _stated(annotation: Any, where: str, seen: frozenset[Any] = frozenset()) -> None:
-    """Refuses a type that says nothing about what it holds, as the reader of TypeScript types does."""
-    if annotation is inspect.Parameter.empty:
-        raise TypeError(
-            f"{where}: needs a type, which is what callers are told to send"
+def _stated(schema: Any, where: str, defs: Mapping[str, Any]) -> None:
+    """Refuses a schema that says nothing somewhere, whichever way its type was spelled."""
+    if (
+        schema is True
+        or not isinstance(schema, dict)
+        or not (
+            schema.keys() & {"type", "$ref", "anyOf", "oneOf", "allOf", "enum", "const"}
         )
-    if get_origin(annotation) is Annotated:
-        annotation = get_args(annotation)[0]
-    if annotation is Any or annotation is object:
-        raise TypeError(
-            f"{where}: {'Any' if annotation is Any else 'object'} says nothing; name the type"
-        )
-    if annotation in (dict, list, set, frozenset, tuple, Mapping, Sequence):
-        raise TypeError(
-            f"{where}: {annotation.__name__} says nothing about what it holds; name its members"
-        )
-    if annotation in seen:
-        return
-    origin, inner = get_origin(annotation), get_args(annotation)
-    if origin in (Union, types.UnionType) or origin in (
-        list,
-        set,
-        frozenset,
-        tuple,
-        Sequence,
     ):
-        for each in inner:
-            if each is not Ellipsis:
-                _stated(each, where, seen)
-    elif origin in (dict, Mapping):
-        if inner[0] is not str:
-            raise TypeError(f"{where}: an object's keys are strings")
-        _stated(inner[1], f"{where}[key]", seen)
-    elif isinstance(annotation, type) and (
-        issubclass(annotation, BaseModel)
-        or is_typeddict(annotation)
-        or dataclasses.is_dataclass(annotation)
+        raise TypeError(f"{where}: says nothing about what it holds; name its type")
+    if (
+        schema.get("type") == "object"
+        and "properties" not in schema
+        and "additionalProperties" not in schema
     ):
-        for member, hint in typing.get_type_hints(
-            annotation, include_extras=True
-        ).items():
-            if not member.startswith("_") and get_origin(hint) is not typing.ClassVar:
-                _stated(hint, f"{where}.{member}", seen | {annotation})
+        raise TypeError(f"{where}: an object with no members named; name them")
+    for name, member in schema.get("properties", {}).items():
+        _stated(member, f"{where}.{name}", defs)
+    if schema.get("additionalProperties", False) is not False:
+        _stated(schema["additionalProperties"], f"{where}[key]", defs)
+    if (
+        "items" in schema
+        or schema.get("type") == "array"
+        and "prefixItems" not in schema
+    ):
+        _stated(schema.get("items", True), f"{where}[]", defs)
+    for each in [
+        *schema.get("prefixItems", []),
+        *schema.get("anyOf", []),
+        *schema.get("oneOf", []),
+    ]:
+        _stated(each, where, defs)
+    for name, each in schema.get("$defs", {}).items():
+        _stated(each, name, defs)
 
 
 def _structured(annotation: Any, name: str) -> bool:
@@ -454,8 +514,63 @@ def _structured(annotation: Any, name: str) -> bool:
         or get_origin(returned) in (dict, Mapping)
     ):
         raise TypeError(f"{name} result: a function returns an object, text or nothing")
-    _stated(returned, f"{name} result")
     return True
+
+
+def _declares(annotation: Any, name: str) -> Callable[[Any], Any]:
+    """What reduces a result to what its type declares, whatever the value carries besides."""
+    if not _structured(annotation, name):
+        empty = annotation is None or annotation is type(None)
+
+        def text(value: Any) -> Any:
+            if empty:
+                return None
+            if value is not None and not isinstance(value, str):
+                raise TypeError(
+                    f"{name} returned a {type(value).__name__}, and its type says text"
+                )
+            return value
+
+        return text
+    adapter = TypeAdapter(annotation, config=None)
+
+    def reduced(value: Any) -> Any:
+        return adapter.dump_python(
+            adapter.validate_python(value, from_attributes=True),
+            mode="json",
+            by_alias=True,
+        )
+
+    return reduced
+
+
+async def _run(fn: Callable[..., Any], given: Mapping[str, Any]) -> Any:
+    """Calls a function off the event loop unless it is async, and awaits whatever it gives back."""
+    if inspect.iscoroutinefunction(fn):
+        return await fn(**given)
+    value = await anyio.to_thread.run_sync(functools.partial(fn, **given))
+    return await value if inspect.isawaitable(value) else value
+
+
+def _served(
+    fn: Callable[..., Any], hints: Mapping[str, Any], name: str
+) -> Callable[..., Any]:
+    declares = _declares(hints["return"], name)
+
+    async def run(**given: Any) -> Any:
+        return declares(await _run(fn, given))
+
+    served: Any = run
+    signature = inspect.signature(fn)
+    served.__signature__ = signature.replace(
+        parameters=[
+            each.replace(annotation=hints[each.name])
+            for each in signature.parameters.values()
+        ],
+        return_annotation=hints["return"],
+    )
+    served.__name__, served.__annotations__ = name, dict(hints)
+    return run
 
 
 def _named(
@@ -474,10 +589,9 @@ def _named(
 async def _asked(
     check: Callable[..., Any], wanted: Sequence[str], given: Mapping[str, Any]
 ) -> Any:
-    result = check(
-        **{each: _context() if each == "ctx" else given[each] for each in wanted}
+    return await _run(
+        check, {each: _context() if each == "ctx" else given[each] for each in wanted}
     )
-    return await result if inspect.isawaitable(result) else result
 
 
 def _guarded(
@@ -527,16 +641,24 @@ def _guarded(
     async def run(**given: Any) -> Any:
         if not isinstance(given.pop(_ASKED), AcceptedElicitation):
             raise ToolError(f"{name} was not confirmed, so it did nothing.")
-        if inspect.iscoroutinefunction(fn):
-            return await fn(**given)
-        return await anyio.to_thread.run_sync(functools.partial(fn, **given))
+        return declares(await _run(fn, given))
 
+    declares = _declares(hints["return"], name)
     answer = Annotated[ElicitationResult[_Confirmed], Resolve(guard)]
     signature = inspect.signature(fn)
     asked = inspect.Parameter(_ASKED, inspect.Parameter.KEYWORD_ONLY, annotation=answer)
     served: Any = run
     served.__signature__ = signature.replace(
-        parameters=[*signature.parameters.values(), asked]
+        parameters=[
+            asked,  # First, so that nothing the function itself resolves runs for a caller who may not use it.
+            *(
+                each.replace(
+                    kind=inspect.Parameter.KEYWORD_ONLY, annotation=hints[each.name]
+                )
+                for each in signature.parameters.values()
+            ),
+        ],
+        return_annotation=hints["return"],
     )
     served.__annotations__ = {**hints, _ASKED: answer}
     del served.__wrapped__

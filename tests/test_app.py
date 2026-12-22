@@ -7,6 +7,7 @@ from typing import Annotated, Any, TypedDict
 import pytest
 from mcp.server import MCPServer
 from mcp.server.apps import APP_MIME_TYPE
+from mcp.server.mcpserver import Resolve
 from mcp.types import ElicitResult, InputRequiredResult, ToolAnnotations
 from pydantic import BaseModel, Field
 
@@ -78,7 +79,12 @@ def test_an_app_is_the_server_its_functions_spell_out(tmp_path: Path) -> None:
     )
     raw.tool(annotations=hints, structured_output=False)(clear)
 
-    assert listed(app) == listed(raw)
+    # The same tools as the MCP SDK lists, but for one thing: an argument a function does not take is refused, where
+    # the SDK would drop it and run.
+    mine = listed(app)
+    for tool in mine:
+        assert tool["input_schema"].pop("additionalProperties") is False
+    assert mine == listed(raw)
     assert app.frontend == tmp_path / "web"
     # A function that asks nothing first is still a function.
     assert greet("Ada") == {"result": "Hello, Ada!"}
@@ -90,6 +96,8 @@ def test_an_app_is_the_server_its_functions_spell_out(tmp_path: Path) -> None:
             assert await client.functions.clear() is None
             with pytest.raises(ToolCallError, match="name"):
                 await client.functions.greet(name=7)
+            with pytest.raises(ToolCallError, match="nme"):
+                await client.functions.greet(name="Ada", nme="Ada")
 
     run(calls)
 
@@ -185,13 +193,17 @@ def test_a_definition_that_cannot_work_fails_where_it_is_defined() -> None:
 
     with pytest.raises(TypeError, match="undescribed needs a docstring"):
         define(undescribed)
-    with pytest.raises(TypeError, match=r"anything\(x\): Any says nothing"):
+    with pytest.raises(
+        TypeError, match=r"anything\.x: says nothing about what it holds"
+    ):
         define(anything)
     with pytest.raises(
-        TypeError, match=r"loose\(x\): dict says nothing about what it holds"
+        TypeError, match=r"loose\.x\[key\]: says nothing about what it holds"
     ):
         define(loose)
-    with pytest.raises(TypeError, match=r"nested\(row\)\.extra: object says nothing"):
+    with pytest.raises(
+        TypeError, match=r"Row\.extra: says nothing about what it holds"
+    ):
         define(nested)
     with pytest.raises(TypeError, match=r"untyped\(x\): needs a type"):
         define(untyped)
@@ -305,7 +317,14 @@ def test_a_function_is_told_who_holon_admitted_and_decides_only_what_the_app_kno
             assert key == "holon:remove.confirm"
             answer = {key: ElicitResult(action="accept", content={})}
             eve = ada.as_({"subject": "ada-eve"})
-            for caller, arguments in [(ada, {"id": "ada-5"}), (eve, {"id": "ada-4"})]:
+            # Nor is the same person's answer given through another app: an answer is bound to all Holon says of
+            # who is calling.
+            mail = ada.as_({"subject": "ada"}, caller="mail")
+            for caller, arguments in [
+                (ada, {"id": "ada-5"}),
+                (eve, {"id": "ada-4"}),
+                (mail, {"id": "ada-4"}),
+            ]:
                 with pytest.raises(Exception, match="requestState"):
                     await caller.call_tool(
                         "remove",
@@ -387,3 +406,116 @@ def test_functions_register_on_a_server_made_with_the_mcp_sdk(
     )
     monkeypatch.chdir(tmp_path)
     assert load("server.py").frontend == tmp_path / "dist" / "web"
+
+
+class User(BaseModel):
+    id: str
+
+
+class Row(User):
+    password_hash: str
+
+
+class Seen(TypedDict):
+    id: str
+
+
+def test_a_result_is_what_its_type_declares_and_no_more() -> None:
+    def find(id: str) -> User:
+        """Finds a user."""
+        return Row(id=id, password_hash="x")
+
+    def seen(id: str) -> Seen:
+        """Sees a user."""
+        return {"id": id, "password_hash": "x"}  # type: ignore[typeddict-unknown-key]
+
+    def named(id: str) -> str:
+        """Names a user."""
+        return {"id": id, "password_hash": "x"}  # type: ignore[return-value]
+
+    def quiet(id: str) -> None:
+        """Says nothing."""
+        return {"id": id, "password_hash": "x"}  # type: ignore[return-value]
+
+    app = define_app(
+        "com.example/users", version="0.1.0", functions=[find, seen, named, quiet]
+    )
+
+    async def calls() -> None:
+        async with connect(app) as client:
+            # A row with more columns than its type sends the ones the type names, in the text and beside it.
+            for name in ("find", "seen"):
+                sent = await client.call_tool(name, {"id": "u1"})
+                assert not isinstance(sent, InputRequiredResult)
+                assert sent.structured_content == {"id": "u1"}
+                assert "password_hash" not in str(sent.model_dump())
+            # Text is text, and nothing is nothing, whatever the function brought back.
+            with pytest.raises(ToolCallError) as refused:
+                await client.functions.named(id="u1")
+            assert "password_hash" not in str(refused.value)
+            assert await client.functions.quiet(id="u1") is None
+
+    run(calls)
+
+
+def test_what_a_function_says_of_itself_is_not_lost_or_overruled() -> None:
+    def logged(fn: Any) -> Any:
+        import functools
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    @destructive(confirm=False)
+    def wipe() -> str:
+        """Wipes."""
+        return "wiped"
+
+    # A decorator put over a declaration would hide it, and the function would be listed as if it said nothing.
+    with pytest.raises(
+        TypeError, match="wipe is wrapped after it is declared destructive"
+    ):
+        define_app("com.example/a", version="1", functions=[logged(wipe)])
+    # Who may call is the installation's to say: a rule written here would be one Holon never reads.
+    with pytest.raises(TypeError, match="define_app does not take auth: who may call"):
+        define_app("com.example/a", version="1", functions=[], auth=object())
+
+    loaded: list[str] = []
+
+    def load(id: str) -> str:
+        loaded.append(id)
+        if id == "nope":
+            raise ToolError("There is no order nope.")
+        return id
+
+    @write(authorize=lambda id, ctx: ctx.principal is not None)
+    def edit(id: str, order: Annotated[str, Resolve(load)]) -> str:
+        """Edits an order."""
+        return f"edited {order}"
+
+    app = define_app("com.example/orders", version="0.1.0", functions=[edit])
+
+    async def calls() -> None:
+        async with connect(app) as anonymous:
+            # What a function looks up for itself is not looked up for a caller who may not use it, so a refusal
+            # says nothing of which records exist.
+            for id in ("ada-1", "nope"):
+                with pytest.raises(
+                    ToolCallError, match="edit is not allowed for this caller"
+                ):
+                    await anonymous.functions.edit(id=id)
+            assert loaded == []
+            ada = anonymous.as_({"subject": "ada"})
+            assert await ada.functions.edit(id="ada-1") == "edited ada-1"
+
+    run(calls)
+
+    # A test's own failure is the failure it reports.
+    async def fails() -> None:
+        async with connect(app):
+            raise AssertionError("the test's own")
+
+    with pytest.raises(AssertionError, match="the test's own"):
+        run(fails)

@@ -217,8 +217,18 @@ async def connect(
     frontend = getattr(server, "frontend", None)
     app = _asgi(App(server, frontend), platform=True)
     # The served app's lifespan runs the server's sessions.
-    async with _lifespan(app):
-        yield Connected(app, _headers(principal, caller))
+    failure: Exception | None = None
+    try:
+        async with _lifespan(app):
+            try:
+                yield Connected(app, _headers(principal, caller))
+            except Exception as error:  # noqa: BLE001
+                failure = error
+    except Exception:
+        if failure is None:
+            raise
+    if failure is not None:
+        raise failure
 
 
 @asynccontextmanager

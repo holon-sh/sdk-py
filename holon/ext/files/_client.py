@@ -215,6 +215,7 @@ class Transfers:
         self.authorization: str | None = None
         self.owed: dict[str, tuple[_File, dict[str, Any]]] = {}
         self.uploaded = False
+        self._deferred: list[tuple[_File, dict[str, Any]]] | None = None
 
     def bind(
         self,
@@ -438,13 +439,13 @@ class Transfers:
             raise ValueError(
                 f"{self.label}: a File was passed where the tool takes no file"
             )
-        settings: Mapping[str, Any]
+        settings: Mapping[str, Any] | None
         try:
             raw = await client.session.send_discover(client.protocol_version)
         except MCPError as error:
             if error.error.code not in (1001, 1002):
                 raise
-            settings = {"upload": {}}
+            settings = None
         else:
             advertised = declared(DiscoverResult.model_validate(raw).capabilities)
             if advertised is None:
@@ -480,9 +481,41 @@ class Transfers:
                     "algorithm": "sha-256",
                     "value": b64url(hasher.digest()),
                 }
+        entries = [(file, entry) for file, entry, _ in sent]
+        if settings is None:
+            self._deferred = entries
+            for file, entry in entries:
+                if entry["size"]:
+                    self.owed[entry["id"]] = (file, entry)
+            return replaced
+        await self._encode_inline(settings, entries)
+        return replaced
+
+    async def finish_deferred(self, client: Client) -> None:
+        if self._deferred is None:
+            return
+        try:
+            raw = await client.session.send_discover(client.protocol_version)
+        except MCPError as error:
+            if error.error.code in (1001, 1002):
+                return
+            raise
+        advertised = declared(DiscoverResult.model_validate(raw).capabilities)
+        if advertised is None:
+            raise self.fail("the server does not accept file arguments")
+        entries = self._deferred
+        self._deferred = None
+        self.owed.clear()
+        await self._encode_inline(advertised, entries)
+
+    async def _encode_inline(
+        self,
+        settings: Mapping[str, Any],
+        entries: list[tuple[_File, dict[str, Any]]],
+    ) -> None:
         budget = settings.get("maxInlineBytes")
         budget = budget if isinstance(budget, int) else 0
-        for file, entry, _ in sorted(sent, key=lambda item: item[1]["size"]):
+        for file, entry in sorted(entries, key=lambda item: item[1]["size"]):
             if 0 < entry["size"] <= budget:
                 budget -= entry["size"]
                 data = b"".join([chunk async for chunk in file._chunks(entry["size"])])
@@ -491,7 +524,6 @@ class Transfers:
                 self.owed[entry["id"]] = (file, entry)
         if self.owed and not isinstance(settings.get("upload"), dict):
             raise self.fail("the server takes no file this large")
-        return replaced
 
     async def send(self, result: UploadRequiredResult) -> str:
         if self.uploaded:

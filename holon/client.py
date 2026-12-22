@@ -317,6 +317,7 @@ async def _send(
             for key, req in requests.items()
             if isinstance(req, ElicitRequest)
         }
+        await transfers.finish_deferred(client)
         state = result.request_state
 
 

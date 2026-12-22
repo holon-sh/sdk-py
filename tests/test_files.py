@@ -1051,9 +1051,8 @@ def test_default_annotations_do_not_switch_dialect_and_anyof_file_alternatives_f
 
 def test_file_call_defers_discovery_auth_challenges_to_tools_call_elicitation():
     elicited: list[str] = []
-
-    async def discover(ctx, params):
-        raise MCPError(code=1002, message="Let caller act as you")
+    authorized = False
+    received_data: list[str | None] = []
 
     async def call_tool(ctx, params):
         if not params.input_responses:
@@ -1070,13 +1069,15 @@ def test_file_call_defers_discovery_auth_challenges_to_tools_call_elicitation():
                 },
                 request_state="allow-state",
             )
+        received_data.append((params.arguments or {}).get("file", {}).get("data"))
         return CallToolResult(content=[TextContent(type="text", text="done")])
 
     server = Server("gated", on_call_tool=call_tool)
+    server.extensions[EXTENSION] = {"maxInlineBytes": 1024}
 
     async def intercept(ctx, call_next):
-        if ctx.method == "server/discover":
-            return await discover(ctx, ctx.params)
+        if ctx.method == "server/discover" and not authorized:
+            raise MCPError(code=1002, message="Let caller act as you")
         return await call_next(ctx)
 
     server.middleware.insert(0, intercept)
@@ -1085,7 +1086,9 @@ def test_file_call_defers_discovery_auth_challenges_to_tools_call_elicitation():
     dep = client(app, seen)
 
     async def answer(params):
+        nonlocal authorized
         elicited.append(params.url)
+        authorized = True
         return ElicitResult(action="accept")
 
     async def body():
@@ -1099,3 +1102,4 @@ def test_file_call_defers_discovery_auth_challenges_to_tools_call_elicitation():
 
     run(app, body)
     assert elicited == ["https://console.example/delegations"]
+    assert received_data == [base64.b64encode(b"hello").decode()]

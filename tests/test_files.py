@@ -6,7 +6,9 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 import socket
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -40,7 +42,7 @@ from mcp.types import (
     Tool,
 )
 from starlette import status
-from starlette.responses import Response
+from starlette.responses import FileResponse, Response
 from starlette.routing import Mount, Route, Router
 
 from holon.client import App
@@ -49,12 +51,97 @@ from holon.ext.files import (
     File,
     FileServer,
     FileTransferError,
-    LocalStorage,
     OutcomeUnknownError,
     ReceivedFile,
     downloads,
     file_input_schema,
 )
+
+
+class _TestStorage:
+    """Minimal in-process Storage for FileServer tests."""
+
+    def __init__(self, root: Path, *, path: str = "/files") -> None:
+        self._root = root
+        self._path = path.rstrip("/")
+        self._uploads: dict[str, tuple[str, int]] = {}
+        self._downloads: dict[str, tuple[Path, str | None, str]] = {}
+        self._nonces: set[str] = set()
+        self.app = Router(
+            routes=[
+                Route("/u/{token}", self._put, methods=["PUT"]),
+                Route("/d/{token}", self._get, methods=["GET"]),
+            ]
+        )
+
+    async def issue(self, key: str, size: int, mime_type: str, expires_at: float):
+        token = secrets.token_urlsafe(12)
+        self._uploads[token] = (key, size)
+        return {
+            "path": f"{self._path}/u/{token}",
+            "method": "PUT",
+            "credentials": "omit",
+            "expiresAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at)),
+        }
+
+    async def confirm(self, key: str, size: int, expected: str | None) -> Path | None:
+        path = self._root / "u" / key
+        if not path.is_file() or path.stat().st_size != size:
+            return None
+        if expected is not None and expected != digest(path.read_bytes())["value"]:
+            return None
+        return path
+
+    async def consume(self, nonce: str, expires_at: float) -> bool:
+        if nonce in self._nonces:
+            return False
+        self._nonces.add(nonce)
+        return True
+
+    async def publish(
+        self, source: Path | bytes, name: str | None, mime_type: str, expires_at: float
+    ):
+        directory = self._root / "d"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / secrets.token_hex(12)
+        data = source if isinstance(source, bytes) else source.read_bytes()
+        path.write_bytes(data)
+        token = secrets.token_urlsafe(12)
+        self._downloads[token] = (path, name, mime_type)
+        target = {
+            "mimeType": mime_type,
+            "size": len(data),
+            "digest": digest(data),
+            "path": f"{self._path}/d/{token}",
+            "credentials": "omit",
+            "expiresAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at)),
+        }
+        if name is not None:
+            target["name"] = name
+        return target
+
+    async def _put(self, request):
+        entry = self._uploads.pop(request.path_params["token"], None)
+        if entry is None:
+            return Response(status_code=status.HTTP_404_NOT_FOUND)
+        key, size = entry
+        body = await request.body()
+        if len(body) != size:
+            return Response(status_code=status.HTTP_400_BAD_REQUEST)
+        dest = self._root / "u" / key
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(body)
+        return Response(status_code=status.HTTP_201_CREATED)
+
+    async def _get(self, request):
+        entry = self._downloads.get(request.path_params["token"])
+        if entry is None:
+            return Response(status_code=status.HTTP_404_NOT_FOUND)
+        path, name, mime_type = entry
+        return FileResponse(path, media_type=mime_type, filename=name)
+
+
+LocalStorage = _TestStorage
 
 ENDPOINT = "http://127.0.0.1:8000/mcp"
 CSV = b"a,b\n1,2\n"

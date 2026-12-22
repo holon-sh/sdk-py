@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import copy
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 
@@ -80,14 +81,24 @@ def get_context() -> RequestContext:
     iss = extra.get("iss")
     if admitted is None or not admitted.subject or not isinstance(iss, str) or not iss:
         return RequestContext(principal=None, caller=caller)
+    raw_claims = extra.get("claims")
+    raw_actor = extra.get("act")
+    claims: IdentityClaims = (
+        cast(IdentityClaims, copy.deepcopy(raw_claims))
+        if isinstance(raw_claims, dict)
+        else {}
+    )
+    actor: dict[str, Any] | None = (
+        copy.deepcopy(raw_actor) if isinstance(raw_actor, dict) else None
+    )
     return RequestContext(
         Principal(
             issuer=iss,
             subject=admitted.subject,
             client_id=admitted.client_id,
-            scopes=admitted.scopes,
-            claims=extra.get("claims", {}),
-            actor=extra.get("act"),
+            scopes=list(admitted.scopes),
+            claims=claims,
+            actor=actor,
         ),
         caller,
     )

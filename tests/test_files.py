@@ -7,7 +7,6 @@ import json
 import os
 import secrets
 import socket
-import time
 from pathlib import Path
 
 import httpx2
@@ -55,9 +54,8 @@ from holon.ext.files import (
 class _TestStorage:
     """Minimal in-process Storage for FileServer tests."""
 
-    def __init__(self, root: Path, *, path: str = "/files") -> None:
+    def __init__(self, root: Path) -> None:
         self._root = root
-        self._path = path.rstrip("/")
         self._uploads: dict[str, tuple[str, int]] = {}
         self._downloads: dict[str, tuple[Path, str | None, str]] = {}
         self._nonces: set[str] = set()
@@ -72,10 +70,9 @@ class _TestStorage:
         token = secrets.token_urlsafe(12)
         self._uploads[token] = (key, size)
         return {
-            "path": f"{self._path}/u/{token}",
+            "path": f"/files/u/{token}",
             "method": "PUT",
             "credentials": "omit",
-            "expiresAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at)),
         }
 
     async def confirm(self, key: str, size: int, expected: str | None) -> Path | None:
@@ -106,9 +103,8 @@ class _TestStorage:
             "mimeType": mime_type,
             "size": len(data),
             "digest": digest(data),
-            "path": f"{self._path}/d/{token}",
+            "path": f"/files/d/{token}",
             "credentials": "omit",
-            "expiresAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at)),
         }
         if name is not None:
             target["name"] = name
@@ -135,7 +131,6 @@ class _TestStorage:
         return FileResponse(path, media_type=mime_type, filename=name)
 
 
-LocalStorage = _TestStorage
 CSV = b"a,b\n1,2\n"
 TOOLS = [
     {
@@ -179,7 +174,7 @@ def asking():
 
 def serve(tmp_path):
     """A server whose tools save, check and export files; returns (app, ran)."""
-    storage = LocalStorage(tmp_path / "storage")
+    storage = _TestStorage(tmp_path / "storage")
     files = FileServer(
         storage, tools={t["name"]: t for t in TOOLS}.get, max_inline_bytes=16
     )
@@ -305,7 +300,7 @@ async def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
 
 @asynchronous
 async def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path):
-    storage, server, read = LocalStorage(tmp_path), MCPServer("files"), []
+    storage, server, read = _TestStorage(tmp_path), MCPServer("files"), []
 
     async def save(file: ReceivedFile, ctx: Context) -> str:
         if not ctx.input_responses:
@@ -757,7 +752,7 @@ async def test_nat64_address_validation_dials_original_ipv6_address(monkeypatch)
 
 
 def _file_app(tmp_path, *tools, on_call):
-    storage = LocalStorage(tmp_path / f"storage-{len(list(tmp_path.iterdir()))}")
+    storage = _TestStorage(tmp_path / f"storage-{len(list(tmp_path.iterdir()))}")
     mw = FileServer(
         storage, tools={t["name"]: t for t in tools}.get, max_inline_bytes=1024
     )

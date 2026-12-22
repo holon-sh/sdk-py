@@ -25,6 +25,7 @@ from typing import (
     overload,
 )
 
+import anyio
 import httpx2
 from mcp import Client
 from mcp.client import Transport
@@ -48,6 +49,7 @@ from mcp.types import (
     InputRequiredResult,
     InputResponses,
     ListToolsResult,
+    PaginatedRequestParams,
     RequestParamsMeta,
     Result,
     TextContent,
@@ -256,6 +258,20 @@ async def _declare_elicitation(
     return ElicitResult(action="decline")
 
 
+async def _find_tool(client: Client, name: str, timeout: float | None) -> Tool | None:
+    cursor: str | None = None
+    with anyio.fail_after(timeout):
+        while True:
+            params = PaginatedRequestParams(cursor=cursor) if cursor else None
+            page = await client.session.list_tools(params=params)
+            for item in page.tools:
+                if item.name == name:
+                    return item
+            if not page.next_cursor:
+                return None
+            cursor = page.next_cursor
+
+
 async def _send(
     client: Client,
     name: str,
@@ -290,7 +306,7 @@ async def _send(
                 and not transfers.uploaded
             ):
                 refreshed = True
-                await client.session.list_tools()
+                await _find_tool(client, name, options.get("timeout"))
                 continue
             if transfers.uploaded:
                 raise OutcomeUnknownError(
@@ -602,11 +618,7 @@ class App(Own[Tools], Generic[Tools]):
                 if tool_def is not None:
                     schema: Mapping[str, Any] = tool_def["inputSchema"]
                 else:
-                    listed_tools = await client.session.list_tools()
-                    matched = next(
-                        (item for item in listed_tools.tools if item.name == name),
-                        None,
-                    )
+                    matched = await _find_tool(client, name, options.get("timeout"))
                     if matched is None:
                         raise ValueError(f"Unknown tool {self._name}.{name}.")
                     schema = matched.input_schema

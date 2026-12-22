@@ -129,3 +129,74 @@ def test_dynamic_app_executes_prepared_tool_call_with_act_as(monkeypatch):
         h.get("x-holon-subject") == "alice" and h.get("x-holon-actor") == "planner"
         for h in captured_headers
     )
+
+
+def test_dynamic_app_paginates_tool_lookup_and_respects_timeout():
+    from holon.client import ToolCall
+    from holon.ext.files import EXTENSION, file_input_schema
+
+    calls: list[dict[str, object]] = []
+    delay = False
+
+    async def handle(ctx, call_next):
+        if ctx.method == "tools/list":
+            if delay:
+                await asyncio.sleep(0.5)
+            cursor = (ctx.params or {}).get("cursor")
+            if cursor is None:
+                return {
+                    "resultType": "complete",
+                    "ttlMs": 0,
+                    "cacheScope": "public",
+                    "tools": [
+                        {"name": "health", "inputSchema": {"type": "object"}},
+                    ],
+                    "nextCursor": "p2",
+                }
+            return {
+                "resultType": "complete",
+                "ttlMs": 0,
+                "cacheScope": "public",
+                "tools": [
+                    {
+                        "name": "save",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "file": file_input_schema(),
+                            },
+                            "required": ["file"],
+                        },
+                    }
+                ],
+            }
+        if ctx.method == "tools/call":
+            calls.append(ctx.params["arguments"])
+            return {
+                "resultType": "complete",
+                "content": [{"type": "text", "text": "ok"}],
+            }
+        return await call_next(ctx)
+
+    server = Server("files")
+    server.extensions[EXTENSION] = {"maxInlineBytes": 1024}
+    server.middleware.insert(0, handle)
+    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    target = App(IDENTITY, "files", bindings={"files": asgi_binding(app)})
+
+    async def main():
+        nonlocal delay
+        async with app.router.lifespan_context(app):
+            call = ToolCall(
+                app="files", name="save", arguments={"file": File(b"hi", name="a.txt")}
+            )
+            res = await target.call_tool(call)
+            assert res.result_type == "complete"
+            assert not res.is_error
+            delay = True
+            with pytest.raises(TimeoutError):
+                await target.call_tool(call, {"timeout": 0.05})
+
+    asyncio.run(main())
+    assert len(calls) == 1
+    assert calls[0]["file"]["name"] == "a.txt"

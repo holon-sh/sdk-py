@@ -1,14 +1,10 @@
 import asyncio
-import base64
-import json
 import os
 import signal
 import socket
 import subprocess
 import sys
 import types
-from contextlib import asynccontextmanager
-from functools import wraps
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from typing import Annotated, ClassVar
@@ -16,17 +12,21 @@ from typing import Annotated, ClassVar
 import httpx2
 import pytest
 from generated import generated
+from helpers import (
+    asynchronous,
+    frontend_client,
+    holon_context,
+    mcp_request,
+    served,
+    until,
+)
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context, Elicit, Resolve
-from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from mcp.shared.exceptions import MCPError
-from mcp.shared.inbound import MCP_METHOD_HEADER, MCP_PROTOCOL_VERSION_HEADER
 from mcp.types import (
-    JSONRPC_VERSION,
     LATEST_PROTOCOL_VERSION,
-    PROTOCOL_VERSION_META_KEY,
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
@@ -57,73 +57,6 @@ PROFILE = {"email": "ann@example.com", "email_verified": True}
 REPORTER = "session/reporter"
 TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 IDENTITY = {"name": "caller", "version": "1"}
-
-
-def asynchronous(test):
-    @wraps(test)
-    def run(*args, **kwargs):
-        asyncio.run(asyncio.wait_for(test(*args, **kwargs), timeout=20))
-
-    return run
-
-
-async def until(condition):
-    while not condition():
-        await asyncio.sleep(0.01)
-
-
-async def serve(app, port=0, *, timeout_graceful_shutdown=0):
-    import uvicorn
-
-    sock = socket.create_server(("127.0.0.1", port))
-    server = uvicorn.Server(
-        uvicorn.Config(
-            app,
-            log_level="warning",
-            timeout_graceful_shutdown=timeout_graceful_shutdown,
-        )
-    )
-    task = asyncio.create_task(server.serve(sockets=[sock]))
-    await until(lambda: server.started)
-
-    async def stop():
-        server.should_exit = True
-        await task
-
-    return sock.getsockname()[1], stop
-
-
-def rpc_request(method, params, *, id=1):
-    headers = {
-        "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-        MCP_PROTOCOL_VERSION_HEADER: LATEST_PROTOCOL_VERSION,
-        MCP_METHOD_HEADER: method,
-    }
-    body = {
-        "jsonrpc": JSONRPC_VERSION,
-        "id": id,
-        "method": method,
-        "params": {
-            **params,
-            "_meta": {PROTOCOL_VERSION_META_KEY: LATEST_PROTOCOL_VERSION},
-        },
-    }
-    return {"headers": headers, "json": body}
-
-
-def context(**payload):
-    claims = {"exp": 1900000060.25, "aud": ["https://holon.example"], **payload}
-    encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
-    return f"e30.{encoded.decode()}.signature"
-
-
-@asynccontextmanager
-async def served(app):
-    port, stop = await serve(app, timeout_graceful_shutdown=None)
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        await stop()
 
 
 def peer_app(tool, bindings=None):
@@ -158,7 +91,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
     monkeypatch,
 ):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
-    signed_in = context(
+    signed_in = holon_context(
         principal={
             **PERSON,
             "scope": " read  write ",
@@ -177,7 +110,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
             (
                 "/mcp/inspector",
                 {
-                    "x-holon-context": context(principal=PERSON),
+                    "x-holon-context": holon_context(principal=PERSON),
                     "x-holon-caller": REPORTER,
                 },
                 RequestContext(
@@ -190,7 +123,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
                 {"x-holon-caller": REPORTER},
                 RequestContext(None, Caller("reporter", "session")),
             ),
-            ("/mcp", {"x-holon-context": context()}, RequestContext(None, None)),
+            ("/mcp", {"x-holon-context": holon_context()}, RequestContext(None, None)),
         ]:
             forged = {"x-holon-other": "forged", "authorization": "Bearer forged"}
             headers = {**headers, **forged, "traceparent": TRACEPARENT}
@@ -207,15 +140,23 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
     async with served(_asgi(App(MCPServer("strict")))) as origin:
         for headers in [
-            [("x-holon-context", context()), ("x-holon-context", context())],
+            [
+                ("x-holon-context", holon_context()),
+                ("x-holon-context", holon_context()),
+            ],
             [("x-holon-caller", REPORTER), ("x-holon-caller", REPORTER)],
             [("x-holon-caller", "reporter")],
-            [("x-holon-context", context(principal="user"))],
-            [("x-holon-context", context(principal={}))],
-            [("x-holon-context", context(principal={"iss": "https://id.example"}))],
-            [("x-holon-context", context(principal={"iss": "", "sub": "ann"}))],
+            [("x-holon-context", holon_context(principal="user"))],
+            [("x-holon-context", holon_context(principal={}))],
+            [
+                (
+                    "x-holon-context",
+                    holon_context(principal={"iss": "https://id.example"}),
+                )
+            ],
+            [("x-holon-context", holon_context(principal={"iss": "", "sub": "ann"}))],
         ]:
-            discover = rpc_request("server/discover", {})
+            discover = mcp_request("server/discover", {})
             discover["headers"] = [*headers, *discover["headers"].items()]
             async with httpx2.AsyncClient() as client:
                 response = await client.post(origin + "/mcp", **discover)
@@ -228,7 +169,7 @@ async def test_outside_holon_the_same_headers_make_an_anonymous_request(monkeypa
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
         headers = {
-            "x-holon-context": context(principal=PERSON),
+            "x-holon-context": holon_context(principal=PERSON),
             "x-holon-caller": REPORTER,
             "authorization": "Bearer forged",
         }
@@ -335,7 +276,7 @@ async def test_a_peer_call_uses_caller_act_as_or_as_app_and_rejects_after_authen
         later.append(asyncio.create_task(afterwards()))
         return "ok"
 
-    token = context(principal=PERSON)
+    token = holon_context(principal=PERSON)
     async with served(recording) as peer_origin, served(_asgi(App(server))) as origin:
         monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
         await call(origin + "/mcp", "relay", {"x-holon-context": token})
@@ -349,7 +290,7 @@ async def test_a_peer_call_uses_caller_act_as_or_as_app_and_rejects_after_authen
 
         # Anonymous requests may still call peer after returning.
         received.clear()
-        await call(origin + "/mcp", "anon_bg", {"x-holon-context": context()})
+        await call(origin + "/mcp", "anon_bg", {"x-holon-context": holon_context()})
         await later.pop(0)
         assert set(received) == {(None, None, None, "Bearer secret")}
 
@@ -504,7 +445,7 @@ async def test_background_outside_request_and_expired_context_fail_closed(monkey
             res = await call(
                 app_origin + "/mcp",
                 "check",
-                {"x-holon-context": context(principal=PERSON, exp=1)},
+                {"x-holon-context": holon_context(principal=PERSON, exp=1)},
             )
             assert res.is_error is True
             assert any("has expired" in msg for msg in caught)
@@ -557,15 +498,6 @@ async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
             assert seen_headers == ["acme"]
         finally:
             sys.modules.pop(generated.__name__, None)
-
-
-@asynccontextmanager
-async def frontend_client(root):
-    app = _asgi(App(MCPServer("site"), root))
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url="http://app"
-    ) as http:
-        yield http
 
 
 @asynchronous

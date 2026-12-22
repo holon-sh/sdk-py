@@ -339,6 +339,8 @@ async def _send(
             for key, req in requests.items()
             if isinstance(req, ElicitRequest)
         }
+        if result.request_state is None:
+            await transfers.finish_deferred(client, timeout=options.get("timeout"))
         state = result.request_state
 
 
@@ -624,7 +626,9 @@ class App(Own[Tools], Generic[Tools]):
                     if matched is None:
                         raise ValueError(f"Unknown tool {self._name}.{name}.")
                     schema = matched.input_schema
-                arguments = await transfers.prepare(client, schema, arguments)
+                arguments = await transfers.prepare(
+                    client, schema, arguments, timeout=options.get("timeout")
+                )
             result = await _send(client, name, arguments, options, transfers, decode)
         if isinstance(result, CallToolResult):
             remember(result, transfers)

@@ -1,8 +1,7 @@
 """Files in MCP tool calls.
 
 Clients pass :func:`File` and read returned files with :func:`downloads`. Servers accept files with
-:class:`FileServer` and a :class:`Storage` such as :class:`LocalStorage`; a tool declares each file argument a
-:class:`ReceivedFile`.
+:class:`FileServer` and a :class:`Storage`; a tool declares each file argument a :class:`ReceivedFile`.
 
 https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
 """
@@ -14,7 +13,7 @@ from holon.ext.files._client import (
     OutcomeUnknownError,
     downloads,
 )
-from holon.ext.files._server import FileServer, LocalStorage, ReceivedFile, Storage
+from holon.ext.files._server import FileServer, ReceivedFile, Storage
 from holon.ext.files._wire import (
     EXTENSION,
     DownloadTarget,
@@ -29,7 +28,6 @@ __all__ = [
     "File",
     "FileServer",
     "FileTransferError",
-    "LocalStorage",
     "OutcomeUnknownError",
     "ReceivedFile",
     "Storage",

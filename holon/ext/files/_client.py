@@ -25,6 +25,7 @@ import anyio
 import httpx2
 from mcp import Client
 from mcp.client.extension import advertise
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, DiscoverResult
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypeVar
@@ -214,6 +215,7 @@ class Transfers:
         self.authorization: str | None = None
         self.owed: dict[str, tuple[_File, dict[str, Any]]] = {}
         self.uploaded = False
+        self._deferred = False
 
     def bind(
         self,
@@ -415,11 +417,27 @@ class Transfers:
                 return str(dial)
         raise _Rejected("its address is not globally reachable")
 
+    async def _discover(
+        self, client: Client, timeout: float | None
+    ) -> Mapping[str, Any] | None:
+        try:
+            with anyio.fail_after(timeout):
+                raw = await client.session.send_discover(client.protocol_version)
+        except MCPError as error:
+            if error.error.code in (1001, 1002):
+                return None
+            raise
+        advertised = declared(DiscoverResult.model_validate(raw).capabilities)
+        if advertised is None:
+            raise self.fail("the server does not accept file arguments")
+        return advertised
+
     async def prepare(
         self,
         client: Client,
         schema: Mapping[str, Any],
         arguments: dict[str, Any],
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         sent: list[tuple[_File, dict[str, Any], Mapping[str, Any]]] = []
 
@@ -437,10 +455,7 @@ class Transfers:
             raise ValueError(
                 f"{self.label}: a File was passed where the tool takes no file"
             )
-        raw = await client.session.send_discover(client.protocol_version)
-        settings = declared(DiscoverResult.model_validate(raw).capabilities)
-        if settings is None:
-            raise self.fail("the server does not accept file arguments")
+        settings = await self._discover(client, timeout)
         for file, entry, marked in sent:
             entry["size"] = size = await file._size()
             candidates = [
@@ -471,9 +486,37 @@ class Transfers:
                     "algorithm": "sha-256",
                     "value": b64url(hasher.digest()),
                 }
+        entries = [(file, entry) for file, entry, _ in sent]
+        if settings is None:
+            self._deferred = True
+            for file, entry in entries:
+                if entry["size"]:
+                    self.owed[entry["id"]] = (file, entry)
+            return replaced
+        await self._encode_inline(settings, entries)
+        return replaced
+
+    async def finish_deferred(
+        self, client: Client, timeout: float | None = None
+    ) -> None:
+        if self.uploaded or not self._deferred:
+            return
+        advertised = await self._discover(client, timeout)
+        if advertised is None:
+            return
+        self._deferred = False
+        entries = list(self.owed.values())
+        self.owed.clear()
+        await self._encode_inline(advertised, entries)
+
+    async def _encode_inline(
+        self,
+        settings: Mapping[str, Any],
+        entries: list[tuple[_File, dict[str, Any]]],
+    ) -> None:
         budget = settings.get("maxInlineBytes")
         budget = budget if isinstance(budget, int) else 0
-        for file, entry, _ in sorted(sent, key=lambda item: item[1]["size"]):
+        for file, entry in sorted(entries, key=lambda item: item[1]["size"]):
             if 0 < entry["size"] <= budget:
                 budget -= entry["size"]
                 data = b"".join([chunk async for chunk in file._chunks(entry["size"])])
@@ -482,7 +525,6 @@ class Transfers:
                 self.owed[entry["id"]] = (file, entry)
         if self.owed and not isinstance(settings.get("upload"), dict):
             raise self.fail("the server takes no file this large")
-        return replaced
 
     async def send(self, result: UploadRequiredResult) -> str:
         if self.uploaded:

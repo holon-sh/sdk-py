@@ -13,7 +13,7 @@ from mcp.types import (
     TextContent,
 )
 
-from holon.client import App, NoEvents, ToolCallError
+from holon.client import App, ToolCallError
 
 READ = {
     "name": "read",
@@ -93,7 +93,7 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
 
     def dependency(bindings, name="orders", tools=TYPED, caller="checkout"):
         identity = {"name": caller, "version": "1"}
-        return App(identity, name, tools, NoEvents, bindings)
+        return App(identity, name, tools, bindings)
 
     bindings = {"orders": binding}
     orders = dependency(bindings)

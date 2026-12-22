@@ -52,9 +52,12 @@ from holon.ext.files._wire import (
     EXTENSION,
     DownloadTarget,
     UploadTarget,
+    accept_lists,
+    accepted_file,
     b64url,
     declared,
     digest_required,
+    file_alternatives,
     file_input_schema,
     media_type,
     sha256,
@@ -426,6 +429,27 @@ def _canonical(value: Any) -> Any:
     return value
 
 
+def _check_alternative(
+    file: _FileInput, label: str, candidate: Mapping[str, Any]
+) -> str | None:
+    rules = candidate["x-mcp-file"]
+    max_size = rules.get("maxSize")
+    if isinstance(max_size, int) and file.size > max_size:
+        raise _Refused(
+            f"File {label} is larger than this tool accepts ({max_size} bytes)."
+        )
+    if any(
+        not accepted_file(accept, file.mimeType, file.name)
+        for accept in accept_lists(candidate)
+    ):
+        raise _Refused(f"This tool does not accept the type of file {label}.")
+    verify = digest_required(candidate)
+    digest = file.digest.value if verify and file.digest else None
+    if verify and digest is None:
+        raise _Refused(f"File {label} needs a SHA-256 digest.")
+    return digest
+
+
 def _inspect(
     found: list[tuple[Any, Mapping[str, Any]]], max_inline_bytes: int
 ) -> tuple[dict[str, ReceivedFile], list[tuple[_FileInput, str | None]]]:
@@ -439,21 +463,23 @@ def _inspect(
         except ValidationError:
             raise _Refused("A file argument is not a valid FileInput.") from None
         label = repr(file.name or file.id)
-        rules = marked["x-mcp-file"]
         if file.id in seen:
             raise _Refused(f"Two file arguments share the id {file.id!r}.")
         seen.add(file.id)
-        max_size, accept = rules.get("maxSize"), rules.get("accept")
-        if isinstance(max_size, int) and file.size > max_size:
-            raise _Refused(
-                f"File {label} is larger than this tool accepts ({max_size} bytes)."
-            )
-        if isinstance(accept, list) and not _accepted(accept, file.mimeType, file.name):
-            raise _Refused(f"This tool does not accept the type of file {label}.")
-        verify = digest_required(marked)
-        digest = file.digest.value if verify and file.digest else None
-        if verify and digest is None:
-            raise _Refused(f"File {label} needs a SHA-256 digest.")
+        first_refusal: _Refused | None = None
+        digest: str | None = None
+        matched = False
+        for candidate in file_alternatives(marked):
+            try:
+                digest = _check_alternative(file, label, candidate)
+                matched = True
+                break
+            except _Refused as refusal:
+                if first_refusal is None:
+                    first_refusal = refusal
+        if not matched:
+            assert first_refusal is not None
+            raise first_refusal
         if file.size and "data" not in file.model_fields_set:
             owed.append((file, digest))
             continue
@@ -472,16 +498,6 @@ def _inspect(
     if inline > max_inline_bytes:
         raise _Refused("The inline file data is larger than this server accepts.")
     return received, owed
-
-
-def _accepted(accept: list[Any], mime_type: str, name: str | None) -> bool:
-    media = mime_type.split(";")[0].strip().lower()
-    return any(
-        (name or "").lower().endswith(entry)
-        if entry.startswith(".")
-        else entry == media or (entry.endswith("/*") and media.startswith(entry[:-1]))
-        for entry in (item.strip().lower() for item in accept if isinstance(item, str))
-    )
 
 
 def _rfc3339(when: float) -> str:

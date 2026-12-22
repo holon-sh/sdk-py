@@ -7,7 +7,7 @@ from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
 from starlette.responses import Response
 from starlette.routing import Route
 
-from holon.client import App, NoEvents
+from holon.client import App
 from holon.ext.files import EXTENSION, downloads
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -93,7 +93,6 @@ async def run(act, reply):
         {"name": "checkout", "version": "1"},
         "orders",
         generated({"name": "ship", "inputSchema": {"type": "object"}}),
-        NoEvents,
         {"orders": asgi_binding(app)},
     )
     async with app.router.lifespan_context(app):

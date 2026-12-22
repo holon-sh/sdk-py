@@ -37,9 +37,12 @@ from holon.ext.files._wire import (
     UploadForm,
     UploadRequiredResult,
     UploadTarget,
+    accept_lists,
+    accepted_file,
     b64url,
     declared,
     digest_required,
+    file_alternatives,
     media_type,
     walk_files,
     writing,
@@ -51,6 +54,7 @@ if TYPE_CHECKING:
 FILES = advertise(EXTENSION, {"upload": {}, "download": {}})
 _CHUNK = 1 << 16
 _TIMEOUT = httpx2.Timeout(60.0, connect=10.0)
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 # Filename escapes: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
 _QUOTE = {ord('"'): "%22"} | {c: f"%{c:02X}" for c in range(32)}
 _MEDIA_TYPE = re.compile(
@@ -347,9 +351,22 @@ class Transfers:
                         content=content,
                     )
                     listed = {name.lower() for name in headers}
-                    for name in ("authorization", "cookie", "content-type"):
+                    drop: tuple[str, ...] = ("authorization", "cookie", "content-type")
+                    if target.credentials == "omit":
+                        drop = (
+                            *drop,
+                            "x-holon-context",
+                            "x-holon-subject",
+                            "x-holon-actor",
+                        )
+                    for name in drop:
                         if name not in listed:
                             request.headers.pop(name, None)
+                    send_auth: httpx2.Auth | httpx2._client.UseClientDefault | None = (
+                        httpx2.USE_CLIENT_DEFAULT
+                        if target.credentials == "include"
+                        else None
+                    )
                 else:
                     url = target.location
                     client = await stack.enter_async_context(
@@ -362,8 +379,9 @@ class Transfers:
                         content=content,
                         extensions={"sni_hostname": url.raw_host.decode()},
                     )
+                    send_auth = None
                 response = await client.send(
-                    request, stream=True, auth=None, follow_redirects=False
+                    request, stream=True, auth=send_auth, follow_redirects=False
                 )
                 stack.push_async_callback(response.aclose)
                 yield response
@@ -379,17 +397,22 @@ class Transfers:
         except OSError:
             raise _Rejected("its host does not resolve") from None
         for *_, sockaddr in found:
-            address = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
-            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-                address = address.ipv4_mapped
+            raw = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
+            checked: ipaddress.IPv4Address | ipaddress.IPv6Address = raw
+            dial: ipaddress.IPv4Address | ipaddress.IPv6Address = raw
+            if isinstance(raw, ipaddress.IPv6Address):
+                if raw.ipv4_mapped:
+                    checked = dial = raw.ipv4_mapped
+                elif raw in _NAT64:
+                    checked = ipaddress.IPv4Address(raw.packed[12:])
             if url.scheme == "http":
-                usable = address.is_loopback
+                usable = checked.is_loopback
             else:
                 usable = self._listed(url) or (
-                    address.is_global and not address.is_multicast
+                    checked.is_global and not checked.is_multicast
                 )
             if usable:
-                return str(address)
+                return str(dial)
         raise _Rejected("its address is not globally reachable")
 
     async def prepare(
@@ -420,12 +443,27 @@ class Transfers:
             raise self.fail("the server does not accept file arguments")
         for file, entry, marked in sent:
             entry["size"] = size = await file._size()
-            max_size = marked["x-mcp-file"].get("maxSize")
-            if isinstance(max_size, int) and size > max_size:
+            candidates = [
+                candidate
+                for candidate in file_alternatives(marked)
+                if not (
+                    isinstance(max_size := candidate["x-mcp-file"].get("maxSize"), int)
+                    and size > max_size
+                )
+            ]
+            if not candidates:
                 raise self.fail(
                     f"{_file_name(file.name)!r} is larger than the tool accepts"
                 )
-            if digest_required(marked):
+            viable = [
+                candidate
+                for candidate in candidates
+                if all(
+                    accepted_file(accept, file.mime_type, file.name)
+                    for accept in accept_lists(candidate)
+                )
+            ] or candidates
+            if any(digest_required(candidate) for candidate in viable):
                 hasher = hashlib.sha256()
                 async for chunk in file._chunks(size):
                     hasher.update(chunk)

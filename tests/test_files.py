@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import socket
 from pathlib import Path
 
 import httpx2
@@ -36,7 +37,7 @@ from starlette import status
 from starlette.responses import Response
 from starlette.routing import Mount, Route, Router
 
-from holon.client import App, NoEvents
+from holon.client import App
 from holon.ext.files import (
     EXTENSION,
     File,
@@ -158,7 +159,6 @@ def client(app, seen, **binding):
         {"name": "caller", "version": "1"},
         "files",
         generated(*TOOLS),
-        NoEvents,
         {"files": {**bound, **binding}},
     )
 
@@ -325,13 +325,17 @@ async def test_the_client_checks_every_upload_request_and_retries_only_after_suc
             (listed, {"url": origin.replace("//", "//user@") + "/ok"}),
             (listed, {"url": f"{origin}/ok", "credentials": "include"}),
             (client(app, seen), {"url": f"{origin}/ok"}),  # plain http, unlisted
+            (
+                client(app, seen),
+                {"url": "https://[64:ff9b::127.0.0.1]:4433/ok"},
+            ),  # NAT64 private IPv4
             (listed, {"path": "/files/ok", "fileId": "another"}),
             (listed, {"path": "/files/ok", "requestState": None}),  # on the result
         ]:
             replies.append(upload(**target))
             with pytest.raises(FileTransferError):
                 await call(files)
-        assert attempts == [] and len(tool_calls(seen)) == 11
+        assert attempts == [] and len(tool_calls(seen)) == 12
 
         # A failed PUT is repeated a bounded number of times, a POST never; no retry.
         seen.clear()
@@ -553,3 +557,355 @@ async def test_a_fetch_whose_bytes_break_what_was_declared_keeps_nothing(tmp_pat
 
     assert os.listdir(tmp_path) == ["report.csv"]
     assert (tmp_path / "report.csv").read_bytes() == b"kept"
+
+
+@asynchronous
+async def test_file_download_credentials_control_holon_headers(monkeypatch):
+    seen_env: list[tuple[str, dict[str, str]]] = []
+    env_app = scripted([offer("report")], sink([], {"report": CSV}))
+
+    async def recording_asgi(scope, receive, send):
+        if scope["type"] == "http":
+            seen_env.append(
+                (scope["path"], {k.decode(): v.decode() for k, v in scope["headers"]})
+            )
+        await env_app(scope, receive, send)
+
+    async with (
+        env_app.router.lifespan_context(env_app),
+        served(recording_asgi, lifespan="off") as origin,
+    ):
+        monkeypatch.setenv("FILES_MCP_URL", f"{origin}/mcp")
+        files = App({"name": "caller", "version": "1"}, "files", generated(*TOOLS))
+        [download] = downloads(await files.act_as("bob").tools.export())
+        assert await download.read() == CSV
+
+    assert any(h.get("x-holon-subject") == "bob" for p, h in seen_env if p == "/mcp")
+    dl_headers = [h for p, h in seen_env if p == "/mcp/files/report"]
+    assert dl_headers and all(
+        not any(k.startswith("x-holon-") for k in h) for h in dl_headers
+    )
+
+    seen_explicit: list[dict[str, str]] = []
+
+    async def transfer(request):
+        seen_explicit.append(dict(request.headers))
+        return Response(CSV)
+
+    explicit_app = scripted(
+        [offer("inc", credentials="include"), offer("om", credentials="omit")],
+        Router(routes=[Route("/{name}", transfer, methods=["GET"])]),
+    )
+    files = App(
+        {"name": "caller", "version": "1"},
+        "files",
+        generated(*TOOLS),
+        {
+            "files": {
+                "endpoint": ENDPOINT,
+                "http_client": lambda: httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app=explicit_app),
+                    headers={"X-Holon-Context": "static-ctx"},
+                ),
+            }
+        },
+    )
+    async with explicit_app.router.lifespan_context(explicit_app):
+        [inc] = downloads(await files.tools.export())
+        assert await inc.read() == CSV
+        [om] = downloads(await files.tools.export())
+        assert await om.read() == CSV
+    assert seen_explicit[0].get("x-holon-context") == "static-ctx"
+    assert "x-holon-context" not in seen_explicit[1]
+
+
+@asynchronous
+async def test_nat64_address_validation_dials_original_ipv6_address(monkeypatch):
+    import anyio
+
+    dialed: list[str] = []
+
+    async def fake_getaddrinfo(host, port, *, type=0):
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("64:ff9b::808:808", 0, 0, 0))
+        ]
+
+    async def fake_send(self, request, **kwargs):
+        dialed.append(request.url.host)
+        return httpx2.Response(200, content=CSV, request=request)
+
+    app = scripted(
+        [
+            lambda _: CallToolResult(
+                content=[],
+                _meta={
+                    EXTENSION: {
+                        "downloads": [
+                            {
+                                "url": "https://storage.example/file",
+                                "name": "report.csv",
+                                "mimeType": "text/csv",
+                                "size": len(CSV),
+                                "credentials": "omit",
+                            }
+                        ]
+                    }
+                },
+            )
+        ],
+        sink([], {}),
+    )
+    monkeypatch.setattr(anyio, "getaddrinfo", fake_getaddrinfo)
+    orig_send = httpx2.AsyncClient.send
+
+    async def intercept_send(self, request, **kwargs):
+        if request.url.host == "64:ff9b::808:808":
+            return await fake_send(self, request, **kwargs)
+        return await orig_send(self, request, **kwargs)
+
+    monkeypatch.setattr(httpx2.AsyncClient, "send", intercept_send)
+    async with app.router.lifespan_context(app):
+        [dl] = downloads(await client(app, []).tools.export())
+        assert await dl.read() == CSV
+    assert dialed == ["64:ff9b::808:808"]
+
+
+def _file_app(tmp_path, *tools, on_call):
+    storage = LocalStorage(tmp_path / f"storage-{len(list(tmp_path.iterdir()))}")
+    mw = FileServer(
+        storage, tools={t["name"]: t for t in tools}.get, max_inline_bytes=1024
+    )
+
+    async def list_tools(ctx, params):
+        return ListToolsResult(tools=[Tool.model_validate(t) for t in tools])
+
+    server = Server("files", on_list_tools=list_tools, on_call_tool=on_call)
+    server.extensions[EXTENSION] = mw.settings()
+    server.middleware.insert(0, mw)
+    app = server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        custom_starlette_routes=[Mount("/mcp/files", app=storage.app)],
+    )
+    seen: list[dict] = []
+    dep = App(
+        {"name": "caller", "version": "1"},
+        "files",
+        generated(*tools),
+        {
+            "files": {
+                "endpoint": ENDPOINT,
+                "http_client": lambda: httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app=recording(app, seen))
+                ),
+            }
+        },
+    )
+    return app, dep, seen
+
+
+@asynchronous
+async def test_union_draft7_and_allof_file_schemas(tmp_path):
+    union_tool = {
+        "name": "tag",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "labels": {
+                    "anyOf": [
+                        {"type": "object", "additionalProperties": file_input_schema()},
+                        {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}},
+                                "required": ["name"],
+                            },
+                        },
+                    ]
+                },
+                "doc": {"allOf": [file_input_schema(), {"required": ["digest"]}]},
+            },
+        },
+    }
+    draft7_tool = {
+        "name": "upload_pair",
+        "inputSchema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "pair": {
+                    "anyOf": [
+                        {"type": "array", "items": [file_input_schema()]},
+                        {"type": "null"},
+                    ]
+                },
+                "image": {
+                    "allOf": [
+                        file_input_schema(accept=["image/*"]),
+                        file_input_schema(accept=[".txt", ".png"]),
+                    ]
+                },
+            },
+        },
+    }
+    mixed_tool = {
+        "name": "process",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "options": {"type": "object", "default": {"items": []}},
+                "payload": {
+                    "anyOf": [
+                        {"type": "array", "prefixItems": [file_input_schema()]},
+                        {
+                            "type": "array",
+                            "prefixItems": [
+                                {
+                                    "type": "object",
+                                    "properties": {"title": {"type": "string"}},
+                                    "required": ["title"],
+                                }
+                            ],
+                        },
+                    ]
+                },
+                "attachment": {
+                    "anyOf": [
+                        {
+                            "allOf": [
+                                file_input_schema(accept=["image/*"]),
+                                file_input_schema(accept=[".png", ".txt"]),
+                            ]
+                        },
+                        file_input_schema(accept=["text/plain"]),
+                    ]
+                },
+            },
+        },
+    }
+    unsigned_or_signed = {
+        "name": "put_doc",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc": {
+                    "anyOf": [
+                        {
+                            "allOf": [
+                                file_input_schema(accept=["text/plain"]),
+                                {"not": {"required": ["digest"]}},
+                            ]
+                        },
+                        file_input_schema(accept=["image/*"], digest=True),
+                    ]
+                }
+            },
+            "required": ["doc"],
+        },
+    }
+    received: list[tuple[str, dict, bytes | None]] = []
+
+    async def on_call(ctx, params):
+        args = params.arguments or {}
+        content = None
+        for key in ("doc", "image", "attachment"):
+            if key in args:
+                content = await ReceivedFile(args[key]).read()
+        if "labels" in args:
+            for val in args["labels"].values():
+                if isinstance(val, dict) and "id" in val:
+                    await ReceivedFile(val).read()
+        if args.get("pair"):
+            content = await ReceivedFile(args["pair"][0]).read()
+        received.append((params.name, args, content))
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    app, dep, seen = _file_app(
+        tmp_path,
+        union_tool,
+        draft7_tool,
+        mixed_tool,
+        unsigned_or_signed,
+        on_call=on_call,
+    )
+    async with app.router.lifespan_context(app):
+        # Metadata map branch passes through FileServer; file map + allOf digest both succeed.
+        await dep.tools.tag(labels={"region": {"name": "North"}})
+        await dep.tools.tag(
+            labels={"attach": File(b"hello", name="a.txt")},
+            doc=File(b"report", name="r.txt"),
+        )
+        # Client narrows viable alternatives by accept before deciding whether to compute a digest.
+        await dep.tools.put_doc(
+            doc=File(b"hi", name="note.txt", mime_type="text/plain")
+        )
+        await dep.tools.put_doc(doc=File(b"png", name="pic.png", mime_type="image/png"))
+
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as raw:
+            for tool_name, arguments, want_err in [
+                ("tag", {"doc": text_file(data=b"report")}, True),
+                ("upload_pair", {"pair": [text_file(data=b"abc")]}, False),
+                (
+                    "upload_pair",
+                    {
+                        "image": text_file(
+                            data=b"hi", name="note.txt", mimeType="text/plain"
+                        )
+                    },
+                    True,
+                ),
+                (
+                    "upload_pair",
+                    {
+                        "image": text_file(
+                            data=b"hi", name="photo.jpg", mimeType="image/jpeg"
+                        )
+                    },
+                    True,
+                ),
+                (
+                    "upload_pair",
+                    {
+                        "image": text_file(
+                            data=b"png", name="photo.png", mimeType="image/png"
+                        )
+                    },
+                    False,
+                ),
+                ("process", {"payload": [{"title": "Report"}]}, False),
+                (
+                    "process",
+                    {
+                        "attachment": text_file(
+                            data=b"hi", name="note.txt", mimeType="text/plain"
+                        )
+                    },
+                    False,
+                ),
+                (
+                    "process",
+                    {
+                        "attachment": text_file(
+                            data=b"hi", name="photo.jpg", mimeType="image/jpeg"
+                        )
+                    },
+                    True,
+                ),
+            ]:
+                reply = (
+                    await rpc(
+                        raw, "tools/call", {"name": tool_name, "arguments": arguments}
+                    )
+                ).json()
+                assert bool(reply["result"].get("isError")) is want_err, (
+                    tool_name,
+                    arguments,
+                )
+
+    assert received[0] == ("tag", {"labels": {"region": {"name": "North"}}}, None)
+    assert received[1][2] == b"report"
+    calls = tool_calls(seen)
+    assert calls[1]["params"]["arguments"]["doc"]["digest"] == digest(b"report")
+    assert "digest" not in calls[2]["params"]["arguments"]["doc"]
+    assert calls[3]["params"]["arguments"]["doc"]["digest"] == digest(b"png")

@@ -1,13 +1,13 @@
 import asyncio
-import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
-from typing import ClassVar
+from typing import Annotated, ClassVar
 
 import httpx2
 import pytest
@@ -21,28 +21,36 @@ from helpers import (
     until,
 )
 from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Context
+from mcp.server.mcpserver import Context, Elicit, Resolve
 from mcp.shared.exceptions import MCPError
-from mcp.types import LATEST_PROTOCOL_VERSION
+from mcp.types import (
+    LATEST_PROTOCOL_VERSION,
+    CallToolRequest,
+    CallToolRequestParams,
+    CallToolResult,
+    ElicitResult,
+    TextContent,
+)
 from opentelemetry import propagate
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
+from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.responses import RedirectResponse, Response
 
 from holon.client import App as Dependency
-from holon.client import NoEvents
 from holon.context import (
     Caller,
     Principal,
     RequestContext,
     _request,
-    act_as,
     get_context,
 )
-from holon.serve import App, _asgi
+from holon.ext.files._wire import CALL_RESULT
+from holon.serve import App, _asgi, load
 
 PERSON = {"iss": "https://id.example", "sub": "ann", "client_id": "web"}
 PROFILE = {"email": "ann@example.com", "email_verified": True}
@@ -53,7 +61,7 @@ IDENTITY = {"name": "caller", "version": "1"}
 
 def peer_app(tool, bindings=None):
     tools = generated({"name": tool, "inputSchema": {"type": "object"}})
-    return Dependency(IDENTITY, "peer", tools, NoEvents, bindings)
+    return Dependency(IDENTITY, "peer", tools, bindings)
 
 
 async def call(url, tool, headers):
@@ -62,7 +70,7 @@ async def call(url, tool, headers):
         "http_client": lambda: httpx2.AsyncClient(headers=headers),
     }
     peer = peer_app(tool, {"peer": binding})
-    await getattr(peer.tools, tool)()
+    return await peer.call_tool(getattr(peer.Tools, tool))
 
 
 def inspector(seen):
@@ -139,6 +147,14 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
             [("x-holon-caller", REPORTER), ("x-holon-caller", REPORTER)],
             [("x-holon-caller", "reporter")],
             [("x-holon-context", holon_context(principal="user"))],
+            [("x-holon-context", holon_context(principal={}))],
+            [
+                (
+                    "x-holon-context",
+                    holon_context(principal={"iss": "https://id.example"}),
+                )
+            ],
+            [("x-holon-context", holon_context(principal={"iss": "", "sub": "ann"}))],
         ]:
             discover = mcp_request("server/discover", {})
             discover["headers"] = [*headers, *discover["headers"].items()]
@@ -163,7 +179,7 @@ async def test_outside_holon_the_same_headers_make_an_anonymous_request(monkeypa
 
 
 @asynchronous
-async def test_a_peer_call_acts_for_a_named_person_or_carries_the_context_until_its_request_ends_and_an_explicit_binding_never_does(
+async def test_a_peer_call_uses_caller_act_as_or_as_app_and_rejects_after_authenticated_request_ends(
     monkeypatch,
 ):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
@@ -173,6 +189,15 @@ async def test_a_peer_call_acts_for_a_named_person_or_carries_the_context_until_
     @peer.tool()
     def ping() -> str:
         return "pong"
+
+    @peer.tool()
+    def fail() -> CallToolResult:
+        return CallToolResult(
+            is_error=True,
+            content=[
+                TextContent(type="text", text="Connect at https://example.com/auth")
+            ],
+        )
 
     answer = peer.streamable_http_app(stateless_http=True)
 
@@ -190,7 +215,16 @@ async def test_a_peer_call_acts_for_a_named_person_or_carries_the_context_until_
         await answer(scope, receive, send)
 
     server, phases, later = MCPServer("caller"), [], []
-    ping_peer = peer_app("ping").tools.ping
+    peer_tools = generated(
+        {"name": "ping", "inputSchema": {"type": "object"}},
+        {"name": "fail", "inputSchema": {"type": "object"}},
+    )
+    peer_client = Dependency(IDENTITY, "peer", peer_tools)
+
+    with pytest.raises(ValueError):
+        peer_client.act_as("")
+    with pytest.raises(ValueError):
+        peer_client.act_as("   ")
 
     def phase():
         phases.append(set(received))
@@ -198,40 +232,103 @@ async def test_a_peer_call_acts_for_a_named_person_or_carries_the_context_until_
 
     @server.tool()
     async def relay() -> str:
-        with act_as("bob"):
-            await asyncio.create_task(ping_peer())
-        with act_as("bob", actor="onboarding"):
-            await ping_peer()
+        deferred = peer_client.act_as("bob").tools.ping()
+        await deferred
+        await peer_client.act_as("bob", actor="onboarding").tools.ping()
+        await peer_client.act_as("bob", actor="   ").tools.ping()
+        await peer_client.as_app().tools.ping()
         phase()
-        await ping_peer()
+        await peer_client.tools.ping()
         phase()
         bound = {"endpoint": os.environ["PEER_MCP_URL"]}
-        with act_as("bob"):
-            await peer_app("ping", {"peer": bound}).tools.ping()
+        explicit = Dependency(IDENTITY, "peer", peer_tools, {"peer": bound})
+        with pytest.raises(TypeError):
+            explicit.act_as("bob")
+        with pytest.raises(TypeError):
+            explicit.as_app()
+        await explicit.tools.ping()
         phase()
-        request = _request.get()
+        req = _request.get()
 
         async def afterwards():
-            await until(lambda: request.ended)
-            await ping_peer()
+            await until(lambda: req.ended)
+            with pytest.raises(RuntimeError, match="after its request has ended"):
+                await peer_client.tools.ping()
+            await peer_client.act_as("bob").tools.ping()
+            await peer_client.as_app().tools.ping()
 
         later.append(asyncio.create_task(afterwards()))
         return "relayed"
 
+    @server.tool()
+    async def relay_error() -> str:
+        await peer_client.tools.fail()
+        return "unreachable"
+
+    @server.tool()
+    async def anon_bg() -> str:
+        req = _request.get()
+
+        async def afterwards():
+            await until(lambda: req.ended)
+            await peer_client.tools.ping()
+
+        later.append(asyncio.create_task(afterwards()))
+        return "ok"
+
+    @server.tool()
+    async def call_peer() -> str:
+        await peer_client.tools.ping()
+        return "ok"
+
     token = holon_context(principal=PERSON)
     async with served(recording) as peer_origin, served(_asgi(App(server))) as origin:
         monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
+        # Outside any active served request on platform, implicit calls fail closed while as_app() succeeds.
+        with pytest.raises(RuntimeError, match="outside an active request"):
+            await peer_client.tools.ping()
+        assert (await peer_client.as_app().tools.ping()).structured_content == {
+            "result": "pong"
+        }
+        received.clear()
+
         await call(origin + "/mcp", "relay", {"x-holon-context": token})
-        await later[0]
+        await later.pop(0)
         phase()
+
+        # Expired caller context fails locally before hitting peer.
+        before_expired = len(received)
+        expired = await call(
+            origin + "/mcp",
+            "call_peer",
+            {"x-holon-context": holon_context(principal=PERSON, exp=1)},
+        )
+        assert expired.is_error is True
+        assert len(received) == before_expired
+
+        # Uncaught ToolCallError from a peer surfaces its message/URL cleanly instead of generic text.
+        errored = await call(origin + "/mcp", "relay_error", {"x-holon-context": token})
+        assert errored.is_error is True
+        assert "Connect at https://example.com/auth" in errored.content[0].text
+
+        # Anonymous requests may still call peer after returning.
+        received.clear()
+        await call(origin + "/mcp", "anon_bg", {"x-holon-context": holon_context()})
+        await later.pop(0)
+        assert set(received) == {(None, None, None, "Bearer secret")}
+
     assert phases == [
         {
             ("bob", None, None, "Bearer secret"),
             ("bob", "onboarding", None, "Bearer secret"),
+            (None, None, None, "Bearer secret"),
         },
         {(None, None, token, "Bearer secret")},
         {(None, None, None, None)},
-        {(None, None, None, "Bearer secret")},
+        {
+            ("bob", None, None, "Bearer secret"),
+            (None, None, None, "Bearer secret"),
+        },
     ]
 
 
@@ -248,48 +345,201 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
 
         async def moved(scope, receive, send):
             if scope["type"] == "http":
-                await RedirectResponse(target + "/mcp", 307)(scope, receive, send)
+                if scope["path"] == "/evil/mcp":
+                    await RedirectResponse("/control/mcp", 307)(scope, receive, send)
+                elif scope["path"] == "/control/mcp":
+                    reached.append(scope["path"])
+                    await Response("followed")(scope, receive, send)
+                else:
+                    await RedirectResponse(target + "/mcp", 307)(scope, receive, send)
 
         async with served(moved) as origin:
-            monkeypatch.setenv("PEER_MCP_URL", origin + "/mcp")
-            with pytest.raises(MCPError):
-                await peer_app("ping").tools.ping()
+            for endpoint in (origin + "/mcp", origin + "/evil/mcp"):
+                monkeypatch.setenv("PEER_MCP_URL", endpoint)
+                with pytest.raises(MCPError):
+                    await peer_app("ping").tools.ping()
     assert reached == []
 
 
 @asynchronous
-async def test_the_frontend_serves_its_files_and_nothing_hidden_or_outside_it(tmp_path):
+async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_request_state(
+    monkeypatch,
+):
+    monkeypatch.setenv("HOLON_PLATFORM", "1")
+    seen_auth: list[bool] = []
+    server = MCPServer("vault")
+
+    class Confirm(BaseModel):
+        ok: bool = True
+
+    def ask_confirm() -> Elicit[Confirm]:
+        return Elicit("confirm?", Confirm)
+
+    @server.tool()
+    async def inspect_auth(ctx: Context) -> str:
+        req = ctx.request_context.request
+        seen_auth.append(bool(req and req.user.is_authenticated))
+        return "ok"
+
+    @server.tool()
+    async def unlock(choice: Annotated[Confirm, Resolve(ask_confirm)]) -> str:
+        return f"unlocked:{choice.ok}"
+
+    async def decline(_ctx, _params):
+        return ElicitResult(action="decline")
+
+    async with served(_asgi(App(server))) as origin:
+        await call(
+            origin + "/mcp", "inspect_auth", {"x-holon-caller": "production/alpha"}
+        )
+        assert seen_auth == [False]
+        async with (
+            httpx2.AsyncClient(headers={"x-holon-caller": "production/alpha"}) as http,
+            Client(
+                streamable_http_client(origin + "/mcp", http_client=http),
+                mode=LATEST_PROTOCOL_VERSION,
+                elicitation_callback=decline,
+            ) as client,
+        ):
+            first = await client.session.send_request(
+                CallToolRequest(
+                    params=CallToolRequestParams(name="unlock", arguments={})
+                ),
+                CALL_RESULT,
+            )
+        assert first.result_type == "input_required"
+        assert first.request_state
+        async with (
+            httpx2.AsyncClient(headers={"x-holon-caller": "production/gamma"}) as http,
+            Client(
+                streamable_http_client(origin + "/mcp", http_client=http),
+                mode=LATEST_PROTOCOL_VERSION,
+                elicitation_callback=decline,
+            ) as client,
+        ):
+            with pytest.raises(MCPError, match="requestState"):
+                await client.session.send_request(
+                    CallToolRequest(
+                        params=CallToolRequestParams(
+                            name="unlock",
+                            arguments={},
+                            request_state=first.request_state,
+                            input_responses={
+                                next(iter(first.input_requests)): ElicitResult(
+                                    action="accept", content={"ok": True}
+                                )
+                            },
+                        )
+                    ),
+                    CALL_RESULT,
+                )
+
+
+@asynchronous
+async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
+    seen_headers: list[str | None] = []
+    server = MCPServer("routed")
+
+    @server.tool()
+    def query(ctx: Context, tenant: str) -> str:
+        seen_headers.append(ctx.headers.get("mcp-param-tenant"))
+        return tenant
+
+    server._tool_manager._tools["query"].parameters["properties"]["tenant"][
+        "x-mcp-header"
+    ] = "Tenant"
+
+    async with served(_asgi(App(server))) as origin:
+        monkeypatch.setenv("ROUTED_MCP_URL", origin + "/mcp")
+        mod = types.ModuleType("_test_routed_gen")
+        mod.TOOLS = [
+            {
+                "name": "query",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant": {"type": "string", "x-mcp-header": "Tenant"}
+                    },
+                    "required": ["tenant"],
+                },
+            }
+        ]
+
+        class RoutedTools:
+            def __init__(self, caller):
+                self._caller = caller
+
+            async def query(self, *, tenant: str) -> str:
+                res = await self._caller.call_tool("query", {"tenant": tenant})
+                return res.content[0].text
+
+        RoutedTools.__module__ = mod.__name__
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+        dep = Dependency({"name": "app", "version": "1.0.0"}, "routed", RoutedTools)
+        assert await dep.as_app().tools.query(tenant="acme") == "acme"
+        assert seen_headers == ["acme"]
+
+
+@asynchronous
+async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
     web = tmp_path / "web"
     web.mkdir()
-    (web / "index.html").write_text("<p>Home</p>")
+    (web / "index.html").write_text("<h1>Home</h1>")
+    (web / "index.md").write_text("# Home\n")
     (web / "style.css").write_text("p {}")
     (web / ".private.html").write_text("Hidden")
     (tmp_path / "secret.html").write_text("Outside")
     (web / "escape.html").symlink_to(tmp_path / "secret.html")
     async with frontend_client(web) as http:
-        markdown = {"accept": "text/markdown"}
-        for path, body, kind in [
-            ("/", "<p>Home</p>", "text/html"),
-            ("/style.css", "p {}", "text/css"),
-        ]:
-            response = await http.get(
-                path, headers=markdown if path == "/style.css" else {}
-            )
-            assert (response.status_code, response.text) == (200, body), path
-            assert response.headers["content-type"].startswith(kind)
-            assert response.headers["x-content-type-options"] == "nosniff"
+        markdown = {"accept": "text/markdown, text/html;q=0.9"}
+        home = await http.get("/")
+        assert (home.status_code, home.text) == (200, "<h1>Home</h1>")
+        assert home.headers["vary"] == "Accept"
+        assert (
+            home.headers["link"]
+            == '<./index.md>; rel="alternate"; type="text/markdown"'
+        )
+        assert home.headers["x-content-type-options"] == "nosniff"
+
+        home_md = await http.get("/", headers=markdown)
+        assert (home_md.status_code, home_md.text) == (200, "# Home\n")
+        assert home_md.headers["content-type"].startswith("text/markdown")
+        assert home_md.headers["vary"] == "Accept"
+
+        css = await http.get("/style.css", headers=markdown)
+        assert (css.status_code, css.text) == (200, "p {}")
         assert (await http.head("/style.css")).status_code == 200
-        for path in [
-            "/.private.html",
-            "/.private.html.md",
-            "/escape.html",
-            "/escape.html.md",
-            "/style.css.md",
-            "/missing",
-        ]:
+
+        missing_md = await http.get("/docs/missing", headers=markdown)
+        assert missing_md.status_code == 404
+        assert missing_md.headers["content-type"].startswith("text/markdown")
+        assert "[../index.md](../index.md)" in missing_md.text
+
+        for path in ["/.private.html", "/escape.html", "/style.css.md", "/missing"]:
             assert (await http.get(path)).status_code == 404, path
         assert (await http.post("/")).status_code == 404
-        assert (await http.post("/", headers=markdown)).status_code == 404
+
+
+def test_load_supports_absolute_paths(tmp_path):
+    script = tmp_path / "abs_server.py"
+    script.write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "from mcp.server import MCPServer\n"
+        "@dataclass\n"
+        "class Config:\n"
+        "    name: str\n"
+        'server = MCPServer(Config(name="abs").name)\n'
+    )
+    loaded = load(str(script))
+    assert loaded.server.name == "abs"
+
+    broken = tmp_path / "broken_server.py"
+    broken.write_text('raise RuntimeError("boom")\n')
+    before = set(sys.modules)
+    with pytest.raises(RuntimeError, match="boom"):
+        load(str(broken))
+    assert set(sys.modules) == before
 
 
 class _Collector(BaseHTTPRequestHandler):
@@ -304,7 +554,7 @@ class _Collector(BaseHTTPRequestHandler):
         pass
 
 
-def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_spans_and_on_sigterm_closes_its_streams_and_stops(
+def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_spans_and_stops_on_sigterm(
     tmp_path,
 ):
     (tmp_path / "src").mkdir()
@@ -312,17 +562,20 @@ def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_sp
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
     (tmp_path / "src/server.py").write_text(
         """from mcp.server import MCPServer
-from holon.ext.events import Events
 
-events = Events()
-events.event("ticked", input_schema={"type": "object"}, payload_schema={"type": "object"})
-server = MCPServer("large", extensions=[events], middleware=[events])
+server = MCPServer("large")
+
+@server.tool()
+def ping() -> str:
+    return "pong"
+
 frontend = "web"
 """
     )
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
+    _Collector.exports.clear()
     collector = HTTPServer(("127.0.0.1", 0), _Collector)
     Thread(target=collector.serve_forever, daemon=True).start()
     process = subprocess.Popen(
@@ -353,21 +606,14 @@ frontend = "web"
         writer.write(b"\r\n")
         assert (await reader.readline()).startswith(b"HTTP/1.1 200")
         writer.close()
-        ticked = mcp_request("events/stream", {"name": "ticked", "arguments": {}}, id=7)
         async with (
             Client(origin + "/mcp", mode=LATEST_PROTOCOL_VERSION) as client,
             client.listen(tools_list_changed=True) as subscription,
-            httpx2.AsyncClient() as http,
-            http.stream("POST", origin + "/mcp", **ticked) as sent,
         ):
-            frames = sent.aiter_lines()
-            while not (await anext(frames)).startswith("data: "):
-                pass
+            await client.call_tool("ping", {})
             process.send_signal(signal.SIGTERM)
-            last = [frame async for frame in frames if frame.startswith("data: ")][-1]
             async for _ in subscription:
                 pass
-        assert "result" in json.loads(last.removeprefix("data: "))
 
     try:
         asyncio.run(asyncio.wait_for(exercise(), timeout=20))
@@ -382,4 +628,4 @@ frontend = "web"
         for scoped in spans.scope_spans
         for span in scoped.spans
     }
-    assert "events/stream ticked" in exported
+    assert "tools/call ping" in exported

@@ -55,6 +55,10 @@ def named(
     return name, arguments
 
 
+def definitions(listed: type[Generated]) -> list[dict[str, Any]]:
+    return list(getattr(sys.modules[listed.__module__], "TOOLS", ()))
+
+
 def definition(listed: type[Generated], name: str) -> dict[str, Any]:
     tools: list[dict[str, Any]] = sys.modules[listed.__module__].TOOLS
     return next(tool for tool in tools if tool["name"] == name)

@@ -15,7 +15,7 @@ from mcp.types import (
 )
 from pydantic import BaseModel
 
-from holon.client import App, NoEvents, ToolCallError
+from holon.client import App, ToolCallError
 
 QUESTION = "Which size should I ship?"
 ID_ONLY = {
@@ -66,7 +66,6 @@ async def orders_app():
         {"name": "checkout", "version": "1"},
         "orders",
         generated(SHIP, NAG),
-        NoEvents,
         {"orders": asgi_binding(app)},
     )
     async with app.router.lifespan_context(app):

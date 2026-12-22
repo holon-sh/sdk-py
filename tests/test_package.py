@@ -32,7 +32,6 @@ COVERS = {"type": "array", "items": file_input_schema()}
 SIGNED = file_input_schema(digest=True)
 UPLOAD = closed("signed", "covers", title=STRING, signed=SIGNED, covers=COVERS)
 TOTAL = closed("total", total={"type": "number"})
-SHIPPED = closed("order", order=STRING)
 LISTS = {
     "billing": [tool("charge", closed("amount", amount={"type": "number"}))],
     "orders": [
@@ -42,7 +41,6 @@ LISTS = {
         tool("ping", closed()),
         tool("upload", UPLOAD),
     ],
-    "orders_events": [tool("order.shipped", closed("region", region=STRING), SHIPPED)],
     "planner": [tool("plan.week", closed("week", week=INTEGER))],
 }
 APPS = """
@@ -50,20 +48,18 @@ from collections.abc import Mapping as _Mapping
 
 from holon.client import App as _App
 from holon.client import Binding as _Binding
-from holon.client import NoEvents as _NoEvents
 from holon.client import Own as _Own
 
 from . import billing as _billing
 from . import orders as _orders
-from . import orders_events as _orders_events
 from . import planner as _planner
 
 
 class _Apps:
     def __init__(self, bindings: _Mapping[str, _Binding] | None = None) -> None:
         identity = {"name": "fixtures/planner", "version": "1"}
-        self.billing = _App(identity, "billing", _billing.Billing, _NoEvents, bindings)
-        self.orders = _App(identity, "orders", _orders.Orders, _orders_events.OrdersEvents, bindings)
+        self.billing = _App(identity, "billing", _billing.Billing, bindings)
+        self.orders = _App(identity, "orders", _orders.Orders, bindings)
         self.planner = _Own("planner", _planner.Planner)
 
 
@@ -84,19 +80,9 @@ def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path)
     (tmp_path / "check.py").write_text("""from holon.apps import apps, create_apps
 from holon.apps.orders import Inputs, Outputs
 from holon.client import CreateTaskResult, DetailedTask, ToolCall, ToolResult
-from holon.ext.events import Events, EventType
 from holon.ext.files import File
 
 billing, orders, planner = apps.billing, apps.orders, apps.planner
-shipped = orders.Events.order_shipped
-
-def emit() -> None:
-    changed: EventType[dict[str, str], dict[str, str]] = Events().event(
-        "board.changed", input_schema={"type": "object"},
-        payload_schema={"type": "object", "additionalProperties": {"type": "string"}},
-    )
-    changed.emit({"text": "hello"})
-    changed.emit("wrong")  # type: ignore[arg-type]
 
 async def run() -> float:
     arguments: Inputs.read = {
@@ -104,6 +90,8 @@ async def run() -> float:
         "self": "s", "arguments": "a", "class": "c", "order-id": "id",
     }
     output: Outputs.read = await orders.tools.read(**arguments)
+    await orders.act_as("bob", actor="demo").tools.read(**arguments)
+    await orders.as_app().tools.ping()
     await orders.using({"timeout": 5}).get_order(id="order-1")
     await billing.tools.charge(amount=1.5)
     result = await orders.call_tool(orders.Tools.read, {"timeout": 5}, **arguments)
@@ -127,18 +115,6 @@ async def files() -> None:
     await orders.tools.upload(signed=File(b"x"), covers=File(b"x"))  # type: ignore[arg-type]
     await orders.tools.upload(title=File(b"x"), signed=File(b"x"), covers=[])  # type: ignore[arg-type]
     await orders.call_tool(orders.Tools.upload, title=File(b"x"), signed=File(b"x"), covers=[])  # type: ignore[call-overload]
-
-async def events() -> None:
-    listed: list[dict[str, object]] = await billing.ext.events.list()
-    subscribe = orders.ext.events.subscribe(shipped, cursor="c", max_age=60, delivery="poll")
-    async with subscribe(region="eu") as occurrences:
-        async for occurrence in occurrences:
-            order: str = occurrence.data["order"]
-            occurrence.data["nope"]  # type: ignore[misc]
-    subscribe(region=1)  # type: ignore[arg-type]
-    orders.ext.events.subscribe("order.shipped")  # type: ignore[arg-type]
-    orders.ext.events.subscribe(orders.Events.missing)  # type: ignore[attr-defined]
-    billing.ext.events.subscribe(shipped)  # type: ignore[arg-type]
 
 async def invalid() -> None:
     await orders.tools.read(id=1)  # type: ignore[arg-type]
@@ -166,8 +142,6 @@ assert carried == [
     {"app": "planner", "name": "plan.week", "arguments": {"week": 1}},
 ]
 """)
-    # Runtime and typing must agree across the two namespace portions. No
-    # MYPYPATH/PYTHONPATH override is allowed to hide packaging problems.
     env = os.environ.copy()
     env.pop("MYPYPATH", None)
     env.pop("PYTHONPATH", None)

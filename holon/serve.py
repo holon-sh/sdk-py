@@ -168,11 +168,12 @@ def _asgi(app: App) -> ASGIApp:
             await _MALFORMED(scope, receive, send)
             return
         token, admitted, expires_at = read
-        authenticated = admitted is not None and bool(admitted.subject)
-        if authenticated and admitted is not None:
+        if admitted is not None and admitted.subject:
+            authenticated = True
             scope["user"] = AuthenticatedUser(admitted)
             scope["auth"] = AuthCredentials(admitted.scopes)
         else:
+            authenticated = False
             scope["user"] = UnauthenticatedUser()
             scope["auth"] = AuthCredentials()
         request = _Request(
@@ -245,18 +246,20 @@ def _admit(
         if principal.act is not None:
             extra["act"] = principal.act
     scope = (principal.scope if principal else None) or ""
-    client_id = (
-        (principal.client_id or "")
-        if principal is not None
-        else f"{caller[1]}/{caller[2]}"  # type: ignore[index]
-    )
+    if principal is not None:
+        client_id = principal.client_id or ""
+        subject: str | None = principal.sub
+    else:
+        assert caller is not None
+        client_id = f"{caller[1]}/{caller[2]}"
+        subject = None
     return (
         token,
         AccessToken(
             token=token,
             client_id=client_id,
             scopes=[each for each in scope.split(" ") if each],
-            subject=extra.get("sub"),
+            subject=subject,
             claims=extra,
         ),
         expires_at,

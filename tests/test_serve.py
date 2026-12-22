@@ -276,12 +276,35 @@ async def test_a_peer_call_uses_caller_act_as_or_as_app_and_rejects_after_authen
         later.append(asyncio.create_task(afterwards()))
         return "ok"
 
+    @server.tool()
+    async def call_peer() -> str:
+        await peer_client.tools.ping()
+        return "ok"
+
     token = holon_context(principal=PERSON)
     async with served(recording) as peer_origin, served(_asgi(App(server))) as origin:
         monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
+        # Outside any active served request on platform, implicit calls fail closed while as_app() succeeds.
+        with pytest.raises(RuntimeError, match="outside an active request"):
+            await peer_client.tools.ping()
+        assert (await peer_client.as_app().tools.ping()).structured_content == {
+            "result": "pong"
+        }
+        received.clear()
+
         await call(origin + "/mcp", "relay", {"x-holon-context": token})
         await later.pop(0)
         phase()
+
+        # Expired caller context fails locally before hitting peer.
+        before_expired = len(received)
+        expired = await call(
+            origin + "/mcp",
+            "call_peer",
+            {"x-holon-context": holon_context(principal=PERSON, exp=1)},
+        )
+        assert expired.is_error is True
+        assert len(received) == before_expired
 
         # Uncaught ToolCallError from a peer surfaces its message/URL cleanly instead of generic text.
         errored = await call(origin + "/mcp", "relay_error", {"x-holon-context": token})
@@ -413,45 +436,6 @@ async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_reque
 
 
 @asynchronous
-async def test_background_outside_request_and_expired_context_fail_closed(monkeypatch):
-    monkeypatch.setenv("HOLON_PLATFORM", "1")
-    peer = MCPServer("peer")
-
-    @peer.tool()
-    def ping() -> str:
-        return "pong"
-
-    async with served(_asgi(App(peer))) as peer_origin:
-        monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
-        target = peer_app("ping")
-        with pytest.raises(RuntimeError, match="outside an active request"):
-            await target.tools.ping()
-        res_app = await target.as_app().tools.ping()
-        assert res_app.structured_content == {"result": "pong"}
-
-        expired_app = MCPServer("expired")
-        caught: list[str] = []
-
-        @expired_app.tool()
-        async def check() -> str:
-            try:
-                await target.tools.ping()
-            except RuntimeError as error:
-                caught.append(str(error))
-                raise
-            return "ok"
-
-        async with served(_asgi(App(expired_app))) as app_origin:
-            res = await call(
-                app_origin + "/mcp",
-                "check",
-                {"x-holon-context": holon_context(principal=PERSON, exp=1)},
-            )
-            assert res.is_error is True
-            assert any("has expired" in msg for msg in caught)
-
-
-@asynchronous
 async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
     seen_headers: list[str | None] = []
     server = MCPServer("routed")
@@ -461,15 +445,14 @@ async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
         seen_headers.append(ctx.headers.get("mcp-param-tenant"))
         return tenant
 
-    # Register x-mcp-header on the server tool schema.
     server._tool_manager._tools["query"].parameters["properties"]["tenant"][
         "x-mcp-header"
     ] = "Tenant"
 
     async with served(_asgi(App(server))) as origin:
         monkeypatch.setenv("ROUTED_MCP_URL", origin + "/mcp")
-        generated = types.ModuleType("_test_routed_gen")
-        generated.TOOLS = [
+        mod = types.ModuleType("_test_routed_gen")
+        mod.TOOLS = [
             {
                 "name": "query",
                 "inputSchema": {
@@ -490,14 +473,11 @@ async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
                 res = await self._caller.call_tool("query", {"tenant": tenant})
                 return res.content[0].text
 
-        RoutedTools.__module__ = generated.__name__
-        sys.modules[generated.__name__] = generated
-        try:
-            dep = Dependency({"name": "app", "version": "1.0.0"}, "routed", RoutedTools)
-            assert await dep.as_app().tools.query(tenant="acme") == "acme"
-            assert seen_headers == ["acme"]
-        finally:
-            sys.modules.pop(generated.__name__, None)
+        RoutedTools.__module__ = mod.__name__
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+        dep = Dependency({"name": "app", "version": "1.0.0"}, "routed", RoutedTools)
+        assert await dep.as_app().tools.query(tenant="acme") == "acme"
+        assert seen_headers == ["acme"]
 
 
 @asynchronous

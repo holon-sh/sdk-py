@@ -281,21 +281,16 @@ async def _send(
                 decode,
                 request_read_timeout_seconds=options.get("timeout"),
             )
-        except MCPError as error:
+        except Exception as error:
             if (
-                error.error.code == HEADER_MISMATCH
+                isinstance(error, MCPError)
+                and error.error.code == HEADER_MISMATCH
                 and not refreshed
                 and not transfers.uploaded
             ):
                 refreshed = True
                 await client.session.list_tools()
                 continue
-            if transfers.uploaded:
-                raise OutcomeUnknownError(
-                    f"{transfers.label}: the outcome is unknown; the call failed after its files were sent"
-                ) from error
-            raise
-        except Exception as error:
             if transfers.uploaded:
                 raise OutcomeUnknownError(
                     f"{transfers.label}: the outcome is unknown; the call failed after its files were sent"
@@ -382,12 +377,10 @@ class App(Own[Tools], Generic[Tools]):
         """
         if self._bindings is not None:
             raise TypeError("act_as is only available on environment-bound apps")
-        trimmed = subject.strip() if isinstance(subject, str) else ""
+        trimmed = subject.strip()
         if not trimmed:
             raise ValueError("act_as requires a non-empty subject")
-        clean_actor = actor.strip() if isinstance(actor, str) else None
-        if not clean_actor:
-            clean_actor = None
+        clean_actor = actor.strip() or None if actor is not None else None
         return App(
             self._identity,
             self._name,
@@ -582,7 +575,6 @@ class App(Own[Tools], Generic[Tools]):
     async def _session(
         self,
         timeout: float | None,
-        wrap: Callable[[Transport], Transport] | None = None,
         transfers: Transfers | None = None,
         extensions: Sequence[ClientExtension] = (FILES,),
     ) -> AsyncIterator[Client]:
@@ -595,8 +587,6 @@ class App(Own[Tools], Generic[Tools]):
                 transport: Transport = streamable_http_client(
                     binding["endpoint"], http_client=http, max_sse_event_size=None
                 )
-                if wrap is not None:
-                    transport = wrap(transport)
                 async with Client(
                     transport,
                     client_info=Implementation(

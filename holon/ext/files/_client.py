@@ -215,7 +215,7 @@ class Transfers:
         self.authorization: str | None = None
         self.owed: dict[str, tuple[_File, dict[str, Any]]] = {}
         self.uploaded = False
-        self._deferred: list[tuple[_File, dict[str, Any]]] | None = None
+        self._deferred = False
 
     def bind(
         self,
@@ -417,6 +417,21 @@ class Transfers:
                 return str(dial)
         raise _Rejected("its address is not globally reachable")
 
+    async def _discover(
+        self, client: Client, timeout: float | None
+    ) -> Mapping[str, Any] | None:
+        try:
+            with anyio.fail_after(timeout):
+                raw = await client.session.send_discover(client.protocol_version)
+        except MCPError as error:
+            if error.error.code in (1001, 1002):
+                return None
+            raise
+        advertised = declared(DiscoverResult.model_validate(raw).capabilities)
+        if advertised is None:
+            raise self.fail("the server does not accept file arguments")
+        return advertised
+
     async def prepare(
         self,
         client: Client,
@@ -440,19 +455,7 @@ class Transfers:
             raise ValueError(
                 f"{self.label}: a File was passed where the tool takes no file"
             )
-        settings: Mapping[str, Any] | None
-        try:
-            with anyio.fail_after(timeout):
-                raw = await client.session.send_discover(client.protocol_version)
-        except MCPError as error:
-            if error.error.code not in (1001, 1002):
-                raise
-            settings = None
-        else:
-            advertised = declared(DiscoverResult.model_validate(raw).capabilities)
-            if advertised is None:
-                raise self.fail("the server does not accept file arguments")
-            settings = advertised
+        settings = await self._discover(client, timeout)
         for file, entry, marked in sent:
             entry["size"] = size = await file._size()
             candidates = [
@@ -485,7 +488,7 @@ class Transfers:
                 }
         entries = [(file, entry) for file, entry, _ in sent]
         if settings is None:
-            self._deferred = entries
+            self._deferred = True
             for file, entry in entries:
                 if entry["size"]:
                     self.owed[entry["id"]] = (file, entry)
@@ -496,20 +499,13 @@ class Transfers:
     async def finish_deferred(
         self, client: Client, timeout: float | None = None
     ) -> None:
-        if self.uploaded or self._deferred is None:
+        if self.uploaded or not self._deferred:
             return
-        try:
-            with anyio.fail_after(timeout):
-                raw = await client.session.send_discover(client.protocol_version)
-        except MCPError as error:
-            if error.error.code in (1001, 1002):
-                return
-            raise
-        advertised = declared(DiscoverResult.model_validate(raw).capabilities)
+        advertised = await self._discover(client, timeout)
         if advertised is None:
-            raise self.fail("the server does not accept file arguments")
-        entries = self._deferred
-        self._deferred = None
+            return
+        self._deferred = False
+        entries = list(self.owed.values())
         self.owed.clear()
         await self._encode_inline(advertised, entries)
 

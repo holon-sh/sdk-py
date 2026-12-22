@@ -60,8 +60,7 @@ def definitions(listed: type[Generated]) -> list[dict[str, Any]]:
 
 
 def definition(listed: type[Generated], name: str) -> dict[str, Any] | None:
-    tools: list[dict[str, Any]] = getattr(sys.modules[listed.__module__], "TOOLS", [])
-    return next((tool for tool in tools if tool["name"] == name), None)
+    return next((tool for tool in definitions(listed) if tool["name"] == name), None)
 
 
 @cache

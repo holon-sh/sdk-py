@@ -79,7 +79,7 @@ def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path)
     (apps / "__init__.py").write_text(APPS)
     (tmp_path / "check.py").write_text("""from holon.apps import apps, create_apps
 from holon.apps.orders import Inputs, Outputs
-from holon.client import CreateTaskResult, DetailedTask, ToolCall, ToolResult
+from holon.client import App, CreateTaskResult, DetailedTask, ToolCall, ToolResult
 from holon.ext.files import File
 
 billing, orders, planner = apps.billing, apps.orders, apps.planner
@@ -141,8 +141,6 @@ carried: list[dict[str, object]] = [
     planner.prepare(planner.Tools.plan_week, week=1),
 ]
 prepared: ToolCall = planner.prepare(planner.Tools.plan_week, week=1)
-from holon.client import App
-
 dynamic = App({"name": "fixtures/scheduler", "version": "1"}, "planner")
 
 async def dispatch() -> ToolResult[object]:

@@ -260,16 +260,25 @@ async def _declare_elicitation(
 
 async def _find_tool(client: Client, name: str, timeout: float | None) -> Tool | None:
     cursor: str | None = None
+    seen: set[str] = set()
     with anyio.fail_after(timeout):
-        while True:
-            params = PaginatedRequestParams(cursor=cursor) if cursor else None
+        for _ in range(1000):
+            params = (
+                PaginatedRequestParams(cursor=cursor) if cursor is not None else None
+            )
             page = await client.session.list_tools(params=params)
             for item in page.tools:
                 if item.name == name:
                     return item
-            if not page.next_cursor:
+            if page.next_cursor is None:
                 return None
+            if page.next_cursor in seen:
+                raise RuntimeError(
+                    f"tools/list pagination repeated cursor {page.next_cursor!r}"
+                )
+            seen.add(page.next_cursor)
             cursor = page.next_cursor
+        raise RuntimeError("tools/list pagination exceeded page limit")
 
 
 async def _send(

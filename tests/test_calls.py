@@ -1,13 +1,12 @@
 import asyncio
 
-import httpx2
 import pytest
 from generated import generated
-from helpers import asgi_binding, asynchronous
+from helpers import asgi_binding, asynchronous, served
 from mcp.server.lowlevel import Server
 
-from holon.client import App, Own
-from holon.ext.files import File
+from holon.client import App, Own, ToolCall
+from holon.ext.files import EXTENSION, File, file_input_schema
 
 IDENTITY = {"name": "planner", "version": "1"}
 
@@ -60,20 +59,13 @@ async def test_prepared_calls_are_sent_as_the_wire_object():
     ]
 
 
-def test_dynamic_app_executes_prepared_tool_call_with_act_as(monkeypatch):
-    seen: list[tuple[str, dict[str, object], dict[str, str]]] = []
+@asynchronous
+async def test_dynamic_app_executes_prepared_tool_call_with_act_as(monkeypatch):
+    seen: list[tuple[str, dict[str, object]]] = []
 
     async def capture_tool(ctx, call_next):
         if ctx.method == "tools/call":
-            seen.append(
-                (
-                    ctx.params["name"],
-                    ctx.params.get("arguments", {}),
-                    dict(ctx.request_context.headers)
-                    if getattr(ctx, "request_context", None) is not None
-                    else {},
-                )
-            )
+            seen.append((ctx.params["name"], ctx.params.get("arguments", {})))
             return {
                 "resultType": "complete",
                 "content": [{"type": "text", "text": "planned"}],
@@ -100,50 +92,40 @@ def test_dynamic_app_executes_prepared_tool_call_with_act_as(monkeypatch):
     planner_own = Own("planner", generated(plan_week))
     call = planner_own.prepare(planner_own.Tools.plan_week, week=12)
 
-    monkeypatch.setenv("PLANNER_MCP_URL", "http://127.0.0.1:8000/mcp")
-    monkeypatch.setenv("PLANNER_MCP_TOKEN", "svc-token")
+    async with (
+        app.router.lifespan_context(app),
+        served(capture_http, lifespan="off") as base,
+    ):
+        monkeypatch.setenv("PLANNER_MCP_URL", f"{base}/mcp")
+        monkeypatch.setenv("PLANNER_MCP_TOKEN", "svc-token")
+        target = App(IDENTITY, "planner")
+        result = await target.act_as("alice", actor="planner").call_tool(call)
+        assert result.result_type == "complete"
+        assert not result.is_error
+        with pytest.raises(ValueError, match="targets app"):
+            await App(IDENTITY, "other").call_tool(call)
+        with pytest.raises(TypeError, match="carries its own arguments"):
+            await target.call_tool(call, None, extra=1)  # type: ignore[call-overload]
 
-    orig_client = httpx2.AsyncClient
-    monkeypatch.setattr(
-        httpx2,
-        "AsyncClient",
-        lambda *a, **kw: orig_client(
-            *a, transport=httpx2.ASGITransport(app=capture_http), **kw
-        ),
-    )
-
-    async def main():
-        async with app.router.lifespan_context(app):
-            target = App(IDENTITY, "planner")
-            result = await target.act_as("alice", actor="planner").call_tool(call)
-            assert result.result_type == "complete"
-            assert not result.is_error
-            with pytest.raises(ValueError, match="targets app"):
-                await App(IDENTITY, "other").call_tool(call)
-            with pytest.raises(TypeError, match="carries its own arguments"):
-                await target.call_tool(call, None, extra=1)  # type: ignore[call-overload]
-
-    asyncio.run(main())
-    assert [(name, args) for name, args, _ in seen] == [("plan.week", {"week": 12})]
+    assert seen == [("plan.week", {"week": 12})]
     assert any(
         h.get("x-holon-subject") == "alice" and h.get("x-holon-actor") == "planner"
         for h in captured_headers
     )
 
 
-def test_dynamic_app_paginates_tool_lookup_and_respects_timeout():
-    from holon.client import ToolCall
-    from holon.ext.files import EXTENSION, file_input_schema
-
+@asynchronous
+async def test_dynamic_app_paginates_tool_lookup_and_respects_timeout():
     calls: list[dict[str, object]] = []
-    delay = False
+    blocked: asyncio.Event | None = None
+    loop_cursor = False
 
     async def handle(ctx, call_next):
         if ctx.method == "tools/list":
-            if delay:
-                await asyncio.sleep(0.5)
+            if blocked is not None:
+                await blocked.wait()
             cursor = (ctx.params or {}).get("cursor")
-            if cursor is None:
+            if loop_cursor or cursor is None:
                 return {
                     "resultType": "complete",
                     "ttlMs": 0,
@@ -151,7 +133,7 @@ def test_dynamic_app_paginates_tool_lookup_and_respects_timeout():
                     "tools": [
                         {"name": "health", "inputSchema": {"type": "object"}},
                     ],
-                    "nextCursor": "p2",
+                    "nextCursor": "p2" if loop_cursor else "",
                 }
             return {
                 "resultType": "complete",
@@ -184,19 +166,23 @@ def test_dynamic_app_paginates_tool_lookup_and_respects_timeout():
     app = server.streamable_http_app(stateless_http=True, json_response=True)
     target = App(IDENTITY, "files", bindings={"files": asgi_binding(app)})
 
-    async def main():
-        nonlocal delay
-        async with app.router.lifespan_context(app):
-            call = ToolCall(
-                app="files", name="save", arguments={"file": File(b"hi", name="a.txt")}
-            )
-            res = await target.call_tool(call)
-            assert res.result_type == "complete"
-            assert not res.is_error
-            delay = True
+    async with app.router.lifespan_context(app):
+        call = ToolCall(
+            app="files", name="save", arguments={"file": File(b"hi", name="a.txt")}
+        )
+        res = await target.call_tool(call)
+        assert res.result_type == "complete"
+        assert not res.is_error
+        loop_cursor = True
+        with pytest.raises(RuntimeError, match="repeated cursor"):
+            await target.call_tool(call)
+        loop_cursor = False
+        blocked = asyncio.Event()
+        try:
             with pytest.raises(TimeoutError):
                 await target.call_tool(call, {"timeout": 0.05})
+        finally:
+            blocked.set()
 
-    asyncio.run(main())
     assert len(calls) == 1
     assert calls[0]["file"]["name"] == "a.txt"

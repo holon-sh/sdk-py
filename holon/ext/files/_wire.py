@@ -200,7 +200,7 @@ def _is_json_value(value: Any) -> bool:
 
 
 def accept_lists(schema: Mapping[str, Any]) -> list[list[Any]]:
-    if (all_accept := schema.get("_x_mcp_file_accept_all")) is not None:
+    if isinstance(all_accept := schema.get("_x_mcp_file_accept_all"), list):
         return all_accept
     rules = schema.get("x-mcp-file")
     accept = rules.get("accept") if isinstance(rules, Mapping) else None
@@ -208,7 +208,9 @@ def accept_lists(schema: Mapping[str, Any]) -> list[list[Any]]:
 
 
 def file_alternatives(schema: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    return schema.get("_x_mcp_file_alternatives") or [schema]
+    if isinstance(alts := schema.get("_x_mcp_file_alternatives"), list) and alts:
+        return alts
+    return [schema]
 
 
 def accepted_file(accept: Sequence[Any], mime_type: str, name: str | None) -> bool:

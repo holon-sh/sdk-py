@@ -167,7 +167,6 @@ class EventType(Generic[A, D]):
     _descriptor: dict[str, Any]
     _match: Match[D, A] | None
     _transform: Transform[D, A] | None
-    _delivery: list[Delivery]
     _authorize: Authorize[A] | None
     _on_subscribe: SubscriptionHook[A] | None
     # Kept sequences are contiguous from `_dropped + 1` through `_sequence`.
@@ -367,7 +366,7 @@ class Events(Extension):
     def __init__(self) -> None:
         # Cursors are valid only in this process.
         self._epoch = secrets.token_hex(6)
-        self._type_positions: dict[str, int] = {}
+        self._types: dict[str, EventType[Any, Any]] = {}
         self._catalog: list[EventType[Any, Any]] = []
         self._held: Counter[str] = Counter()
         self._held_total = 0
@@ -422,7 +421,7 @@ class Events(Extension):
             on_subscribe: ``(context, arguments, subscription_id)``: called when a subscription begins.
                 May return a zero-argument cleanup function, called when the subscription ends.
         """
-        if name in self._type_positions:
+        if name in self._types:
             raise ValueError(f"Event {name} is already declared.")
         if not delivery:
             raise ValueError(f"Event {name} must be delivered by poll, push or both.")
@@ -431,6 +430,7 @@ class Events(Extension):
             **({"description": description} if description else {}),
             "inputSchema": input_schema,
             "payloadSchema": payload_schema,
+            "delivery": list(delivery),
         }
         declared = EventType(
             name,
@@ -439,16 +439,11 @@ class Events(Extension):
             descriptor,
             match,
             transform,
-            list(delivery),
             authorize,
             on_subscribe,
         )
-        end = len(self._catalog)
-        position = self._type_positions.setdefault(name, end)
-        if position == end:
-            self._catalog.append(declared)
-        else:
-            self._catalog[position] = declared
+        self._types[name] = declared
+        self._catalog.append(declared)
         return declared
 
     def settings(self) -> dict[str, Any]:
@@ -495,10 +490,7 @@ class Events(Extension):
         start = int(cursor)
         end = start + _LIST_PAGE_SIZE
         result: dict[str, Any] = {
-            "events": [
-                {**each._descriptor, "delivery": each._delivery}
-                for each in self._catalog[start:end]
-            ]
+            "events": [each._descriptor for each in self._catalog[start:end]]
         }
         if end < len(self._catalog):
             result["nextCursor"] = str(end)
@@ -545,11 +537,10 @@ class Events(Extension):
         self, ctx: Context, params: _SubscribeParams, delivery: Delivery
     ) -> _Request:
         self._loop = self._loop or asyncio.get_running_loop()
-        position = self._type_positions.get(params.name)
-        if position is None:
+        declared = self._types.get(params.name)
+        if declared is None:
             raise MCPError.from_error_data(_NOT_FOUND)
-        declared = self._catalog[position]
-        if delivery not in declared._delivery:
+        if delivery not in declared._descriptor["delivery"]:
             raise MCPError(
                 UNSUPPORTED,
                 "Unsupported",

@@ -9,7 +9,7 @@ from mcp.server.apps import APP_MIME_TYPE
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from holon.tools import SignedIn, Tools
+from holon.tools import Tools
 
 
 def greet(name: Annotated[str, Field(description="Who to greet.")]) -> str:
@@ -35,7 +35,7 @@ def test_tools_are_the_server_their_definitions_spell_out(tmp_path: Path) -> Non
     sugar = MCPServer("com.example/orders", version="0.1.0")
     tools = Tools(sugar, page=tmp_path)
     tools.read(page=True)(greet)
-    tools.destructive(idempotent=True, open_world=False)(remove)
+    tools.destructive(idempotent=True)(remove)
 
     raw = MCPServer("com.example/orders", version="0.1.0")
     raw.tool(
@@ -43,10 +43,7 @@ def test_tools_are_the_server_their_definitions_spell_out(tmp_path: Path) -> Non
         meta={"ui": {"resourceUri": "ui://page"}},
     )(greet)
     hints = ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=True,
-        idempotent_hint=True,
-        open_world_hint=False,
+        read_only_hint=False, destructive_hint=True, idempotent_hint=True
     )
     raw.tool(annotations=hints)(remove)
     raw.resource("ui://page", name="Page", mime_type=APP_MIME_TYPE)(lambda: "")
@@ -72,28 +69,9 @@ def test_a_definition_that_cannot_work_fails_where_it_is_defined() -> None:
         tools.read(meta={"ui": {}}, name="other")(greet)
 
 
-def test_a_signed_in_tool_refuses_everyone_else_and_keeps_the_principal_out_of_its_input() -> (
-    None
-):
-    server = MCPServer("com.example/orders", version="0.1.0")
-
-    @Tools(server).read()
-    def whoami(principal: SignedIn) -> str:
-        """Name the caller."""
-        return principal.subject
-
-    async def call() -> tuple[bool, str, list[str]]:
-        async with Client(server) as client:
-            result = await client.call_tool("whoami", {})
-            tool = (await client.list_tools()).tools[0]
-            return (
-                result.is_error,
-                result.content[0].text,
-                list(tool.input_schema.get("properties", {})),
-            )  # type: ignore[union-attr]
-
-    assert asyncio.run(call()) == (
-        True,
-        "Error executing tool whoami: Sign in to use this tool.",
-        [],
-    )
+def test_who_may_call_and_what_a_tool_may_reach_are_not_said_in_code() -> None:
+    tools = Tools(MCPServer("com.example/orders", version="0.1.0"))
+    with pytest.raises(TypeError, match="signed_in"):
+        tools.read(signed_in=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="open_world"):
+        tools.read(open_world=False)  # type: ignore[call-arg]

@@ -5,38 +5,16 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Any, TypedDict, TypeVar, Unpack
+from typing import Any, TypedDict, TypeVar, Unpack
 
 from mcp.server import MCPServer
 from mcp.server.apps import APP_MIME_TYPE
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.mcpserver.resolve import Resolve
 from mcp.types import Icon, ToolAnnotations
 
-from holon.context import Principal, get_context
-
-__all__ = ["SignedIn", "ToolOptions", "Tools"]
+__all__ = ["ToolOptions", "Tools"]
 
 _PAGE = "ui://page"
 _Tool = TypeVar("_Tool", bound=Callable[..., Any])
-
-
-def _principal() -> Principal:
-    principal = get_context().principal
-    # A principal names who it is; one that does not is nobody.
-    if principal is None or not principal.issuer or not principal.subject:
-        raise ToolError("Sign in to use this tool.")
-    return principal
-
-
-SignedIn = Annotated[Principal, Resolve(_principal)]
-"""Who a tool acts for, a person or a service. A tool that takes one refuses callers who are not signed in.
-
-    @tools.read()
-    def whoami(principal: SignedIn) -> str:
-        \"\"\"Name the caller.\"\"\"
-        return principal.subject
-"""
 
 
 class ToolOptions(TypedDict, total=False):
@@ -54,7 +32,9 @@ class Tools:
     """Registers a server's tools by what they do to the world outside their result.
 
     ``read`` changes nothing, ``write`` adds or updates, and ``destructive`` may remove or overwrite. Each is
-    ``server.add_tool`` with the tool's MCP annotations filled in, so ``@server.tool()`` works beside them.
+    ``server.add_tool`` with the tool's MCP annotations filled in. ``@server.tool()`` works beside them and says
+    nothing, which callers read as the most a tool could do. Who may call a tool, and what it may reach, are set on
+    the installation, so neither is said here: a tool reads who was admitted from ``holon.context.get_context()``.
 
     ``page`` is the directory ``holon-ui/vite`` builds the app's page into. The module names its files for
     ``holon.serve`` with ``frontend = tools.frontend``.
@@ -84,13 +64,12 @@ class Tools:
     def read(
         self,
         *,
-        open_world: bool | None = None,
         page: bool = False,
         **options: Unpack[ToolOptions],
     ) -> Callable[[_Tool], _Tool]:
         """A tool that changes nothing."""
         return self._add(
-            ToolAnnotations(read_only_hint=True, open_world_hint=open_world),
+            ToolAnnotations(read_only_hint=True),
             page,
             options,
         )
@@ -99,7 +78,6 @@ class Tools:
         self,
         *,
         idempotent: bool | None = None,
-        open_world: bool | None = None,
         page: bool = False,
         **options: Unpack[ToolOptions],
     ) -> Callable[[_Tool], _Tool]:
@@ -108,7 +86,6 @@ class Tools:
             read_only_hint=False,
             destructive_hint=False,
             idempotent_hint=idempotent,
-            open_world_hint=open_world,
         )
         return self._add(hints, page, options)
 
@@ -116,7 +93,6 @@ class Tools:
         self,
         *,
         idempotent: bool | None = None,
-        open_world: bool | None = None,
         page: bool = False,
         **options: Unpack[ToolOptions],
     ) -> Callable[[_Tool], _Tool]:
@@ -125,13 +101,15 @@ class Tools:
             read_only_hint=False,
             destructive_hint=True,
             idempotent_hint=idempotent,
-            open_world_hint=open_world,
         )
         return self._add(hints, page, options)
 
     def _add(
         self, hints: ToolAnnotations, page: bool, options: ToolOptions
     ) -> Callable[[_Tool], _Tool]:
+        # A keyword the type checker would refuse is refused here too, and not dropped.
+        if unknown := sorted(set(options) - ToolOptions.__annotations__.keys()):
+            raise TypeError(f"A tool does not take {unknown[0]}")
         meta = dict(options.get("meta") or {})
         if "ui" in meta:
             raise TypeError("page names a tool's view: leave ui out of meta")

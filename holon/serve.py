@@ -256,7 +256,7 @@ def _admit(
     return (
         token,
         AccessToken(
-            token=token,
+            token="",
             client_id=client_id,
             scopes=[each for each in scope.split(" ") if each],
             subject=subject,

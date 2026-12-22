@@ -1,12 +1,10 @@
 import asyncio
-import base64
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
-from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from typing import ClassVar
@@ -14,20 +12,25 @@ from typing import ClassVar
 import httpx2
 import pytest
 from generated import generated
+from helpers import (
+    asynchronous,
+    frontend_client,
+    holon_context,
+    mcp_request,
+    served,
+    until,
+)
 from mcp import Client
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.shared.exceptions import MCPError
-from mcp.types import (
-    LATEST_PROTOCOL_VERSION,
-)
+from mcp.types import LATEST_PROTOCOL_VERSION
 from opentelemetry import propagate
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 from starlette.datastructures import Headers
 from starlette.responses import RedirectResponse, Response
-from test_events import asynchronous, request, serve, until
 
 from holon.client import App as Dependency
 from holon.client import NoEvents
@@ -46,21 +49,6 @@ PROFILE = {"email": "ann@example.com", "email_verified": True}
 REPORTER = "session/reporter"
 TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 IDENTITY = {"name": "caller", "version": "1"}
-
-
-def context(**payload):
-    claims = {"exp": 1900000060.25, "aud": ["https://holon.example"], **payload}
-    encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
-    return f"e30.{encoded.decode()}.signature"
-
-
-@asynccontextmanager
-async def served(app):
-    port, stop = await serve(app, timeout_graceful_shutdown=None)
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        await stop()
 
 
 def peer_app(tool, bindings=None):
@@ -95,7 +83,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
     monkeypatch,
 ):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
-    signed_in = context(
+    signed_in = holon_context(
         principal={
             **PERSON,
             "scope": " read  write ",
@@ -114,7 +102,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
             (
                 "/mcp/inspector",
                 {
-                    "x-holon-context": context(principal=PERSON),
+                    "x-holon-context": holon_context(principal=PERSON),
                     "x-holon-caller": REPORTER,
                 },
                 RequestContext(
@@ -127,7 +115,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
                 {"x-holon-caller": REPORTER},
                 RequestContext(None, Caller("reporter", "session")),
             ),
-            ("/mcp", {"x-holon-context": context()}, RequestContext(None, None)),
+            ("/mcp", {"x-holon-context": holon_context()}, RequestContext(None, None)),
         ]:
             forged = {"x-holon-other": "forged", "authorization": "Bearer forged"}
             headers = {**headers, **forged, "traceparent": TRACEPARENT}
@@ -144,12 +132,15 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
     async with served(_asgi(App(MCPServer("strict")))) as origin:
         for headers in [
-            [("x-holon-context", context()), ("x-holon-context", context())],
+            [
+                ("x-holon-context", holon_context()),
+                ("x-holon-context", holon_context()),
+            ],
             [("x-holon-caller", REPORTER), ("x-holon-caller", REPORTER)],
             [("x-holon-caller", "reporter")],
-            [("x-holon-context", context(principal="user"))],
+            [("x-holon-context", holon_context(principal="user"))],
         ]:
-            discover = request("server/discover", {})
+            discover = mcp_request("server/discover", {})
             discover["headers"] = [*headers, *discover["headers"].items()]
             async with httpx2.AsyncClient() as client:
                 response = await client.post(origin + "/mcp", **discover)
@@ -162,7 +153,7 @@ async def test_outside_holon_the_same_headers_make_an_anonymous_request(monkeypa
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
         headers = {
-            "x-holon-context": context(principal=PERSON),
+            "x-holon-context": holon_context(principal=PERSON),
             "x-holon-caller": REPORTER,
             "authorization": "Bearer forged",
         }
@@ -227,7 +218,7 @@ async def test_a_peer_call_acts_for_a_named_person_or_carries_the_context_until_
         later.append(asyncio.create_task(afterwards()))
         return "relayed"
 
-    token = context(principal=PERSON)
+    token = holon_context(principal=PERSON)
     async with served(recording) as peer_origin, served(_asgi(App(server))) as origin:
         monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
         await call(origin + "/mcp", "relay", {"x-holon-context": token})
@@ -264,15 +255,6 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
             with pytest.raises(MCPError):
                 await peer_app("ping").tools.ping()
     assert reached == []
-
-
-@asynccontextmanager
-async def frontend_client(root):
-    app = _asgi(App(MCPServer("site"), root))
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url="http://app"
-    ) as http:
-        yield http
 
 
 @asynchronous
@@ -371,7 +353,7 @@ frontend = "web"
         writer.write(b"\r\n")
         assert (await reader.readline()).startswith(b"HTTP/1.1 200")
         writer.close()
-        ticked = request("events/stream", {"name": "ticked", "arguments": {}}, id=7)
+        ticked = mcp_request("events/stream", {"name": "ticked", "arguments": {}}, id=7)
         async with (
             Client(origin + "/mcp", mode=LATEST_PROTOCOL_VERSION) as client,
             client.listen(tools_list_changed=True) as subscription,

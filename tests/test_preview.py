@@ -1,7 +1,6 @@
 from collections.abc import Callable
 
-from test_events import asynchronous
-from test_markdown import site
+from helpers import asynchronous, site
 
 
 def png(width: int, height: int) -> bytes:

@@ -367,7 +367,9 @@ def walk_files(
             return [conj]
         groups: list[tuple[list[Mapping[str, Any]], frozenset[int]]] = [(conj, visited)]
         for alts in unions:
-            chosen = ([alt for alt in alts if matches(val, alt)] if json_val else []) or alts
+            chosen = (
+                [alt for alt in alts if matches(val, alt)] if json_val else []
+            ) or alts
             next_groups: list[tuple[list[Mapping[str, Any]], frozenset[int]]] = []
             for base, base_seen in groups:
                 for alt in chosen:

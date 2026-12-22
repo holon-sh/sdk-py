@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 import uvicorn
 from mcp.server import MCPServer
-from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
+from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from mcp.server.subscriptions import ListenHandler
@@ -36,6 +36,7 @@ from starlette.datastructures import Headers
 from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+import holon.context as _holon_context
 from holon.context import _Request, _request
 
 __all__ = ["App", "load", "serve"]
@@ -140,12 +141,18 @@ def _asgi(app: App) -> ASGIApp:
             enable_dns_rebinding_protection=False
         ),
     )
-    mcp = AuthContextMiddleware(server.session_manager.handle_request)
+    mcp = server.session_manager.handle_request
     platform = os.environ.get("HOLON_PLATFORM") == "1"
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
-            await served(scope, receive, send)
+            if platform:
+                _holon_context._serving_on_platform += 1
+            try:
+                await served(scope, receive, send)
+            finally:
+                if platform:
+                    _holon_context._serving_on_platform -= 1
             return
         headers = scope["headers"]
         scope["headers"] = [
@@ -156,27 +163,34 @@ def _asgi(app: App) -> ASGIApp:
         if not _MCP.fullmatch(scope.get("raw_path") or scope["path"].encode()):
             await _page(app.frontend, scope)(scope, receive, send)
             return
-        read = _admit(headers) if platform else ("", None)
+        read = _admit(headers) if platform else ("", None, None)
         if read is None:
             await _MALFORMED(scope, receive, send)
             return
-        token, admitted = read
-        scope["user"] = UnauthenticatedUser()
-        scope["auth"] = AuthCredentials()
-        if admitted is not None:
+        token, admitted, expires_at = read
+        authenticated = admitted is not None and bool(admitted.subject)
+        if authenticated and admitted is not None:
             scope["user"] = AuthenticatedUser(admitted)
             scope["auth"] = AuthCredentials(admitted.scopes)
+        else:
+            scope["user"] = UnauthenticatedUser()
+            scope["auth"] = AuthCredentials()
         request = _Request(
             token,
-            authenticated=admitted is not None and bool(admitted.subject),
+            authenticated=authenticated,
+            expires_at=expires_at,
         )
         current = _request.set(request)
+        auth_token = auth_context_var.set(
+            AuthenticatedUser(admitted) if admitted is not None else None
+        )
         active = tracing.attach(propagate.extract(Headers(scope=scope)))
         try:
             await mcp(scope, receive, send)
         finally:
             request.ended = True
             tracing.detach(active)
+            auth_context_var.reset(auth_token)
             _request.reset(current)
 
     return dispatch
@@ -193,17 +207,18 @@ class _Principal(BaseModel, strict=True):
 
 class _Claims(BaseModel, strict=True):
     principal: _Principal | None = None
+    exp: int | float | None = None
 
 
 def _admit(
     headers: list[tuple[bytes, bytes]],
-) -> tuple[str, AccessToken | None] | None:
+) -> tuple[str, AccessToken | None, float | None] | None:
     """The request's context and who it comes from, or None when the waypoint's headers are malformed."""
     contexts = [value for name, value in headers if name == b"x-holon-context"]
     callers = [value for name, value in headers if name == b"x-holon-caller"]
     if len(contexts) > 1 or len(callers) > 1:
         return None
-    token, principal, caller = "", None, None
+    token, principal, caller, expires_at = "", None, None, None
     if contexts:
         token = contexts[0].decode("latin-1")
         if (form := _CONTEXT.fullmatch(token)) is None:
@@ -214,10 +229,12 @@ def _admit(
         except ValueError:
             return None
         principal = claims.principal
+        if claims.exp is not None:
+            expires_at = float(claims.exp)
     if callers and (caller := _CALLER.fullmatch(callers[0].decode("latin-1"))) is None:
         return None
     if principal is None and caller is None:
-        return token, None
+        return token, None, expires_at
     extra: dict[str, Any] = {}
     if caller is not None:
         extra["caller"] = {"app": caller[2], "session": caller[1]}
@@ -228,12 +245,21 @@ def _admit(
         if principal.act is not None:
             extra["act"] = principal.act
     scope = (principal.scope if principal else None) or ""
-    return token, AccessToken(
-        token=token,
-        client_id=(principal.client_id if principal else None) or "",
-        scopes=[each for each in scope.split(" ") if each],
-        subject=extra.get("sub"),
-        claims=extra,
+    client_id = (
+        (principal.client_id or "")
+        if principal is not None
+        else f"{caller[1]}/{caller[2]}"  # type: ignore[index]
+    )
+    return (
+        token,
+        AccessToken(
+            token=token,
+            client_id=client_id,
+            scopes=[each for each in scope.split(" ") if each],
+            subject=extra.get("sub"),
+            claims=extra,
+        ),
+        expires_at,
     )
 
 

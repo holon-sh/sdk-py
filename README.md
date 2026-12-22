@@ -68,12 +68,14 @@ await apps.huggingface.tools.hub_search(query="llama")
 
 ## Acting on behalf of a user or the app
 
-Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically. To call another app on behalf of a specific user (RFC 8693) or as the application itself—including from background tasks after a request ends—narrow the client view:
+Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, narrow the client view:
 
 ```python
-await apps.agent.act_as(subject, actor="scheduler").tools.run(prompt=prompt)
+await apps.agent.act_as(subject).tools.run(prompt=prompt)
 await apps.agent.as_app().tools.health()
 ```
+
+Pass `actor="<other-app>"` to `act_as` only when acting on behalf of another app whose `mayAct` lists this app.
 
 ## Community
 

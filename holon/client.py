@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -31,7 +32,9 @@ from mcp.client.extension import ClientExtension
 from mcp.client.session import ClientRequestContext
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    HEADER_MISMATCH,
     LATEST_PROTOCOL_VERSION,
     CallToolRequest,
     CallToolRequestParams,
@@ -44,18 +47,22 @@ from mcp.types import (
     Implementation,
     InputRequiredResult,
     InputResponses,
+    ListToolsResult,
     RequestParamsMeta,
     Result,
     TextContent,
+    Tool,
 )
 from pydantic import TypeAdapter
 
+import holon.context as _holon_context
 from holon._generated import (
     Arguments,
     Generated,
     Method,
     Output,
     definition,
+    definitions,
     named,
     validate,
 )
@@ -209,6 +216,7 @@ class _HolonAuth(httpx2.Auth):
     def __init__(self, override: _Identity | None, token: str | None) -> None:
         self._override = override
         self._token = token
+        self._request = None if override is not None else _request.get()
 
     def auth_flow(
         self, request: httpx2.Request
@@ -220,15 +228,23 @@ class _HolonAuth(httpx2.Auth):
             if self._override.actor is not None:
                 request.headers["X-Holon-Actor"] = self._override.actor
         elif not isinstance(self._override, _AppIdentity):
-            current = _request.get()
-            if current is not None:
-                if current.ended:
-                    if current.token and current.authenticated:
-                        raise RuntimeError(
-                            "Cannot call an environment-bound dependency after its request has ended without act_as(...) or as_app()."
-                        )
-                elif current.token:
-                    request.headers["X-Holon-Context"] = current.token
+            current = self._request
+            if current is None:
+                if _holon_context._serving_on_platform > 0:
+                    raise RuntimeError(
+                        "Cannot call an environment-bound dependency outside an active request without act_as(...) or as_app()."
+                    )
+            elif current.ended:
+                if current.token and current.authenticated:
+                    raise RuntimeError(
+                        "Cannot call an environment-bound dependency after its request has ended without act_as(...) or as_app()."
+                    )
+            elif current.token:
+                if current.expires_at is not None and time.time() >= current.expires_at:
+                    raise RuntimeError(
+                        "The active request's caller context has expired; long-running work must call dependencies with act_as(...) or as_app()."
+                    )
+                request.headers["X-Holon-Context"] = current.token
         yield request
 
 
@@ -249,6 +265,7 @@ async def _send(
     elicit = options.get("elicit")
     responses, state = options.get("input_responses"), options.get("request_state")
     answered = 0
+    refreshed = False
     while True:
         try:
             result = await client.session.send_request(
@@ -264,6 +281,20 @@ async def _send(
                 decode,
                 request_read_timeout_seconds=options.get("timeout"),
             )
+        except MCPError as error:
+            if (
+                error.error.code == HEADER_MISMATCH
+                and not refreshed
+                and not transfers.uploaded
+            ):
+                refreshed = True
+                await client.session.list_tools()
+                continue
+            if transfers.uploaded:
+                raise OutcomeUnknownError(
+                    f"{transfers.label}: the outcome is unknown; the call failed after its files were sent"
+                ) from error
+            raise
         except Exception as error:
             if transfers.uploaded:
                 raise OutcomeUnknownError(
@@ -486,6 +517,18 @@ class App(Own[Tools], Generic[Tools]):
         async with self._session(
             options.get("timeout"), transfers=transfers, extensions=extensions
         ) as client:
+            if listed := definitions(self.Tools):
+                client.session._absorb_tool_listing(
+                    ListToolsResult(
+                        tools=[
+                            Tool.model_validate(
+                                {"inputSchema": {"type": "object"}, **tool}
+                            )
+                            for tool in listed
+                        ]
+                    ),
+                    complete=True,
+                )
             if holds_file(arguments):
                 schema = definition(self.Tools, name)["inputSchema"]
                 arguments = await transfers.prepare(client, schema, arguments)
@@ -515,6 +558,7 @@ class App(Own[Tools], Generic[Tools]):
         http_client = partial(
             httpx2.AsyncClient,
             trust_env=False,
+            max_redirects=0,
             timeout=httpx2.Timeout(timeout, read=None),
         )
         if self._bindings is not None:

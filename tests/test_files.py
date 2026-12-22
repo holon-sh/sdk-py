@@ -353,7 +353,10 @@ def test_the_client_checks_every_upload_request_and_retries_only_after_success()
                 (listed, {"url": origin.replace("//", "//user@") + "/ok"}),
                 (listed, {"url": f"{origin}/ok", "credentials": "include"}),
                 (client(app, seen), {"url": f"{origin}/ok"}),  # plain http, unlisted
-                (client(app, seen), {"url": "https://[64:ff9b::127.0.0.1]:4433/ok"}),  # NAT64 private IPv4
+                (
+                    client(app, seen),
+                    {"url": "https://[64:ff9b::127.0.0.1]:4433/ok"},
+                ),  # NAT64 private IPv4
                 (listed, {"path": "/files/ok", "fileId": "another"}),
                 (listed, {"path": "/files/ok", "requestState": None}),  # on the result
             ]:
@@ -709,9 +712,7 @@ def test_union_file_and_metadata_maps_and_allof_digest_requirements(tmp_path):
         },
     }
     storage = LocalStorage(tmp_path / "storage")
-    files_mw = FileServer(
-        storage, tools={"tag": union_tool}.get, max_inline_bytes=1024
-    )
+    files_mw = FileServer(storage, tools={"tag": union_tool}.get, max_inline_bytes=1024)
     received_calls: list[tuple[dict, bytes | None]] = []
 
     async def list_tools(ctx, params):
@@ -831,7 +832,10 @@ def test_draft7_union_tuples_and_allof_accept_restrictions(tmp_path):
                 await rpc(
                     raw,
                     "tools/call",
-                    {"name": "upload_pair", "arguments": {"pair": [text_file(data=b"abc")]}},
+                    {
+                        "name": "upload_pair",
+                        "arguments": {"pair": [text_file(data=b"abc")]},
+                    },
                 )
             ).json()
             assert not ok_pair["result"].get("isError")
@@ -962,7 +966,10 @@ def test_default_annotations_do_not_switch_dialect_and_anyof_file_alternatives_f
                 await rpc(
                     raw,
                     "tools/call",
-                    {"name": "process", "arguments": {"payload": [{"title": "Report"}]}},
+                    {
+                        "name": "process",
+                        "arguments": {"payload": [{"title": "Report"}]},
+                    },
                 )
             ).json()
             assert not meta_res["result"].get("isError")

@@ -99,7 +99,9 @@ class _Request:
 
     token: str
     authenticated: bool = False
+    expires_at: float | None = None
     ended: bool = False
 
 
 _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None)
+_serving_on_platform: int = 0

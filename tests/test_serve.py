@@ -6,18 +6,20 @@ import signal
 import socket
 import subprocess
 import sys
+import types
 from contextlib import asynccontextmanager
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
-from typing import ClassVar
+from typing import Annotated, ClassVar
 
 import httpx2
 import pytest
 from generated import generated
 from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Context
+from mcp.server.mcpserver import Context, Elicit, Resolve
 from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import MCP_METHOD_HEADER, MCP_PROTOCOL_VERSION_HEADER
@@ -25,13 +27,17 @@ from mcp.types import (
     JSONRPC_VERSION,
     LATEST_PROTOCOL_VERSION,
     PROTOCOL_VERSION_META_KEY,
+    CallToolRequest,
+    CallToolRequestParams,
     CallToolResult,
+    ElicitResult,
     TextContent,
 )
 from opentelemetry import propagate
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
+from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.responses import RedirectResponse, Response
 
@@ -43,6 +49,7 @@ from holon.context import (
     _request,
     get_context,
 )
+from holon.ext.files._wire import CALL_RESULT
 from holon.serve import App, _asgi, load
 
 PERSON = {"iss": "https://id.example", "sub": "ann", "client_id": "web"}
@@ -96,7 +103,10 @@ def rpc_request(method, params, *, id=1):
         "jsonrpc": JSONRPC_VERSION,
         "id": id,
         "method": method,
-        "params": {**params, "_meta": {PROTOCOL_VERSION_META_KEY: LATEST_PROTOCOL_VERSION}},
+        "params": {
+            **params,
+            "_meta": {PROTOCOL_VERSION_META_KEY: LATEST_PROTOCOL_VERSION},
+        },
     }
     return {"headers": headers, "json": body}
 
@@ -243,7 +253,9 @@ async def test_a_peer_call_uses_caller_act_as_or_as_app_and_rejects_after_authen
     def fail() -> CallToolResult:
         return CallToolResult(
             is_error=True,
-            content=[TextContent(type="text", text="Connect at https://example.com/auth")],
+            content=[
+                TextContent(type="text", text="Connect at https://example.com/auth")
+            ],
         )
 
     answer = peer.streamable_http_app(stateless_http=True)
@@ -369,13 +381,182 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
 
         async def moved(scope, receive, send):
             if scope["type"] == "http":
-                await RedirectResponse(target + "/mcp", 307)(scope, receive, send)
+                if scope["path"] == "/evil/mcp":
+                    await RedirectResponse("/control/mcp", 307)(scope, receive, send)
+                elif scope["path"] == "/control/mcp":
+                    reached.append(scope["path"])
+                    await Response("followed")(scope, receive, send)
+                else:
+                    await RedirectResponse(target + "/mcp", 307)(scope, receive, send)
 
         async with served(moved) as origin:
-            monkeypatch.setenv("PEER_MCP_URL", origin + "/mcp")
-            with pytest.raises(MCPError):
-                await peer_app("ping").tools.ping()
+            for endpoint in (origin + "/mcp", origin + "/evil/mcp"):
+                monkeypatch.setenv("PEER_MCP_URL", endpoint)
+                with pytest.raises(MCPError):
+                    await peer_app("ping").tools.ping()
     assert reached == []
+
+
+@asynchronous
+async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_request_state(
+    monkeypatch,
+):
+    monkeypatch.setenv("HOLON_PLATFORM", "1")
+    seen_auth: list[bool] = []
+    server = MCPServer("vault")
+
+    class Confirm(BaseModel):
+        ok: bool = True
+
+    def ask_confirm() -> Elicit[Confirm]:
+        return Elicit("confirm?", Confirm)
+
+    @server.tool()
+    async def inspect_auth(ctx: Context) -> str:
+        req = ctx.request_context.request
+        seen_auth.append(bool(req and req.user.is_authenticated))
+        return "ok"
+
+    @server.tool()
+    async def unlock(choice: Annotated[Confirm, Resolve(ask_confirm)]) -> str:
+        return f"unlocked:{choice.ok}"
+
+    async def decline(_ctx, _params):
+        return ElicitResult(action="decline")
+
+    async with served(_asgi(App(server))) as origin:
+        await call(
+            origin + "/mcp", "inspect_auth", {"x-holon-caller": "production/alpha"}
+        )
+        assert seen_auth == [False]
+        async with (
+            httpx2.AsyncClient(headers={"x-holon-caller": "production/alpha"}) as http,
+            Client(
+                streamable_http_client(origin + "/mcp", http_client=http),
+                mode=LATEST_PROTOCOL_VERSION,
+                elicitation_callback=decline,
+            ) as client,
+        ):
+            first = await client.session.send_request(
+                CallToolRequest(
+                    params=CallToolRequestParams(name="unlock", arguments={})
+                ),
+                CALL_RESULT,
+            )
+        assert first.result_type == "input_required"
+        assert first.request_state
+        async with (
+            httpx2.AsyncClient(headers={"x-holon-caller": "production/gamma"}) as http,
+            Client(
+                streamable_http_client(origin + "/mcp", http_client=http),
+                mode=LATEST_PROTOCOL_VERSION,
+                elicitation_callback=decline,
+            ) as client,
+        ):
+            with pytest.raises(MCPError, match="requestState"):
+                await client.session.send_request(
+                    CallToolRequest(
+                        params=CallToolRequestParams(
+                            name="unlock",
+                            arguments={},
+                            request_state=first.request_state,
+                            input_responses={
+                                next(iter(first.input_requests)): ElicitResult(
+                                    action="accept", content={"ok": True}
+                                )
+                            },
+                        )
+                    ),
+                    CALL_RESULT,
+                )
+
+
+@asynchronous
+async def test_background_outside_request_and_expired_context_fail_closed(monkeypatch):
+    monkeypatch.setenv("HOLON_PLATFORM", "1")
+    peer = MCPServer("peer")
+
+    @peer.tool()
+    def ping() -> str:
+        return "pong"
+
+    async with served(_asgi(App(peer))) as peer_origin:
+        monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
+        target = peer_app("ping")
+        with pytest.raises(RuntimeError, match="outside an active request"):
+            await target.tools.ping()
+        res_app = await target.as_app().tools.ping()
+        assert res_app.structured_content == {"result": "pong"}
+
+        expired_app = MCPServer("expired")
+        caught: list[str] = []
+
+        @expired_app.tool()
+        async def check() -> str:
+            try:
+                await target.tools.ping()
+            except RuntimeError as error:
+                caught.append(str(error))
+                raise
+            return "ok"
+
+        async with served(_asgi(App(expired_app))) as app_origin:
+            res = await call(
+                app_origin + "/mcp",
+                "check",
+                {"x-holon-context": context(principal=PERSON, exp=1)},
+            )
+            assert res.is_error is True
+            assert any("has expired" in msg for msg in caught)
+
+
+@asynchronous
+async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
+    seen_headers: list[str | None] = []
+    server = MCPServer("routed")
+
+    @server.tool()
+    def query(ctx: Context, tenant: str) -> str:
+        seen_headers.append(ctx.headers.get("mcp-param-tenant"))
+        return tenant
+
+    # Register x-mcp-header on the server tool schema.
+    server._tool_manager._tools["query"].parameters["properties"]["tenant"][
+        "x-mcp-header"
+    ] = "Tenant"
+
+    async with served(_asgi(App(server))) as origin:
+        monkeypatch.setenv("ROUTED_MCP_URL", origin + "/mcp")
+        generated = types.ModuleType("_test_routed_gen")
+        generated.TOOLS = [
+            {
+                "name": "query",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant": {"type": "string", "x-mcp-header": "Tenant"}
+                    },
+                    "required": ["tenant"],
+                },
+            }
+        ]
+
+        class RoutedTools:
+            def __init__(self, caller):
+                self._caller = caller
+
+            async def query(self, *, tenant: str) -> str:
+                res = await self._caller.call_tool("query", {"tenant": tenant})
+                return res.content[0].text
+
+        RoutedTools.__module__ = generated.__name__
+        sys.modules[generated.__name__] = generated
+        try:
+            dep = Dependency({"name": "app", "version": "1.0.0"}, "routed", RoutedTools)
+            assert await dep.as_app().tools.query(tenant="acme") == "acme"
+            assert seen_headers == ["acme"]
+        finally:
+            sys.modules.pop(generated.__name__, None)
 
 
 @asynccontextmanager
@@ -402,7 +583,10 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
         home = await http.get("/")
         assert (home.status_code, home.text) == (200, "<h1>Home</h1>")
         assert home.headers["vary"] == "Accept"
-        assert home.headers["link"] == '<./index.md>; rel="alternate"; type="text/markdown"'
+        assert (
+            home.headers["link"]
+            == '<./index.md>; rel="alternate"; type="text/markdown"'
+        )
         assert home.headers["x-content-type-options"] == "nosniff"
 
         home_md = await http.get("/", headers=markdown)

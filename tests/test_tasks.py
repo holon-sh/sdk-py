@@ -1,8 +1,6 @@
-import asyncio
-
-import httpx2
 import pytest
 from generated import generated
+from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
@@ -88,31 +86,20 @@ def serve(reply, log):
     )
 
 
-def run(act, reply):
+async def run(act, reply):
     log = []
     app = serve(reply, log)
     orders = App(
         {"name": "checkout", "version": "1"},
         "orders",
         generated({"name": "ship", "inputSchema": {"type": "object"}}),
-        {
-            "orders": {
-                "endpoint": "http://127.0.0.1:8000/mcp",
-                "http_client": lambda: httpx2.AsyncClient(
-                    transport=httpx2.ASGITransport(app=app)
-                ),
-            }
-        },
+        {"orders": asgi_binding(app)},
     )
-
-    async def main():
-        async with app.router.lifespan_context(app):
-            try:
-                return await act(orders)
-            except MCPError as error:
-                return error.error
-
-    return asyncio.run(main()), log
+    async with app.router.lifespan_context(app):
+        try:
+            return await act(orders), log
+        except MCPError as error:
+            return error.error, log
 
 
 def shape(outcome):
@@ -201,22 +188,24 @@ CASES = {
 
 
 @pytest.mark.parametrize("act, reply, expected, sent", CASES.values(), ids=CASES.keys())
-def test_each_call_sends_one_request_and_returns_the_answer_unchanged(
+@asynchronous
+async def test_each_call_sends_one_request_and_returns_the_answer_unchanged(
     act, reply, expected, sent
 ):
-    outcome, log = run(act, reply)
+    outcome, log = await run(act, reply)
 
     assert shape(outcome) == expected
     assert log == [sent]
 
 
-def test_the_file_a_completed_task_returns_is_listed_and_fetched():
+@asynchronous
+async def test_the_file_a_completed_task_returns_is_listed_and_fetched():
     async def fetch(orders):
         completed = await orders.get_task(ID)
         [download] = downloads(completed.result)
         return download.name, await download.read()
 
-    fetched, _ = run(
+    fetched, _ = await run(
         fetch, {"resultType": "complete", **task("completed", result=LABELLED)}
     )
 

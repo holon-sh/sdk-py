@@ -1,11 +1,10 @@
 import asyncio
 import json
-import socket
 
 import httpx2
 import pytest
-import uvicorn
 from generated import generated
+from helpers import ENDPOINT, asynchronous, served
 from mcp.server import MCPServer
 from mcp.types import (
     CLIENT_INFO_META_KEY,
@@ -38,138 +37,123 @@ TOTAL = {
 TYPED = generated({**READ, "outputSchema": TOTAL})
 
 
-def test_clients_preserve_mcp_results_and_validate(monkeypatch):
-    async def exercise():
-        server = MCPServer("orders")
+@asynchronous
+async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
+    server = MCPServer("orders")
 
-        @server.tool()
-        async def read(
-            id: str, limit: int = 5, name: str = "", timeout: int = 0
-        ) -> CallToolResult | InputRequiredResult:
-            if id == "error":
-                return CallToolResult(
-                    is_error=True,
-                    content=[TextContent(type="text", text="Unavailable")],
-                    _meta={"preserved": True},
-                )
-            if id == "input":
-                return InputRequiredResult(
-                    request_state="opaque", _meta={"preserved": True}
-                )
-            if id == "empty":
-                return CallToolResult(content=[])
+    @server.tool()
+    async def read(
+        id: str, limit: int = 5, name: str = "", timeout: int = 0
+    ) -> CallToolResult | InputRequiredResult:
+        if id == "error":
             return CallToolResult(
-                content=[TextContent(type="text", text="Order")],
-                structured_content={"total": "bad" if id == "bad" else limit},
+                is_error=True,
+                content=[TextContent(type="text", text="Unavailable")],
+                _meta={"preserved": True},
             )
-
-        app = server.streamable_http_app(stateless_http=True)
-        requests = []
-        clients = []
-        headers = []
-
-        async def record(request):
-            if request.method == "POST":
-                requests.append(json.loads(await request.aread()))
-
-        async def listen(scope, receive, send):
-            if scope["type"] == "http":
-                headers.append(dict(scope["headers"]).get(b"authorization"))
-            await app(scope, receive, send)
-
-        def http_client():
-            client = httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(app=listen),
-                headers={"Authorization": "Bearer external"},
-                event_hooks={"request": [record]},
+        if id == "input":
+            return InputRequiredResult(
+                request_state="opaque", _meta={"preserved": True}
             )
-            clients.append(client)
-            return client
+        if id == "empty":
+            return CallToolResult(content=[])
+        return CallToolResult(
+            content=[TextContent(type="text", text="Order")],
+            structured_content={"total": "bad" if id == "bad" else limit},
+        )
 
-        monkeypatch.delenv("MISSING_MCP_URL", raising=False)
-        monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", "http://127.0.0.1:8000/mcp")
-        monkeypatch.setenv("LEGACY_ORDERS_MCP_TOKEN", "secret")
-        monkeypatch.setenv("ORDERS_MCP_TOKEN", "secret")
-        binding = {"endpoint": "http://127.0.0.1:8000/mcp", "http_client": http_client}
+    app = server.streamable_http_app(stateless_http=True)
+    requests = []
+    clients = []
+    headers = []
 
-        def dependency(bindings, name="orders", tools=TYPED, caller="checkout"):
-            identity = {"name": caller, "version": "1"}
-            return App(identity, name, tools, bindings)
+    async def record(request):
+        if request.method == "POST":
+            requests.append(json.loads(await request.aread()))
 
-        bindings = {"orders": binding}
-        orders = dependency(bindings)
-        other = dependency(bindings, caller="other")
-        async with app.router.lifespan_context(app):
-            await asyncio.gather(
-                orders.tools.read(id="good"),
-                other.call_tool(
-                    other.Tools.read,
-                    {
-                        "timeout": 5,
-                        "meta": {"trace": "control"},
-                    },
-                    id="good",
-                    limit=2,
-                    name="field",
-                    timeout=7,
-                ),
-            )
-            request = next(
-                request["params"]
-                for request in requests
-                if request["method"] == "tools/call"
-                and request["params"]["arguments"].get("name") == "field"
-            )
-            assert request["arguments"] == {
-                "id": "good",
-                "limit": 2,
-                "name": "field",
-                "timeout": 7,
-            }
-            assert request["_meta"]["trace"] == "control"
-            callers = [
-                request["params"]["_meta"][CLIENT_INFO_META_KEY]["name"]
-                for request in requests
-                if request["method"] == "tools/call"
-            ]
-            assert set(callers) == {"checkout", "other"}
-            for value in ["error", "input"]:
-                raw = await orders.call_tool(orders.Tools.read, id=value)
-                with pytest.raises(ToolCallError) as error:
-                    await orders.tools.read(id=value)
-                assert type(error.value.result) is type(raw)
-                assert error.value.result.meta["preserved"] is True
-                if value == "error":
-                    assert error.value.result == raw
-            for value in ["bad", "empty"]:
-                with pytest.raises(ValueError):
-                    await orders.tools.read(id=value)
-            plain = dependency(bindings, tools=generated(READ))
-            assert (await plain.tools.read(id="good")).content[0].text == "Order"
-            for given, name in [(None, "missing"), (bindings, "legacy-orders")]:
-                with pytest.raises(RuntimeError):
-                    await dependency(given, name=name).tools.read(id="good")
-            assert set(headers) == {b"Bearer external"}
-            sock = socket.create_server(("127.0.0.1", 0))
-            monkeypatch.setenv(
-                "LEGACY_ORDERS_MCP_URL", f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
-            )
-            http = uvicorn.Server(
-                uvicorn.Config(listen, lifespan="off", log_level="warning")
-            )
-            serving = asyncio.create_task(http.serve(sockets=[sock]))
+    async def listen(scope, receive, send):
+        if scope["type"] == "http":
+            headers.append(dict(scope["headers"]).get(b"authorization"))
+        await app(scope, receive, send)
+
+    def http_client():
+        client = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=listen),
+            headers={"Authorization": "Bearer external"},
+            event_hooks={"request": [record]},
+        )
+        clients.append(client)
+        return client
+
+    monkeypatch.delenv("MISSING_MCP_URL", raising=False)
+    monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", ENDPOINT)
+    monkeypatch.setenv("LEGACY_ORDERS_MCP_TOKEN", "secret")
+    monkeypatch.setenv("ORDERS_MCP_TOKEN", "secret")
+    binding = {"endpoint": ENDPOINT, "http_client": http_client}
+
+    def dependency(bindings, name="orders", tools=TYPED, caller="checkout"):
+        identity = {"name": caller, "version": "1"}
+        return App(identity, name, tools, bindings)
+
+    bindings = {"orders": binding}
+    orders = dependency(bindings)
+    other = dependency(bindings, caller="other")
+    async with app.router.lifespan_context(app):
+        await asyncio.gather(
+            orders.tools.read(id="good"),
+            other.call_tool(
+                other.Tools.read,
+                {"timeout": 5, "meta": {"trace": "control"}},
+                id="good",
+                limit=2,
+                name="field",
+                timeout=7,
+            ),
+        )
+        request = next(
+            request["params"]
+            for request in requests
+            if request["method"] == "tools/call"
+            and request["params"]["arguments"].get("name") == "field"
+        )
+        assert request["arguments"] == {
+            "id": "good",
+            "limit": 2,
+            "name": "field",
+            "timeout": 7,
+        }
+        assert request["_meta"]["trace"] == "control"
+        callers = [
+            request["params"]["_meta"][CLIENT_INFO_META_KEY]["name"]
+            for request in requests
+            if request["method"] == "tools/call"
+        ]
+        assert set(callers) == {"checkout", "other"}
+        for value in ["error", "input"]:
+            raw = await orders.call_tool(orders.Tools.read, id=value)
+            with pytest.raises(ToolCallError) as error:
+                await orders.tools.read(id=value)
+            assert type(error.value.result) is type(raw)
+            assert error.value.result.meta["preserved"] is True
+            if value == "error":
+                assert error.value.result == raw
+        for value in ["bad", "empty"]:
+            with pytest.raises(ValueError):
+                await orders.tools.read(id=value)
+        plain = dependency(bindings, tools=generated(READ))
+        assert (await plain.tools.read(id="good")).content[0].text == "Order"
+        for given, name in [(None, "missing"), (bindings, "legacy-orders")]:
+            with pytest.raises(RuntimeError):
+                await dependency(given, name=name).tools.read(id="good")
+        assert set(headers) == {b"Bearer external"}
+        async with served(listen, lifespan="off") as origin:
+            monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", f"{origin}/mcp")
             orders = dependency(None, name="legacy-orders")
-            try:
-                headers.clear()
-                assert await orders.tools.read(id="good") == {"total": 5}
-                assert set(headers) == {b"Bearer secret"}
-                monkeypatch.delenv("LEGACY_ORDERS_MCP_TOKEN")
-                headers.clear()
-                await orders.tools.read(id="good")
-                assert set(headers) == {None}
-            finally:
-                http.should_exit = True
-                await serving
-        assert all(client.is_closed for client in clients)
-
-    asyncio.run(asyncio.wait_for(exercise(), timeout=15))
+            headers.clear()
+            assert await orders.tools.read(id="good") == {"total": 5}
+            assert set(headers) == {b"Bearer secret"}
+            monkeypatch.delenv("LEGACY_ORDERS_MCP_TOKEN")
+            headers.clear()
+            await orders.tools.read(id="good")
+            assert set(headers) == {None}
+    assert all(client.is_closed for client in clients)

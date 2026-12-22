@@ -10,11 +10,9 @@ import re
 import secrets
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired, TypeVar
+from typing import Annotated, Any, Literal, NotRequired
 
-import httpx2
 from jsonschema import Draft7Validator, Draft202012Validator, SchemaError
 from jsonschema.validators import validator_for
 from mcp.types import (
@@ -24,40 +22,54 @@ from mcp.types import (
     Result,
     ServerCapabilities,
 )
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, with_config
+from pydantic import ConfigDict, Field, TypeAdapter, with_config
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 from typing_extensions import TypedDict  # pydantic validates it on Python 3.11
 
 EXTENSION = "io.modelcontextprotocol/files"
+TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
 
 # Targets rule 1: no unknown members or values.
-_SHAPE = ConfigDict(extra="forbid", strict=True)
+_SHAPE = ConfigDict(extra="forbid", strict=True, regex_engine="python-re")
+_FormName = Annotated[str, Field(pattern=r'\A[^\x00-\x1f\x7f"\\]+\Z')]
+_FormValue = Annotated[str, Field(pattern=r"\A[^\r\n\0]*\Z")]
+_HeaderName = Annotated[str, Field(pattern=rf"\A{TOKEN}\Z")]
+_HeaderValue = Annotated[
+    str,
+    Field(
+        pattern=r"\A(?:[\x21-\x7e\x80-\xff](?:[ \t\x21-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?)?\Z"
+    ),
+]
+_PlainPath = Annotated[
+    str, Field(pattern=r"\A(?:/(?!\.\.?(?:/|\Z))[A-Za-z0-9\-_~.]+)+\Z")
+]
+_Sha256 = Annotated[str, Field(pattern=r"\A[A-Za-z0-9_-]{43}\Z")]
 
 
 @with_config(_SHAPE)
 class Digest(TypedDict):
     algorithm: Literal["sha-256"]
-    value: str
+    value: _Sha256
 
 
 @with_config(_SHAPE)
 class FormField(TypedDict):
-    name: str
-    value: str
+    name: _FormName
+    value: _FormValue
 
 
 @with_config(_SHAPE)
 class UploadForm(TypedDict):
     fields: list[FormField]
-    fileField: str
+    fileField: _FormName
 
 
 class _Target(TypedDict):
     url: NotRequired[str]
-    path: NotRequired[str]
-    headers: NotRequired[dict[str, str]]
+    path: NotRequired[_PlainPath]
+    headers: NotRequired[dict[_HeaderName, _HeaderValue]]
     credentials: Literal["omit", "include"]
     expiresAt: NotRequired[str]
     _meta: NotRequired[dict[str, Any]]
@@ -78,11 +90,8 @@ class DownloadTarget(_Target):
 
     name: NotRequired[str]
     mimeType: str
-    size: int
+    size: Annotated[int, Field(ge=0)]
     digest: NotRequired[Digest]
-
-
-UPLOAD, DOWNLOAD = TypeAdapter(UploadTarget), TypeAdapter(DownloadTarget)
 
 
 class UploadRequiredResult(Result):
@@ -460,117 +469,3 @@ def _item_schema(schema: Mapping[str, Any], index: int) -> Any:
     if isinstance(items, list):  # draft 2019-09 tuple form
         prefix, items = items, schema.get("additionalItems")
     return prefix[index] if isinstance(prefix, list) and index < len(prefix) else items
-
-
-class Rejected(Exception): ...
-
-
-_TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
-_HEADER_NAME = re.compile(_TOKEN)
-_HEADER_VALUE = re.compile(
-    r"(?:[\x21-\x7e\x80-\xff](?:[ \t\x21-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?)?"
-)
-MEDIA_TYPE = re.compile(
-    rf"{_TOKEN}/{_TOKEN}(?:[ \t]*;[ \t]*{_TOKEN}="
-    rf'(?:{_TOKEN}|"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"))*'
-)
-_PATH = re.compile(r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9\-_~.]+)+")
-_DIGEST = re.compile(r"[A-Za-z0-9_-]{43}")
-_FORM_NAME = re.compile(r'[^\x00-\x1f\x7f"\\]+')
-# https://fetch.spec.whatwg.org/#forbidden-request-header
-_FORBIDDEN = frozenset(
-    {"accept-charset", "accept-encoding", "authorization", "connection", "cookie"}
-    | {"access-control-request-headers", "access-control-request-method"}
-    | {"content-length", "cookie2", "date", "dnt", "expect", "host", "keep-alive"}
-    | {"origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding"}
-    | {"upgrade", "via"}
-)
-_OVERRIDES = frozenset({"x-http-method", "x-http-method-override", "x-method-override"})
-_ROUTING = _OVERRIDES | {"forwarded", "x-original-url", "x-rewrite-url"}
-_CONTENT = ("type", "encoding", "range", "digest")
-_FORM_HEADERS = {f"content-{name}" for name in _CONTENT} | {"repr-digest"}
-
-_Kind = TypeVar("_Kind", UploadTarget, DownloadTarget)
-
-
-def _absent(value: object, key: object = None) -> object:
-    if isinstance(value, dict) and key != "headers":
-        return {
-            name: _absent(item, name)
-            for name, item in value.items()
-            if item is not None
-        }
-    return [_absent(item) for item in value] if isinstance(value, list) else value
-
-
-def check_target(raw: object, kind: TypeAdapter[_Kind]) -> _Kind:
-    """Return the target, or raise Rejected if it breaks Targets rules 1-5."""
-    try:
-        checked = kind.validate_python(_absent(raw))
-    except ValidationError as error:
-        first = error.errors()[0]
-        where = ".".join(str(part) for part in first["loc"][:1]) or "it"
-        raise Rejected(f"{where}: {first['msg']}") from None
-    target: Mapping[str, Any] = checked
-    if ("url" in target) == ("path" in target):
-        raise Rejected("it needs exactly one of url and path")
-    expires_at(target)
-    if "url" in target:
-        try:
-            url = httpx2.URL(target["url"])
-        except httpx2.InvalidURL:
-            raise Rejected("its url is not an absolute https URL") from None
-        if url.scheme not in ("https", "http") or not url.host:
-            raise Rejected("its url is not an absolute https URL")
-        if url.userinfo:
-            raise Rejected("its url carries userinfo")
-    elif not _PATH.fullmatch(target["path"]):
-        raise Rejected("its path is not a plain path")
-    if target.get("size", 0) < 0:
-        raise Rejected("its size is negative")
-    if "digest" in target and not _DIGEST.fullmatch(target["digest"]["value"]):
-        raise Rejected("its digest is not a SHA-256 digest")
-    names = []
-    for name, value in target.get("headers", {}).items():
-        lower = name.lower()
-        if not (_HEADER_NAME.fullmatch(name) and _HEADER_VALUE.fullmatch(value)):
-            raise Rejected("it has an invalid header")
-        methods = {method.strip().upper() for method in value.split(",")}
-        if (
-            lower in _FORBIDDEN
-            or lower.startswith(("proxy-", "sec-"))
-            or (lower in _OVERRIDES and {"CONNECT", "TRACE", "TRACK"} & methods)
-        ):
-            raise Rejected(f"it sets the forbidden header {name}")
-        if ("path" in target or target["credentials"] == "include") and (
-            lower in _ROUTING or lower.startswith("x-forwarded-")
-        ):
-            raise Rejected("it sets a routing header")
-        names.append(lower)
-    if len(set(names)) != len(names):
-        raise Rejected("it repeats a header")
-    if form := target.get("form"):
-        fields: list[str] = [field["name"] for field in form["fields"]]
-        if target.get("method") != "POST":
-            raise Rejected("its form needs method POST")
-        if _FORM_HEADERS.intersection(names):
-            raise Rejected("its form sets a content header")
-        if form["fileField"] in fields or not all(
-            _FORM_NAME.fullmatch(name) for name in [form["fileField"], *fields]
-        ):
-            raise Rejected("a form field name is invalid")
-        if any(c in field["value"] for field in form["fields"] for c in "\r\n\0"):
-            raise Rejected("a form field value is invalid")
-    return checked
-
-
-def expires_at(target: Mapping[str, Any]) -> datetime | None:
-    if "expiresAt" not in target:
-        return None
-    try:
-        parsed = datetime.fromisoformat(target["expiresAt"])
-        if parsed.tzinfo is not None:
-            return parsed
-    except ValueError:
-        pass
-    raise Rejected("its expiresAt is not an RFC 3339 time")

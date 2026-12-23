@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import functools
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -24,6 +25,8 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    PlainSerializer,
+    computed_field,
     model_validator,
 )
 from typing_extensions import TypeAliasType, TypedDict
@@ -84,6 +87,28 @@ class Hidden(BaseModel):
     secret: str = Field(exclude=True)
 
 
+class Renamed(BaseModel):
+    note: str = Field("none", serialization_alias="noteText")
+
+
+class Numbered(BaseModel):
+    id: Annotated[int, PlainSerializer(str)]
+
+
+class Rounded(BaseModel):
+    cents: Annotated[int, PlainSerializer(lambda cents: str(cents // 100))]
+
+
+class Square(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    side: int
+
+    @computed_field
+    @property
+    def area(self) -> int:
+        return self.side**2
+
+
 def offering(*functions, **options):
     return App(
         "com.example/orders",
@@ -118,7 +143,11 @@ def taking(annotation):
 
 @asynchronous
 async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
-    @fn.read(page=True, title="Look up", meta={"x-team": "sales"})
+    @fn.read(
+        page=True,
+        title="Look up",
+        meta={"x-team": "sales", "ui": {"visibility": ["app"]}},
+    )
     def look_up(
         ctx: Context, name: Annotated[str, Field(description="Whose.")], item: Item
     ) -> Item:
@@ -166,7 +195,7 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
     }
     shown = listed["look_up"]
     assert (shown.title, shown.description) == ("Look up", "Look an item up.")
-    assert shown.meta["ui"] == {"resourceUri": "ui://page"}
+    assert shown.meta["ui"] == {"resourceUri": "ui://page", "visibility": ["app"]}
     assert shown.meta["x-team"] == "sales"
     assert shown.input_schema["properties"] == {
         "name": {"type": "string", "description": "Whose."},
@@ -230,7 +259,8 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     sent = {
         "n": 7,
         "flag": True,
-        "names": ["a"],
+        "names": ["Zoë"],
+        "kg": 4.35,
         "color": "red",
         "at": "2026-01-01T12:00:00Z",
         "uid": "12345678-1234-5678-1234-567812345678",
@@ -243,7 +273,8 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     def order(
         n: int,
         flag: bool,
-        names: list[str],
+        names: list[Annotated[str, Field(pattern=r"^\p{L}+$")]],
+        kg: Annotated[float, Field(multiple_of=0.01)],
         color: Color,
         at: AwareDatetime,
         uid: UUID,
@@ -263,20 +294,24 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             {"flag": "yes"},
             {"names": '["a"]'},
             {"at": "2026-01-01T12:00:00"},
-            {"at": "2026"},
+            {"at": "-2026"},
             {"item": {"name": "lamp", "qyt": 2}},
             {"window": {"start": "2026-05-10", "end": "2026-05-01"}},
+            {"window": {"start": "2026-05-01", "end": "1778371200"}},
+            {"window": {"start": "2026-05-01", "end": "2026-05-10T00:00:00"}},
             {"extra": "SECRET"},
         ]:
             refused = await client.call_tool("order", {**sent, **wrong})
             assert refused.is_error, wrong
-            assert next(iter(wrong)) in refused.content[0].text
-            assert "SECRET" not in refused.content[0].text
+            said = refused.content[0].text
+            assert said.startswith(f"Invalid arguments: {next(iter(wrong))}")
+            assert not re.search("SECRET|1778371200|orderArguments|https://", said)
         with pytest.raises(ToolError):
             await app.call_tool("order", {**sent, "price": float("inf")})
         assert received == []
-        assert not (await client.call_tool("order", sent)).is_error
-    assert received == [(Color.RED, UUID(sent["uid"]), Item(name="lamp"), 1.5)]
+        for right in [{}, {"n": 7.0}]:
+            assert not (await client.call_tool("order", {**sent, **right})).is_error
+    assert received == [(Color.RED, UUID(sent["uid"]), Item(name="lamp"), 1.5)] * 2
 
 
 class Warehouse:
@@ -294,9 +329,9 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         return stock
 
     @fn.read
-    def given(item: Item, order: Order) -> str:
+    def given(item: Item, order: Order, square: Square) -> str:
         """Say what was sent."""
-        return f"{item.model_fields_set} {order['order_id']}"
+        return f"{item.model_fields_set} {order['order_id']} {square.area}"
 
     @fn.read
     async def shadowing(fn: str, schema: str) -> Text:
@@ -338,11 +373,18 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
     find = Warehouse().find
     functions = [echo, given, shadowing, tenant, who, find, returning(None)]
     app = offering(*functions, lifespan=lifespan)
+
+    @app.resource("about://me")
+    def about() -> str:
+        return get_context().principal.subject
+
     async with connect(app, principal=ADA, caller=Caller("mail", "s1")) as ada:
+        async with ada.client() as client:
+            [read] = (await client.read_resource("about://me")).contents
+        assert read.text == "ada"
         assert await ada.call(echo, stock, item=Item(name="lamp")) == stock
-        assert await ada.call(given, Item(name="lamp"), {"order_id": "1"}) == (
-            "{'name'} 1"
-        )
+        sent = Item(name="lamp"), {"order_id": "1"}, Square(side=3)
+        assert await ada.call(given, *sent) == "{'name'} 1 9"
         assert await ada.call(shadowing, fn="a", schema="b") == {"value": "ab"}
         assert await ada.call(tenant, tenant="acme") == "acme"
         assert await ada.call(find, "A1") == {"value": "found A1"}
@@ -364,6 +406,22 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         with pytest.raises(ValueError, match="Holon names an app"):
             await ada.as_(None, caller=Caller("com.example/mail", "s1")).call(who)
     assert opened == [app, "closed"]
+
+
+@asynchronous
+async def test_a_test_is_told_when_a_result_does_not_read_back():
+    numbered = returning(Numbered, Numbered(id=7))
+    async with connect(offering(numbered)) as client:
+        assert await client.call(numbered) == Numbered(id=7)
+    for value in [
+        Hidden(id="1", secret="s"),
+        Renamed(note="late"),
+        Rounded(cents=1299),
+    ]:
+        give = returning(type(value), value)
+        async with connect(offering(give)) as client:
+            with pytest.raises(TypeError, match="give sent .* does not read back"):
+                await client.call(give)
 
 
 class Untyped(BaseModel):
@@ -412,9 +470,7 @@ def spread(*it: str) -> str:
     return ""
 
 
-def aliased(it: Annotated[str, Field(alias="other")]) -> str:
-    """Aliased."""
-    return it
+User = TypeAliasType("User", Annotated[str, Resolve(lambda: "ada")])
 
 
 def colliding(schema: str, field_schema: str) -> str:
@@ -429,6 +485,11 @@ def unasked(confirmed: Confirmed[None]) -> str:
 
 def proven(confirmed: Confirmed[None], it: str) -> str:
     """Take a proof."""
+    return it
+
+
+def feeding(it: Annotated[str, Resolve(fine)]) -> str:
+    """Take what a declared function gives."""
     return it
 
 
@@ -456,9 +517,15 @@ def bad_header(
         (lambda: fn.read(untyped), "write the type of it, return"),
         (lambda: fn.read(größe), "invalid characters"),
         (lambda: fn.read(spread), "arguments by name"),
-        (lambda: fn.read(aliased), "a parameter's own name"),
-        (lambda: fn.read(colliding), "a parameter's own name"),
+        (lambda: fn.read(colliding), "no two share"),
+        (lambda: taking(Annotated[str, Field(validation_alias="x")]), "no two share"),
+        (lambda: taking(User | None), "callers would send the value"),
+        (
+            lambda: taking(Annotated[int, Field(json_schema_extra={"minimum": "1"})]),
+            "'1' is not",
+        ),
         (lambda: fn.read(bad_header), "x-mcp-header"),
+        (lambda: fn.read(feeding), "an ordinary function"),
         (lambda: taking(Any), "arguments.it: says nothing"),
         (lambda: taking(dict), r"arguments.it\[key\]: says nothing"),
         (lambda: taking(list), r"arguments.it\[\]: says nothing"),
@@ -490,6 +557,7 @@ def bad_header(
         (lambda: fn.read(titel="x")(giving()), "titel"),
         (lambda: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda: fn.read(page=True)(giving()), "without page="),
+        (lambda: offering(page="dist"), "'str'"),
     ],
 )
 def test_a_function_that_cannot_be_offered_is_refused_by_the_app(declare, message):
@@ -522,19 +590,34 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     price_of = declared(fn.read, "price_of", list)
     peek = declared(fn.read, "peek", lambda: [each() for each in (price_of, reprice)])
 
+    def in_thread(function):
+        @functools.wraps(function)
+        async def called():
+            await asyncio.to_thread(function)
+
+        return called
+
+    def after(first):
+        return lambda function: functools.wraps(function)(
+            lambda: (first(), function())[1]
+        )
+
     @fn.write
-    async def restock() -> None:
+    @in_thread
+    def restock() -> None:
         """Restock."""
         changed.append("stock")
 
-    def decorated(function):
-        return functools.wraps(function)(lambda: function())
-
     @fn.read
-    @decorated
+    @after(price_of)
     async def browse() -> None:
         """Start a write and return at once."""
         left_behind.append(asyncio.create_task(restock()))
+
+    @fn.read
+    @after(reprice)
+    async def look() -> None:
+        """Look, once a decorator has written."""
 
     @fn.read
     def hide() -> None:
@@ -551,6 +634,11 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
             reprice()
 
         left_behind.append(asyncio.create_task(work()))
+
+    @fn.read
+    async def visit() -> None:
+        """Call a read that leaves a task behind."""
+        await watch()
 
     @fn.read
     async def wait() -> None:
@@ -579,23 +667,26 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
         (declared(fn.write, "outer", peek), f"peek {price_changed}"),
         (wait, f"wait {price_changed}"),
         (remove, f"remove's confirm {price_changed}"),
+        (look, f"look {price_changed}"),
         (browse, "browse is declared read and called restock, which is declared write"),
         (tidy, "tidy is declared write and called wipe, which is declared destructive"),
         (retire, "remove asks its caller first, so it runs only as a tool call"),
     ]
-    async with connect(offering(watch, *(function for function, _ in rows))) as client:
+    app = offering(visit, restock, *(function for function, _ in rows))
+    async with connect(app) as client:
         for function, refusal in rows:
             caplog.clear()
             result = await client.using(elicit=accept).call_tool(function.__name__)
-            shown = f"Error executing tool {function.__name__}"
-            assert [part.text for part in result.content] == (
+            shown = f"{function.__name__} failed."
+            assert [part.text.partition(" The")[0] for part in result.content] == (
                 [] if function is hide else [shown]
             )
             logged = [each.message for each in caplog.records if "holon" in each.name]
             assert (logged, changed) == ([refusal], [])
-        await client.call(watch)
+        await client.call(visit)
         await left_behind.pop()
-        assert changed == ["price"]
+        await client.call(restock)
+        assert changed == ["price", "stock"]
     with pytest.raises(RuntimeError, match=f"peek {price_changed}"):
         peek()
 
@@ -747,24 +838,45 @@ async def test_a_client_on_the_older_protocol_is_asked_once():
     async with Client(app, mode="legacy", elicitation_callback=answer) as client:
         result = await client.call_tool("proven", {"it": "a"})
     assert (result.content[0].text, seen) == ("a", ["a?"])
+    async with (
+        served(_asgi(Served(app))) as origin,
+        Client(f"{origin}/mcp", mode="legacy", elicitation_callback=answer) as client,
+    ):
+        result = await client.call_tool("proven", {"it": "a"})
+    assert result.is_error
+    assert "cannot carry the question" in result.content[0].text
 
 
 @asynchronous
 async def test_a_test_answers_a_confirmation():
-    remove = fn.write(confirm=lambda ctx, it: ask(f"Remove {it}?"))(proven)
+    @fn.write(confirm=lambda ctx, from_: f"Remove {from_}?")
+    def remove(
+        confirmed: Confirmed[None], from_: Annotated[str, Field(alias="from")]
+    ) -> str:
+        """Remove."""
+        return from_
+
     async with connect(offering(remove, fine)) as client:
-        assert await client.confirm("Remove a?").call(remove, it="a") == "a"
-        assert await client.using(elicit=accept).call(remove, it="a") == "a"
+        declining = client.using(elicit=decline)
+        other = client.confirm("Other?")
+        assert await client.confirm("Remove a?").call(remove, from_="a") == "a"
+        assert await client.using(elicit=accept).call(remove, from_="a") == "a"
         for refused, error, message in [
-            (client.call(remove, it="a"), ToolCallError, "Remove a?"),
-            (client.using(elicit=decline).call(remove, it="a"), ToolCallError, "not c"),
-            (client.confirm("Other?").call(remove, it="a"), AssertionError, "Remove a"),
+            (client.call(remove, from_="a"), ToolCallError, "Remove a?"),
+            (declining.call(remove, from_="a"), ToolCallError, "not c"),
+            (other.call_tool("remove", {"from": "a"}), AssertionError, "Remove a"),
             (client.confirm("Any?").call(fine), AssertionError, "without asking"),
         ]:
             with pytest.raises(error, match=message):
                 await refused
+
+    @contextlib.asynccontextmanager
+    async def failing(app: App):
+        yield
+        raise RuntimeError("the shutdown's")
+
     with pytest.raises(pytest.fail.Exception, match="the test's own"):
-        async with connect(offering(fine)):
+        async with connect(offering(fine, lifespan=failing)):
             pytest.fail("the test's own")
 
 
@@ -779,7 +891,7 @@ async def test_the_page_is_served_once_it_is_built(tmp_path):
 
 
 @asynchronous
-async def test_only_a_tool_error_tells_the_caller_what_went_wrong():
+async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
     def fail(error):
         raise error
 
@@ -793,14 +905,21 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong():
     crash = RuntimeError("SECRET")
     archived = ToolError("Order 42 is archived.")
     for confirm, body, message in [
-        (lambda ctx: ask("?"), lambda: fail(archived), "run: Order 42 is archived."),
-        (lambda ctx: fail(archived), dict, "run: Order 42 is archived."),
-        (lambda ctx: ask("?"), lambda: fail(crash), "run"),
-        (lambda ctx: fail(crash), dict, "run"),
-        (lambda ctx: ask("?"), lambda: {"n": "SECRET"}, "run"),
-        (lambda ctx: ask("?"), lambda: {"n": float("nan")}, "run"),
+        (lambda ctx: ask("?"), lambda: fail(archived), "Order 42 is archived."),
+        (lambda ctx: fail(archived), dict, "Order 42 is archived."),
+        (lambda ctx: ask("?"), lambda: fail(crash), None),
+        (lambda ctx: fail(crash), dict, None),
+        (lambda ctx: "?", lambda: {"n": "SECRET"}, None),
+        (lambda ctx: "?", lambda: {"n": float("nan")}, None),
     ]:
         async with connect(offering(running(confirm, body))) as client:
             result = await client.using(elicit=accept).call_tool("run")
         assert result.is_error
-        assert result.content[0].text == f"Error executing tool {message}"
+        said = result.content[0].text
+        if message:
+            assert said == message
+        else:
+            assert re.fullmatch(
+                r"run failed\. .* have the cause, under [-\w]{36}\.", said
+            )
+            assert said in caplog.text

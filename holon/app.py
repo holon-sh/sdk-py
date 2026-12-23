@@ -8,8 +8,7 @@ Declare functions with ``fn``, list them on an ``App``, and test them with ``hol
     from pydantic import Field
     from typing_extensions import TypedDict
 
-    from holon.app import App, Confirmed, Prompt, ask, fn
-    from holon.context import RequestContext
+    from holon.app import App, Confirmed, Context, Prompt, ask, fn
     from holon.testing import connect
 
     PRICES = {"tea": 450}
@@ -23,7 +22,7 @@ Declare functions with ``fn``, list them on an ``App``, and test them with ``hol
         \"\"\"Look up what an item costs.\"\"\"
         return {"cents": PRICES[item]}
 
-    def confirm_remove(ctx: RequestContext, item: str) -> Prompt[int]:
+    def confirm_remove(ctx: Context, item: str) -> Prompt[int]:
         return ask(f"Stop selling {item}?", PRICES[item])
 
     @fn.destructive(confirm=confirm_remove)
@@ -74,16 +73,26 @@ from typing import (
     TypedDict,
     TypeVar,
     Unpack,
+    get_args,
     get_origin,
     overload,
 )
+from uuid import uuid4
 
 import anyio.to_thread
 from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema.exceptions import best_match
+from jsonschema.protocols import Validator
+from jsonschema.validators import create
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
 from mcp.server.apps import APP_MIME_TYPE, Apps
+from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Elicit, Resolve
-from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+from mcp.server.mcpserver.exceptions import (
+    ResourceError,
+    ToolError,
+    UnexpectedToolError,
+)
 from mcp.server.mcpserver.resolve import (
     AcceptedElicitation,
     ElicitationResult,
@@ -99,6 +108,7 @@ from mcp.server.mcpserver.utilities.func_metadata import (
     func_metadata,
 )
 from mcp.server.request_state import RequestStateSecurity
+from mcp.shared.exceptions import NoBackChannelError
 from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
@@ -180,6 +190,7 @@ def ask(question: str, value: Any = None) -> Prompt[Any]:
 _Confirm: TypeAlias = Callable[
     Concatenate[RequestContext, P], Prompt[T] | Awaitable[Prompt[T]]
 ]
+_ConfirmText: TypeAlias = Callable[Concatenate[RequestContext, P], str | Awaitable[str]]
 _Confirming: TypeAlias = Callable[
     [Callable[Concatenate[Confirmed[T], P], R]],
     Callable[Concatenate[Confirmed[T], P], R],
@@ -226,21 +237,29 @@ def _declared(given: Any) -> _Declared:
     )
 
 
+def _is_async(function: Callable[..., Any]) -> bool:
+    return inspect.iscoroutinefunction(
+        inspect.unwrap(function, stop=inspect.iscoroutinefunction)
+    )
+
+
 def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any]:
     name = function.__name__
-    is_async = inspect.iscoroutinefunction(inspect.unwrap(function))
 
-    async def finish(result: Awaitable[Any]) -> Any:
+    async def awaited(*args: Any, **kwargs: Any) -> Any:
         with _Running(name, effect):
-            return await result
+            return await function(*args, **kwargs)
+
+    def ran(*args: Any, **kwargs: Any) -> Any:
+        with _Running(name, effect):
+            return function(*args, **kwargs)
+
+    run = awaited if _is_async(function) else ran
 
     @functools.wraps(function)
     def called(*args: Any, **kwargs: Any) -> Any:
         _check_call(effect, f"{name}, which is declared {effect}")
-        if is_async:
-            return finish(function(*args, **kwargs))
-        with _Running(name, effect):
-            return function(*args, **kwargs)
+        return run(*args, **kwargs)
 
     return called
 
@@ -300,6 +319,10 @@ class _Fn:
     ) -> _Confirming[T, P, R]: ...
     @overload
     def write(
+        self, /, *, confirm: _ConfirmText[P], **options: Unpack[_WriteOptions]
+    ) -> _Confirming[None, P, R]: ...
+    @overload
+    def write(
         self, /, *, confirm: Literal[False] = False, **options: Unpack[_WriteOptions]
     ) -> Callable[[_F], _F]: ...
     def write(
@@ -318,6 +341,10 @@ class _Fn:
     def destructive(
         self, /, *, confirm: _Confirm[P, T], **options: Unpack[_WriteOptions]
     ) -> _Confirming[T, P, R]: ...
+    @overload
+    def destructive(
+        self, /, *, confirm: _ConfirmText[P], **options: Unpack[_WriteOptions]
+    ) -> _Confirming[None, P, R]: ...
     @overload
     def destructive(
         self, /, *, confirm: Literal[False], **options: Unpack[_WriteOptions]
@@ -340,8 +367,9 @@ While a function runs, calling a function or another app's tool of a stronger ef
 tool without MCP annotations is not noticed, nor is a function that changes data itself, through an
 ordinary function or a resolver, or in a thread it starts: only its author can keep that promise.
 
-``confirm`` takes the ``RequestContext``, then the function's own arguments by the same names and in
-the same order, and returns ``ask(...)``. Nothing else of the function runs until the caller accepts.
+``confirm`` takes the ``Context``, then the function's own arguments by the same names and in
+the same order, and returns the question, or ``ask(question, value)`` to hand the function a value.
+Nothing else of the function runs until the caller accepts.
 ``confirm`` runs as a read function, and may run again once the caller accepts: the function receives
 the latest value, so name in the question whatever must not change in between. A function with
 ``confirm`` runs only as a tool call; code it shares goes in an ordinary function.
@@ -383,7 +411,9 @@ def _confirmation(
         asking = partial(confirm, get_context(), **copy.deepcopy(arguments))
         with _Running(f"{name}'s confirm", "read"):
             asked = await anyio.to_thread.run_sync(asking)
-            return await asked if inspect.isawaitable(asked) else asked
+            if inspect.isawaitable(asked):
+                asked = await asked
+            return ask(asked) if isinstance(asked, str) else asked
 
     prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
 
@@ -480,6 +510,14 @@ def _stated(schema: Any, where: str) -> None:
             _stated(member, inside)
 
 
+def _hides_resolve(hint: Any, within: tuple[Any, ...] = ()) -> bool:
+    inner = (*get_args(hint), getattr(hint, "__value__", None))
+    return isinstance(hint, Resolve) or (
+        hint not in within
+        and any(_hides_resolve(part, (*within, hint)) for part in inner)
+    )
+
+
 def _is_object(schema: Mapping[str, Any], defs: Mapping[str, Any]) -> bool:
     if "$ref" in schema:
         return _is_object(defs[schema["$ref"].removeprefix("#/$defs/")], defs)
@@ -489,29 +527,38 @@ def _is_object(schema: Mapping[str, Any], defs: Mapping[str, Any]) -> bool:
     )
 
 
-_FORMATS = FormatChecker(())
+_FORMATS = FormatChecker(("date",))
+_KEYWORDS = "$ref properties additionalProperties items prefixItems anyOf oneOf type const enum required format"
+_Listed: type[Validator] = create(
+    meta_schema=Draft202012Validator.META_SCHEMA,
+    validators={
+        keyword: Draft202012Validator.VALIDATORS[keyword]
+        for keyword in _KEYWORDS.split()
+    },
+)
 
 
-@_FORMATS.checks("date")
 @_FORMATS.checks("date-time")
 def _names_a_day(text: object) -> bool:
-    # Pydantic reads a string of digits as a Unix time.
+    # https://docs.pydantic.dev/latest/api/standard_library_types/#datetime-types
     return "-" in str(text)[1:]
 
 
 class _Function(FuncMetadata):
-    listed: Draft202012Validator
+    listed: Validator
+    names: list[str]
     returns: TypeAdapter[Any] | None = None
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
+        error = best_match(self.listed.iter_errors(arguments_to_validate))
         arguments = self.arg_model.model_validate_json(
             json.dumps(arguments_to_validate, allow_nan=False),
-            strict=True,
+            strict=error is not None,
             extra="forbid",
-        ).model_dump_one_level()
-        for error in self.listed.iter_errors(arguments_to_validate):
+        )
+        if error:
             raise ValidationError.from_exception_data(
                 self.arg_model.__name__,
                 [
@@ -519,12 +566,15 @@ class _Function(FuncMetadata):
                         "type": "value_error",
                         "loc": tuple(error.absolute_path),
                         "input": None,
-                        "ctx": {"error": error.message},
+                        "ctx": {
+                            "error": f"the schema's {error.validator} does not allow this"
+                        },
                     }
                 ],
                 hide_input=True,
             )
-        return arguments
+        fields = zip(self.names, self.arg_model.model_fields, strict=True)
+        return {name: getattr(arguments, field) for name, field in fields}
 
     def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
         if isinstance(result, InputRequiredResult):
@@ -579,14 +629,14 @@ def _build(name: str, declared: _Declared) -> Tool:
         )
     context = find_context_parameter(function)
     resolved = find_resolved_parameters(function)
+    if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved.values()):
+        raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
     wire = [param for param in parameters if param not in (*proven, context, *resolved)]
-    if declared.confirm:
-        if any(marker.fn is not get_context for marker, _ in resolved.values()):
-            raise TypeError(
-                "a function with confirm takes no Resolve(...) of its own; "
-                "load it in confirm and pass it on with ask(question, value)."
-            )
-        resolved[proven[0]] = (_confirmation(name, declared.confirm, wire), False)
+    if any(_hides_resolve(hints[param]) for param in wire):
+        raise TypeError(
+            "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
+            "inside a type alias or another type, callers would send the value."
+        )
 
     arguments = func_metadata(
         function,
@@ -594,15 +644,26 @@ def _build(name: str, declared: _Declared) -> Tool:
         structured_output=False,
     ).arg_model
     schema = arguments.model_json_schema(schema_generator=_Arguments)
-    if list(schema["properties"]) != wire:
+    if len(schema["properties"]) != len(wire) or any(
+        not field.alias == field.validation_alias == field.serialization_alias
+        for field in arguments.model_fields.values()
+    ):
         raise TypeError(
-            "a parameter's own name is what callers send; "
-            "rename the parameter instead of giving it an alias."
+            "callers send a parameter by its name or its Field(alias=...), "
+            "and no two share one."
         )
     if (reason := find_invalid_x_mcp_header(schema)) is not None:
         raise TypeError(f"invalid x-mcp-header: {reason}")
+    if declared.confirm:
+        if any(marker.fn is not get_context for marker, _ in resolved.values()):
+            raise TypeError(
+                "a function with confirm takes no Resolve(...) of its own; "
+                "load it in confirm and pass it on with ask(question, value)."
+            )
+        resolved[proven[0]] = (_confirmation(name, declared.confirm, wire), False)
     if wire:
         _stated(schema, "arguments")
+    Draft202012Validator.check_schema(schema, format_checker=FormatChecker(()))
     schema.pop("title")
 
     returns: TypeAdapter[Any] = TypeAdapter(hints["return"])
@@ -624,10 +685,10 @@ def _build(name: str, declared: _Declared) -> Tool:
             "confirm": bool(declared.confirm),
         }
     }
-    if declared.page:
-        meta["ui"] = {"resourceUri": _PAGE_URI}
     if meta.keys() & (own := declared.meta or {}).keys():
-        raise TypeError("meta cannot set 'sh.holon/fn', or 'ui' when page=True.")
+        raise TypeError("meta cannot set 'sh.holon/fn'.")
+    if declared.page:
+        meta["ui"] = {**own.get("ui", {}), "resourceUri": _PAGE_URI}
     return Tool(
         fn=function,
         name=name,
@@ -636,11 +697,12 @@ def _build(name: str, declared: _Declared) -> Tool:
         parameters=schema,
         fn_metadata=_Function(
             arg_model=arguments,
-            listed=Draft202012Validator(schema, format_checker=_FORMATS),
+            listed=_Listed(schema, format_checker=_FORMATS),
+            names=wire,
             output_schema={"type": "object", **result} if kind == "object" else None,
             returns=None if kind == "void" else returns,
         ),
-        is_async=inspect.iscoroutinefunction(inspect.unwrap(function)),
+        is_async=_is_async(function),
         context_kwarg=context,
         resolved_params=resolved,
         resolver_plans=build_resolver_plans(resolved, set(wire)),
@@ -693,10 +755,11 @@ class App(MCPServer[Any]):
                 )
         extensions: list[Apps] = []
         if page is not None:
+            index = page / "index.html"
 
             def read_page() -> str:
                 try:
-                    return (page / "index.html").read_text(encoding="utf-8")
+                    return index.read_text(encoding="utf-8")
                 except OSError:
                     raise ResourceError("The app's page has not been built.") from None
 
@@ -722,3 +785,29 @@ class App(MCPServer[Any]):
                 keys=[os.urandom(32)], bind_principal=_who
             ),
         )
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: McpContext[Any, Any] | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        try:
+            return await super().call_tool(name, arguments, context)
+        except NoBackChannelError as error:
+            raise ToolError(
+                f"{name} asks its caller first, and this connection cannot carry the question."
+            ) from error
+        except UnexpectedToolError as error:
+            raise UnexpectedToolError(
+                f"{name} failed. The app's logs have the cause, under {uuid4()}."
+            ) from error
+        except ToolError as error:
+            cause = error.__cause__
+            if not isinstance(cause, ValidationError):
+                raise ToolError(str(cause or error)) from cause
+            wrong = "; ".join(
+                f"{'.'.join(map(str, each['loc']))}: {each['msg']}"
+                for each in cause.errors()
+            )
+            raise ToolError(f"Invalid arguments: {wrong}") from cause

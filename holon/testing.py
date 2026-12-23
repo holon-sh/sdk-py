@@ -30,6 +30,8 @@ from typing import (
 )
 
 import httpx2
+from mcp.client import Client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context as McpContext
 from mcp.types import (
@@ -47,9 +49,14 @@ import holon.context as _holon_context
 from holon.app import Confirmed, _declared, _tool
 from holon.client import App as Peer
 from holon.client import Binding, CallOptions, ToolCallError
-from holon.context import Caller, RequestContext
-from holon.serve import _CALLER, _asgi
+from holon.context import (
+    Caller,
+    RequestContext,
+    _valid_app_name,
+    _valid_session_name,
+)
 from holon.serve import App as ServeApp
+from holon.serve import _asgi
 
 __all__ = ["Connected", "ToolCallError", "Who", "accept", "connect", "decline"]
 
@@ -58,6 +65,9 @@ Elicit = Callable[[ElicitRequestParams], Awaitable[ElicitResult]]
 P = ParamSpec("P")
 R = TypeVar("R")
 _Ctx = TypeVar("_Ctx", Confirmed[Any], RequestContext, McpContext[Any, Any])
+
+
+_ENDPOINT = "http://app.test/mcp"
 
 
 class Who(TypedDict):
@@ -97,13 +107,12 @@ def _headers(principal: Who | None, caller: Caller | None) -> dict[str, str]:
         ).rstrip(b"=")
         headers["x-holon-context"] = f"e30.{encoded.decode()}.test"
     if caller is not None:
-        named = f"{caller.session}/{caller.app}"
-        if _CALLER.fullmatch(named) is None:
+        if not _valid_app_name(caller.app) or not _valid_session_name(caller.session):
             raise ValueError(
-                f"{caller}: Holon names an app and a session in lowercase letters, "
-                "digits and hyphens, like 'mail' and 'session-1'."
+                f"{caller}: Holon names an app and a session in lowercase letters, digits "
+                "and hyphens, like 'mail' and 'session-1', and reserves a few names."
             )
-        headers["x-holon-caller"] = named
+        headers["x-holon-caller"] = f"{caller.session}/{caller.app}"
     return headers
 
 
@@ -126,7 +135,9 @@ class Connected:
 
     def confirm(self, expected_question: str) -> Connected:
         """Return a client view asserting that the next call asks ``expected_question`` and accepting it."""
-        return dataclasses.replace(self, _expected_confirm=expected_question)
+        return dataclasses.replace(
+            self, _elicit=None, _expected_confirm=expected_question
+        )
 
     def using(self, *, elicit: Elicit) -> Connected:
         """Return a client view answering elicitations with ``elicit``."""
@@ -181,27 +192,15 @@ class Connected:
         ]
         bound = inspect.Signature(sent).bind(*args, **kwargs).arguments
         arguments = tool.fn_metadata.arg_model.model_construct(**bound).model_dump(
-            mode="json", by_alias=True, exclude_unset=True, warnings=False
+            mode="json",
+            by_alias=True,
+            exclude_unset=True,
+            round_trip=True,
+            warnings=False,
         )
-        expected, asked = self._expected_confirm, list[str]()
-
-        async def answer(request: ElicitRequestParams) -> ElicitResult:
-            if request.message != expected:
-                raise AssertionError(
-                    f"Expected confirmation prompt {expected!r}, got {request.message!r}."
-                )
-            asked.append(request.message)
-            return ElicitResult(action="accept", content={})
-
-        client = self if expected is None else dataclasses.replace(self, _elicit=answer)
-        result = await client.call_tool(tool.name, arguments)
+        result = await self.call_tool(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
-        if expected is not None and not asked:
-            raise AssertionError(
-                f"Expected confirmation prompt {expected!r}, "
-                f"but {tool.name} completed without asking."
-            )
         text = next(
             (part.text for part in result.content if isinstance(part, TextContent)),
             None,
@@ -210,7 +209,34 @@ class Connected:
         returns: TypeAdapter[Any] = TypeAdapter(
             typing.get_type_hints(declared.function, include_extras=True)["return"]
         )
-        return returns.validate_json(json.dumps(received))
+        dump = partial(returns.dump_json, by_alias=True, round_trip=True)
+        try:
+            value = returns.validate_json(json.dumps(received))
+            if dump(value) != dump(value, exclude_unset=True):
+                raise ValueError("A default stands in for something that was sent.")
+            if returns.validate_json(dump(value)) != value:
+                raise ValueError("What was sent is not all of what was returned.")
+        except ValueError as error:
+            raise TypeError(
+                f"{tool.name} sent {received}, which does not read back as the type "
+                "it returns. Check what it sent with call_tool()."
+            ) from error
+        return value
+
+    def _http(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=self._app),
+            headers=_headers(self._principal, self._caller),
+        )
+
+    @asynccontextmanager
+    async def client(self) -> AsyncIterator[Client]:
+        """Connect the MCP SDK's own client as this identity, to read resources and get prompts."""
+        async with (
+            self._http() as http,
+            Client(streamable_http_client(_ENDPOINT, http_client=http)) as client,
+        ):
+            yield client
 
     async def call_tool(
         self,
@@ -225,18 +251,31 @@ class Connected:
             "input_responses": input_responses,
             "request_state": request_state,
         }
-        if self._elicit is not None:
-            options["elicit"] = self._elicit
-        http = partial(
-            httpx2.AsyncClient,
-            transport=httpx2.ASGITransport(app=self._app),
-            headers=_headers(self._principal, self._caller),
-        )
-        binding: Binding = {"endpoint": "http://app.test/mcp", "http_client": http}
+        expected, asked = self._expected_confirm, list[str]()
+
+        async def answer(request: ElicitRequestParams) -> ElicitResult:
+            if request.message != expected:
+                raise AssertionError(
+                    f"Expected confirmation prompt {expected!r}, got {request.message!r}."
+                )
+            asked.append(request.message)
+            return ElicitResult(action="accept", content={})
+
+        elicit = self._elicit if expected is None else answer
+        if elicit is not None:
+            options["elicit"] = elicit
+        binding: Binding = {"endpoint": _ENDPOINT, "http_client": self._http}
         peer = Peer(
             {"name": "holon-testing", "version": "0"}, "app", None, {"app": binding}
         )
-        return await peer._complete(name, options, arguments or {})
+        result = await peer._complete(name, options, arguments or {})
+        ran = isinstance(result, CallToolResult) and not result.is_error
+        if ran and expected is not None and not asked:
+            raise AssertionError(
+                f"Expected confirmation prompt {expected!r}, "
+                f"but {name} completed without asking."
+            )
+        return result
 
 
 @asynccontextmanager
@@ -258,5 +297,5 @@ async def connect(
                 failure = error
     finally:
         _holon_context._serving_on_platform -= 1
-    if failure is not None:
-        raise failure
+        if failure is not None:
+            raise failure

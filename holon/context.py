@@ -15,6 +15,40 @@ _logger = logging.getLogger(__name__)
 
 _SESSION_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _APP_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?")
+_RESERVED_APPS = frozenset(
+    {
+        "api",
+        "default",
+        "auth",
+        "connections",
+        "mcp",
+        "v2",
+        "registry",
+        ".well-known",
+        "me",
+        "upload-grants",
+        "values",
+        "config",
+        "sessions",
+        "platform",
+        "egress",
+        "identity",
+        "mcpb",
+        "v0.1",
+        "llms.txt",
+    }
+)
+_RESERVED_SESSIONS = frozenset({"dev", "admin", "console"})
+
+
+def _valid_app_name(app: str) -> bool:
+    return bool(_APP_LABEL.fullmatch(app)) and app not in _RESERVED_APPS
+
+
+def _valid_session_name(session: str) -> bool:
+    return session == "production" or (
+        bool(_SESSION_LABEL.fullmatch(session)) and session not in _RESERVED_SESSIONS
+    )
 
 
 class AddressClaims(TypedDict, total=False):
@@ -75,9 +109,7 @@ class Caller:
     @property
     def identifier(self) -> str:
         """Deterministic lowercase identifier for this caller, at most 63 characters."""
-        if not _APP_LABEL.fullmatch(self.app) or not _SESSION_LABEL.fullmatch(
-            self.session
-        ):
+        if not _valid_app_name(self.app) or not _valid_session_name(self.session):
             raise ValueError(f"Invalid caller: {self.session!r}/{self.app!r}")
         slug = self.app.replace("-", "_")
         if self.session == "production":
@@ -99,7 +131,9 @@ def get_context() -> RequestContext:
     extra = (admitted.claims or {}) if admitted else {}
     caller: Caller | None = None
     match extra.get("caller"):
-        case {"app": str(app), "session": str(session)}:
+        case {"app": str(app), "session": str(session)} if _valid_app_name(
+            app
+        ) and _valid_session_name(session):
             caller = Caller(app, session)
     iss = extra.get("iss")
     if admitted is None or not admitted.subject or not isinstance(iss, str) or not iss:
@@ -150,15 +184,14 @@ def _refuse(refusal: str) -> NoReturn:
     raise RuntimeError(refusal)
 
 
-def _caller() -> _Running | None:
-    caller = _running.get()
-    while caller and caller.ended:
-        caller = caller.within
-    return caller
+def _live(call: _Running | None) -> _Running | None:
+    while call and call.ended:
+        call = call.within
+    return call
 
 
 def _check_call(effect: _Effect, called: str) -> None:
-    caller = _caller()
+    caller = _live(_running.get())
     if caller and _RANK[effect] > _RANK[caller.effect]:
         _refuse(f"{caller.name} is declared {caller.effect} and called {called}")
 
@@ -170,12 +203,12 @@ class _Running:
     ended: bool = False
 
     def __enter__(self) -> None:
-        self.within = _caller()
-        self._outer = _running.set(self)
+        self.within = _live(_running.get())
+        _running.set(self)
 
     def __exit__(self, *_: object) -> None:
         self.ended = True
-        _running.reset(self._outer)
+        self.within = _live(self.within)
 
 
 _running: ContextVar[_Running | None] = ContextVar("holon_running", default=None)

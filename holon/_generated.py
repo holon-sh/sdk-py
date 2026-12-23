@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import sys
-from collections.abc import Awaitable, Callable, Coroutine, Generator
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator
+from fractions import Fraction
 from functools import cache
 from types import coroutine
 from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar
 
-from jsonschema import FormatChecker
+from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 from jsonschema.exceptions import best_match
 from jsonschema.protocols import Validator
+from jsonschema.validators import extend, validator_for
 from mcp.types import CallToolResult
-
-from holon._schema import exact
+from referencing import Registry
 
 
 class Caller(Protocol):
@@ -63,11 +65,39 @@ def definition(listed: type[Generated], name: str) -> dict[str, Any] | None:
     return next((tool for tool in definitions(listed) if tool["name"] == name), None)
 
 
+def _multiple_of(
+    validator: Validator, divisor: float, instance: Any, schema: object
+) -> Iterator[ValidationError]:
+    """``multipleOf`` in decimal, where 1.1 is a multiple of 0.01."""
+    if validator.is_type(instance, "number") and (
+        (isinstance(instance, float) and not math.isfinite(instance))
+        or Fraction(str(instance)) % Fraction(str(divisor))
+    ):
+        yield ValidationError(f"{instance!r} is not a multiple of {divisor}")
+
+
 @cache
 def _validator(listed: type[Generated], name: str) -> Validator | None:
-    found = definition(listed, name)
-    schema = None if found is None else found.get("outputSchema")
-    return None if schema is None else exact(schema, FormatChecker())
+    schema = (definition(listed, name) or {}).get("outputSchema")
+    if schema is None:
+        return None
+    stock = validator_for(schema)
+    stock.check_schema(schema)
+    inexact = Draft202012Validator.VALIDATORS["multipleOf"]
+    exact: type[Validator] = extend(
+        stock,
+        {
+            keyword: _multiple_of
+            for keyword, check in stock.VALIDATORS.items()
+            if check is inexact
+        },
+    )
+    # A subschema's validator is looked up by $schema again, which would undo the extension.
+    return exact(
+        {key: value for key, value in schema.items() if key != "$schema"},
+        registry=Registry(),
+        format_checker=FormatChecker(),
+    )
 
 
 def validate(listed: type[Generated], name: str, value: Any, label: str) -> None:

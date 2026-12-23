@@ -291,7 +291,7 @@ class FileServer:
             return value
 
         if isinstance(schema := definition.get("inputSchema"), Mapping):
-            walk_files(schema, arguments, collect, narrow=True)
+            walk_files(schema, arguments, collect)
         if not found:
             return await call_next(ctx)
         state = params.get("requestState")

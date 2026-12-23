@@ -235,12 +235,14 @@ def walk_files(
     value: Any,
     visit: Callable[[Any, list[FileRules]], Any],
     *,
-    narrow: bool,
+    holds: Callable[[Any], bool] | None = None,
 ) -> Any:
     """Copy ``value``, replacing each part ``schema`` marks as a file with what ``visit`` returns.
 
     ``visit`` gets the part and the rules of every way the schema allows it, and returns None to
-    keep it. ``narrow`` skips the union branches that a JSON ``value`` fails, unless it fails all.
+    keep it. ``value`` is JSON and skips the union branches it fails, unless it fails all. If its
+    files are not JSON yet, ``holds`` tells which parts hold any: the rest is kept, and no branch is
+    skipped.
     """
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
     validator: Any = validator_for(schema, default=Draft202012Validator)(schema)
@@ -251,36 +253,45 @@ def walk_files(
         except (Unresolvable, LookupError, TypeError, ValueError, AttributeError):
             return True
 
-    def expand(
-        value: Any, nodes: Sequence[Any], seen: frozenset[int] = frozenset()
-    ) -> Iterator[list[Mapping[str, Any]]]:
+    def expand(value: Any, nodes: Sequence[Any]) -> Iterator[list[Mapping[str, Any]]]:
         """Each way ``value`` can satisfy all of ``nodes``, as the schemas that then apply."""
-        if not nodes:
-            yield []
-            return
-        node, *rest = nodes
-        if not isinstance(node, Mapping) or id(node) in seen:
-            yield from expand(value, rest, seen)
-            return
-        if isinstance(all_of := node.get("allOf"), list):
-            rest = [*all_of, *rest]
-        if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
-            with suppress(Unresolvable, LookupError, TypeError):
-                rest = [resolver.lookup(ref).contents, *rest]
-        unions = []
+        partial: list[tuple[list[Mapping[str, Any]], set[int], list[Any]]]
+        partial = [([], set(), [*reversed(nodes)])]
+        while partial:
+            way, seen, pending = partial.pop()
+            while pending:
+                node = pending.pop()
+                if not isinstance(node, Mapping) or id(node) in seen:
+                    continue
+                way.append(node)
+                seen.add(id(node))
+                if isinstance(all_of := node.get("allOf"), list):
+                    pending.extend(reversed(all_of))
+                if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
+                    with suppress(Unresolvable, LookupError, TypeError):
+                        pending.append(resolver.lookup(ref).contents)
+                if unions := [*branches(value, node)]:
+                    partial.extend(
+                        ([*way], {*seen}, [*pending, *reversed(chosen)])
+                        for chosen in reversed([*product(*unions)])
+                    )
+                    break
+            else:
+                yield way
+
+    def branches(value: Any, node: Mapping[str, Any]) -> Iterator[list[Any]]:
         for key in ("anyOf", "oneOf"):
             if isinstance(listed := node.get(key), list):
-                branches = [each for each in listed if isinstance(each, Mapping)]
-                matching = [
-                    each for each in branches if narrow and matches(value, each)
-                ]
-                if branches:
-                    unions.append(matching or branches)
-        for chosen in product(*unions):
-            for way in expand(value, [*chosen, *rest], seen | {id(node)}):
-                yield [node, *way]
+                every = [each for each in listed if isinstance(each, Mapping)]
+                if every:
+                    fitting = [
+                        each for each in every if holds is None and matches(value, each)
+                    ]
+                    yield fitting or every
 
     def walk(ways: list[list[Any]], value: Any) -> Any:
+        if holds is not None and not holds(value):
+            return value
         expanded = [way for nodes in ways for way in expand(value, nodes) if way]
         if not expanded:
             return value

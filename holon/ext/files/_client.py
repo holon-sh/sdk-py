@@ -440,7 +440,9 @@ class Transfers:
             sent.append((value, entry, rules))
             return entry
 
-        replaced: dict[str, Any] = walk_files(schema, arguments, place, narrow=False)
+        replaced: dict[str, Any] = walk_files(
+            schema, arguments, place, holds=holds_file
+        )
         if holds_file(replaced):
             raise ValueError(
                 f"{self.label}: a File was passed where the tool takes no file"

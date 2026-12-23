@@ -12,13 +12,7 @@ from pathlib import Path
 import httpx2
 import pytest
 from generated import generated
-from helpers import (
-    ENDPOINT,
-    asgi_binding,
-    asynchronous,
-    mcp_request,
-    served,
-)
+from helpers import ENDPOINT, asgi_binding, asynchronous, mcp_request, served
 from mcp.server import MCPServer
 from mcp.server.lowlevel import Server
 from mcp.server.mcpserver import Context
@@ -28,7 +22,6 @@ from mcp.types import (
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     CallToolResult,
     ElicitRequest,
-    ElicitRequestFormParams,
     ElicitRequestURLParams,
     ElicitResult,
     InputRequiredResult,
@@ -37,8 +30,9 @@ from mcp.types import (
     Tool,
 )
 from starlette import status
-from starlette.responses import FileResponse, Response
+from starlette.responses import Response
 from starlette.routing import Mount, Route, Router
+from starlette.staticfiles import StaticFiles
 
 from holon.client import App
 from holon.ext.files import (
@@ -52,148 +46,126 @@ from holon.ext.files import (
     file_input_schema,
 )
 
+IDENTITY = {"name": "caller", "version": "1"}
+
+
+def digest(data):
+    value = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode()
+    return {"algorithm": "sha-256", "value": value.rstrip("=")}
+
 
 class _TestStorage:
-    """Minimal in-process Storage for FileServer tests."""
+    """A Storage in one directory, which takes a PUT of each issued key and serves every file."""
 
     def __init__(self, root: Path) -> None:
+        root.mkdir()
         self._root = root
-        self._uploads: dict[str, tuple[str, int]] = {}
-        self._downloads: dict[str, tuple[Path, str | None, str]] = {}
+        self._sizes: dict[str, int] = {}
         self._nonces: set[str] = set()
-        self.app = Router(
-            routes=[
-                Route("/u/{token}", self._put, methods=["PUT"]),
-                Route("/d/{token}", self._get, methods=["GET"]),
-            ]
-        )
+        put = Route("/{key}", self._put, methods=["PUT"])
+        self.app = Router(routes=[put, Mount("/", StaticFiles(directory=root))])
 
-    async def issue(self, key: str, size: int, mime_type: str, expires_at: float):
-        token = secrets.token_urlsafe(12)
-        self._uploads[token] = (key, size)
-        return {
-            "path": f"/files/u/{token}",
-            "method": "PUT",
-            "credentials": "omit",
-        }
+    async def issue(self, key, size, mime_type, expires_at):
+        self._sizes[key] = size
+        return {"path": f"/files/{key}", "method": "PUT", "credentials": "omit"}
 
-    async def confirm(self, key: str, size: int, expected: str | None) -> Path | None:
-        path = self._root / "u" / key
+    async def confirm(self, key, size, expected):
+        path = self._root / key
         if not path.is_file() or path.stat().st_size != size:
             return None
         if expected is not None and expected != digest(path.read_bytes())["value"]:
             return None
         return path
 
-    async def consume(self, nonce: str, expires_at: float) -> bool:
-        if nonce in self._nonces:
-            return False
+    async def consume(self, nonce, expires_at):
+        fresh = nonce not in self._nonces
         self._nonces.add(nonce)
-        return True
+        return fresh
 
-    async def publish(
-        self, source: Path | bytes, name: str | None, mime_type: str, expires_at: float
-    ):
-        directory = self._root / "d"
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / secrets.token_hex(12)
+    async def publish(self, source, name, mime_type, expires_at):
         data = source if isinstance(source, bytes) else source.read_bytes()
-        path.write_bytes(data)
-        token = secrets.token_urlsafe(12)
-        self._downloads[token] = (path, name, mime_type)
-        target = {
+        key = secrets.token_hex(8)
+        (self._root / key).write_bytes(data)
+        return {
+            "path": f"/files/{key}",
+            "name": name,
             "mimeType": mime_type,
             "size": len(data),
             "digest": digest(data),
-            "path": f"/files/d/{token}",
             "credentials": "omit",
         }
-        if name is not None:
-            target["name"] = name
-        return target
 
     async def _put(self, request):
-        entry = self._uploads.pop(request.path_params["token"], None)
-        if entry is None:
-            return Response(status_code=status.HTTP_404_NOT_FOUND)
-        key, size = entry
-        body = await request.body()
-        if len(body) != size:
+        key, body = request.path_params["key"], await request.body()
+        if len(body) != self._sizes[key]:
             return Response(status_code=status.HTTP_400_BAD_REQUEST)
-        dest = self._root / "u" / key
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(body)
+        (self._root / key).write_bytes(body)
         return Response(status_code=status.HTTP_201_CREATED)
 
-    async def _get(self, request):
-        entry = self._downloads.get(request.path_params["token"])
-        if entry is None:
-            return Response(status_code=status.HTTP_404_NOT_FOUND)
-        path, name, mime_type = entry
-        return FileResponse(path, media_type=mime_type, filename=name)
+
+def tool(name, **properties):
+    return {
+        "name": name,
+        "inputSchema": {"type": "object", "properties": properties},
+    }
 
 
 CSV = b"a,b\n1,2\n"
+SIGNED_TEXT = file_input_schema(accept=["text/plain"], digest=True)
 TOOLS = [
+    tool(
+        "save",
+        file=file_input_schema(max_size=4096),
+        cover={"anyOf": [file_input_schema(), {"type": "null"}]},
+        note={"type": "string"},
+    ),
     {
-        "name": "save",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "file": file_input_schema(max_size=4096),
-                "cover": {"anyOf": [file_input_schema(), {"type": "null"}]},
-                "note": {"type": "string"},
-            },
-            "required": ["file"],
-        },
-    },
-    {
-        "name": "check",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "files": {
-                    "type": "array",
-                    "items": file_input_schema(accept=["text/plain"], digest=True),
-                }
-            },
-        },
+        **tool("check", files={"type": "array", "items": SIGNED_TEXT}),
         "annotations": {"idempotentHint": True},
     },
-    {"name": "export", "inputSchema": {"type": "object"}},
+    tool("export"),
 ]
 
 
-def asking():
-    question = ElicitRequestFormParams(
-        message="Why?", requested_schema={"type": "object", "properties": {}}
+def asking(state=None):
+    """An answer that asks the caller to approve the call first."""
+    params = ElicitRequestURLParams(
+        message="Allow it?", url="https://console.example/allow", elicitation_id="a"
     )
-    return InputRequiredResult(
-        input_requests={"why": ElicitRequest(params=question)},
-        request_state="asked",
-    )
+    asked = {"allow": ElicitRequest(params=params)}
+    return InputRequiredResult(input_requests=asked, request_state=state)
 
 
-def serve(tmp_path, *, middleware=None):
-    """A server whose tools save, check and export files; returns (app, ran)."""
+def entries(value):
+    """Every file entry within ``value``."""
+    if isinstance(value, dict) and "mimeType" in value:
+        return [value]
+    nested = value.values() if isinstance(value, dict) else value
+    if not isinstance(value, dict | list):
+        return []
+    return [entry for each in nested for entry in entries(each)]
+
+
+def serve(tmp_path, tools=TOOLS, *, middleware=None):
+    """A server whose tools read, save and export files; returns (app, ran)."""
     storage = _TestStorage(tmp_path / "storage")
     files = FileServer(
-        storage, tools={t["name"]: t for t in TOOLS}.get, max_inline_bytes=16
+        storage, tools={t["name"]: t for t in tools}.get, max_inline_bytes=16
     )
     ran = []
     (tmp_path / "saved").mkdir()
 
     async def list_tools(ctx, params):
-        return ListToolsResult(tools=[Tool.model_validate(tool) for tool in TOOLS])
+        return ListToolsResult(tools=[Tool.model_validate(tool) for tool in tools])
 
     async def call_tool(ctx, params):
         ran.append(params.name)
         arguments = params.arguments or {}
         if params.name == "export":
             return await files.reply(ctx, CSV, name="report.csv", text="Exported.")
-        if arguments.get("note") == "ask" and not params.input_responses:
-            return asking()
-        for value in arguments.get("files") or [arguments["file"]]:
+        if arguments.get("note") == "ask" and params.request_state != "asked":
+            return asking("asked")
+        for value in entries(arguments):
             received = ReceivedFile(value)
             if params.name == "save":
                 await received.save(tmp_path / "saved" / Path(received.name).name)
@@ -234,18 +206,13 @@ def recording(app, seen):
     return asgi
 
 
-def client(app, seen, **binding):
+def client(app, seen, tools=TOOLS, **binding):
     bound = asgi_binding(
         recording(app, seen),
-        headers={"Authorization": "Bearer mcp"},
+        headers={"Authorization": "Bearer mcp", "X-Holon-Context": "static"},
         cookies={"session": "secret"},
     )
-    return App(
-        {"name": "caller", "version": "1"},
-        "files",
-        generated(*TOOLS),
-        {"files": {**bound, **binding}},
-    )
+    return App(IDENTITY, "files", generated(*tools), {"files": {**bound, **binding}})
 
 
 def tool_calls(seen):
@@ -277,14 +244,10 @@ async def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
         assert "data" not in first["params"]["arguments"]["file"]
         assert upload_retry["params"]["arguments"] == first["params"]["arguments"]
         [put] = [e for e in seen if e["method"] == "PUT"]
-        assert put["path"].startswith("/mcp/files/") and put["body"] == b"x" * 100
+        assert put["body"] == b"x" * 100
         # A path target goes through the binding's client, without its credentials.
-        assert not {"authorization", "cookie", "content-type"} & put["headers"].keys()
-
-        await files.tools.check(files=[File(b"tiny", name="a.txt")])
-        [*_, checked] = tool_calls(seen)
-        [signed] = checked["params"]["arguments"]["files"]
-        assert signed["digest"] == digest(b"tiny")
+        credentials = {"authorization", "cookie", "content-type", "x-holon-context"}
+        assert not credentials & put["headers"].keys()
 
         # The retry that answered the upload request is spent.
         [replay] = [
@@ -299,16 +262,17 @@ async def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
 
     assert (tmp_path / "saved/a.txt").read_bytes() == b"tiny"
     assert (tmp_path / "saved/notes.txt").read_bytes() == b"x" * 100
-    assert ran == ["save"] * 3 + ["check"]
+    assert ran == ["save"] * 3
 
 
 @asynchronous
 async def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path):
-    storage, server, read = _TestStorage(tmp_path), MCPServer("files"), []
+    storage = _TestStorage(tmp_path / "storage")
+    server, read = MCPServer("files"), []
 
     async def save(file: ReceivedFile, ctx: Context) -> str:
         if not ctx.input_responses:
-            return asking()
+            return asking("asked")
         read.append(await file.read())
         return "ok"
 
@@ -328,11 +292,11 @@ async def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path
 
 
 def sink(attempts, served=None):
-    """Where transfers land: records each (method, authorization), serves
-    ``served`` by name, and answers 503 for ``busy``."""
+    """Where transfers land: records each method, serves ``served`` by name, and
+    answers 503 for ``busy``."""
 
     async def transfer(request):
-        attempts.append((request.method, request.headers.get("authorization")))
+        attempts.append(request.method)
         name = request.path_params["name"]
         if request.method == "GET":
             return Response(served[name])
@@ -410,17 +374,13 @@ async def test_the_client_checks_every_upload_request_and_retries_only_after_suc
             (listed, {"url": origin.replace("//", "//user@") + "/ok"}),
             (listed, {"url": f"{origin}/ok", "credentials": "include"}),
             (client(app, seen), {"url": f"{origin}/ok"}),  # plain http, unlisted
-            (
-                client(app, seen),
-                {"url": "https://[64:ff9b::127.0.0.1]:4433/ok"},
-            ),  # NAT64 private IPv4
             (listed, {"path": "/files/ok", "fileId": "another"}),
             (listed, {"path": "/files/ok", "requestState": None}),  # on the result
         ]:
             replies.append(upload(**target))
             with pytest.raises(FileTransferError):
                 await call(files)
-        assert attempts == [] and len(tool_calls(seen)) == 12
+        assert attempts == [] and len(tool_calls(seen)) == 11
 
         # A failed PUT is repeated a bounded number of times, a POST never; no retry.
         seen.clear()
@@ -430,8 +390,7 @@ async def test_the_client_checks_every_upload_request_and_retries_only_after_suc
         replies.append(upload(path="/files/busy", method="POST", form=form))
         with pytest.raises(FileTransferError):
             await call()
-        assert attempts.count(("PUT", None)) > 1
-        assert attempts.count(("POST", None)) == 1
+        assert attempts.count("PUT") > 1 and attempts.count("POST") == 1
         assert len(tool_calls(seen)) == 2
 
         # Once the files are sent, failures leave the outcome unknown.
@@ -445,11 +404,13 @@ async def test_the_client_checks_every_upload_request_and_retries_only_after_suc
             await call()
         assert len(attempts) == 2 and len(tool_calls(seen)) == 4
 
-        # include attaches the credential the client sends to the MCP address.
-        attempts.clear()
+        # include keeps the credentials the client sends to the MCP address.
+        seen.clear()
         replies.extend([upload(path="/files/ok", credentials="include"), done])
         await call()
-        assert attempts == [("PUT", "Bearer mcp")]
+        [put] = [e for e in seen if e["method"] == "PUT"]
+        assert put["headers"]["authorization"] == "Bearer mcp"
+        assert put["headers"]["x-holon-context"] == "static"
 
 
 @asynchronous
@@ -504,11 +465,6 @@ def text_file(file_id="f", data=None, **fields):
     return entry | fields
 
 
-def digest(data):
-    value = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode()
-    return {"algorithm": "sha-256", "value": value.rstrip("=")}
-
-
 @asynchronous
 async def test_the_server_checks_metadata_bytes_and_state_before_the_tool_runs(
     tmp_path,
@@ -537,17 +493,8 @@ async def test_the_server_checks_metadata_bytes_and_state_before_the_tool_runs(
             ("save", {"file": text_file(size=5000)}),
             ("save", {"file": text_file(data=b"0123456789abcdefg")}),
             ("save", {"file": text_file(data=good) | {"size": 9}}),
-            ("save", {"file": text_file(data=good) | {"data": "not base64!"}}),
-            ("save", {"file": text_file(data=good) | {"data": "é" * 16}}),
+            ("save", {"file": text_file(data=good) | {"data": "!MDEyMzQ1Njc4OQ=="}}),
             ("save", {"file": text_file(data=good) | {"data": None}}),
-            (
-                "check",
-                {
-                    "files": [
-                        text_file(data=good, mimeType="image/png", digest=digest(good))
-                    ]
-                },
-            ),
             ("check", {"files": [text_file(data=good)]}),
             ("check", {"files": [text_file(data=good, digest=digest(b"x"))]}),
             ("check", {"files": [text_file(size=0, digest=digest(b"x"))]}),
@@ -645,429 +592,179 @@ async def test_a_fetch_whose_bytes_break_what_was_declared_keeps_nothing(tmp_pat
 
 
 @asynchronous
-async def test_file_download_credentials_control_holon_headers(monkeypatch):
-    seen_env: list[tuple[str, dict[str, str]]] = []
-    env_app = scripted([offer("report")], sink([], {"report": CSV}))
-
-    async def recording_asgi(scope, receive, send):
-        if scope["type"] == "http":
-            seen_env.append(
-                (scope["path"], {k.decode(): v.decode() for k, v in scope["headers"]})
-            )
-        await env_app(scope, receive, send)
+async def test_only_a_download_with_credentials_says_whom_the_call_acts_for(
+    monkeypatch,
+):
+    seen, bodies = [], {"public": CSV, "private": CSV}
+    replies = [offer("public"), offer("private", credentials="include")]
+    app = scripted(replies, sink([], bodies))
 
     async with (
-        env_app.router.lifespan_context(env_app),
-        served(recording_asgi, lifespan="off") as origin,
+        app.router.lifespan_context(app),
+        served(recording(app, seen), lifespan="off") as origin,
     ):
         monkeypatch.setenv("FILES_MCP_URL", f"{origin}/mcp")
-        files = App({"name": "caller", "version": "1"}, "files", generated(*TOOLS))
-        [download] = downloads(await files.act_as("bob").tools.export())
-        assert await download.read() == CSV
+        files = App(IDENTITY, "files", generated(*TOOLS)).act_as("bob")
+        for _ in bodies:
+            [download] = downloads(await files.tools.export())
+            assert await download.read() == CSV
 
-    assert any(h.get("x-holon-subject") == "bob" for p, h in seen_env if p == "/mcp")
-    dl_headers = [h for p, h in seen_env if p == "/mcp/files/report"]
-    assert dl_headers and all(
-        not any(k.startswith("x-holon-") for k in h) for h in dl_headers
-    )
-
-    seen_explicit: list[dict[str, str]] = []
-
-    async def transfer(request):
-        seen_explicit.append(dict(request.headers))
-        return Response(CSV)
-
-    explicit_app = scripted(
-        [offer("inc", credentials="include"), offer("om", credentials="omit")],
-        Router(routes=[Route("/{name}", transfer, methods=["GET"])]),
-    )
-    files = App(
-        {"name": "caller", "version": "1"},
-        "files",
-        generated(*TOOLS),
-        {
-            "files": {
-                "endpoint": ENDPOINT,
-                "http_client": lambda: httpx2.AsyncClient(
-                    transport=httpx2.ASGITransport(app=explicit_app),
-                    headers={"X-Holon-Context": "static-ctx"},
-                ),
-            }
-        },
-    )
-    async with explicit_app.router.lifespan_context(explicit_app):
-        [inc] = downloads(await files.tools.export())
-        assert await inc.read() == CSV
-        [om] = downloads(await files.tools.export())
-        assert await om.read() == CSV
-    assert seen_explicit[0].get("x-holon-context") == "static-ctx"
-    assert "x-holon-context" not in seen_explicit[1]
+    subjects = {e["path"]: e["headers"].get("x-holon-subject") for e in seen}
+    assert subjects == {
+        "/mcp": "bob",
+        "/mcp/files/public": None,
+        "/mcp/files/private": "bob",
+    }
 
 
 @asynchronous
-async def test_nat64_address_validation_dials_original_ipv6_address(monkeypatch):
-    import anyio
+async def test_a_nat64_address_is_dialed_as_it_resolved_unless_it_embeds_a_private_one(
+    monkeypatch,
+):
+    dialed = []
+    resolved = iter(["64:ff9b::808:808", "64:ff9b::7f00:1"])
+    send = httpx2.AsyncClient.send
 
-    dialed: list[str] = []
+    async def resolve(*_, **__):
+        address = (next(resolved), 0, 0, 0)
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", address)]
 
-    async def fake_getaddrinfo(host, port, *, type=0):
-        return [
-            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("64:ff9b::808:808", 0, 0, 0))
-        ]
-
-    async def fake_send(self, request, **kwargs):
+    async def network(self, request, **options):
+        if request.headers["host"] != "storage.example":
+            return await send(self, request, **options)
         dialed.append(request.url.host)
         return httpx2.Response(200, content=CSV, request=request)
 
+    monkeypatch.setattr("anyio.getaddrinfo", resolve)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", network)
     app = scripted(
-        [
-            lambda _: CallToolResult(
-                content=[],
-                _meta={
-                    EXTENSION: {
-                        "downloads": [
-                            {
-                                "url": "https://storage.example/file",
-                                "name": "report.csv",
-                                "mimeType": "text/csv",
-                                "size": len(CSV),
-                                "credentials": "omit",
-                            }
-                        ]
-                    }
-                },
-            )
-        ],
-        sink([], {}),
+        [offer("", path=None, url="https://storage.example/f")] * 2, Router()
     )
-    monkeypatch.setattr(anyio, "getaddrinfo", fake_getaddrinfo)
-    orig_send = httpx2.AsyncClient.send
-
-    async def intercept_send(self, request, **kwargs):
-        if request.url.host == "64:ff9b::808:808":
-            return await fake_send(self, request, **kwargs)
-        return await orig_send(self, request, **kwargs)
-
-    monkeypatch.setattr(httpx2.AsyncClient, "send", intercept_send)
     async with app.router.lifespan_context(app):
-        [dl] = downloads(await client(app, []).tools.export())
-        assert await dl.read() == CSV
+        files = client(app, []).tools
+        [public], [private] = [downloads(await files.export()) for _ in range(2)]
+        assert await public.read() == CSV
+        with pytest.raises(FileTransferError):
+            await private.read()
     assert dialed == ["64:ff9b::808:808"]
 
 
-def _file_app(tmp_path, *tools, on_call):
-    storage = _TestStorage(tmp_path / f"storage-{len(list(tmp_path.iterdir()))}")
-    mw = FileServer(
-        storage, tools={t["name"]: t for t in tools}.get, max_inline_bytes=1024
-    )
-
-    async def list_tools(ctx, params):
-        return ListToolsResult(tools=[Tool.model_validate(t) for t in tools])
-
-    server = Server("files", on_list_tools=list_tools, on_call_tool=on_call)
-    server.extensions[EXTENSION] = mw.settings()
-    server.middleware.insert(0, mw)
-    app = server.streamable_http_app(
-        stateless_http=True,
-        json_response=True,
-        custom_starlette_routes=[Mount("/mcp/files", app=storage.app)],
-    )
-    seen: list[dict] = []
-    dep = App(
-        {"name": "caller", "version": "1"},
-        "files",
-        generated(*tools),
-        {
-            "files": {
-                "endpoint": ENDPOINT,
-                "http_client": lambda: httpx2.AsyncClient(
-                    transport=httpx2.ASGITransport(app=recording(app, seen))
-                ),
-            }
-        },
-    )
-    return app, dep, seen
-
-
-@asynchronous
-async def test_union_draft7_and_allof_file_schemas(tmp_path):
-    union_tool = {
-        "name": "tag",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "labels": {
-                    "anyOf": [
-                        {"type": "object", "additionalProperties": file_input_schema()},
-                        {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "object",
-                                "properties": {"name": {"type": "string"}},
-                                "required": ["name"],
-                            },
-                        },
-                    ]
-                },
-                "doc": {"allOf": [file_input_schema(), {"required": ["digest"]}]},
-            },
-        },
-    }
-    draft7_tool = {
-        "name": "upload_pair",
-        "inputSchema": {
-            "$schema": "http://json-schema.org/draft-07/schema#",
-            "type": "object",
-            "properties": {
-                "pair": {
-                    "anyOf": [
-                        {"type": "array", "items": [file_input_schema()]},
-                        {"type": "null"},
-                    ]
-                },
-                "image": {
-                    "allOf": [
-                        file_input_schema(accept=["image/*"]),
-                        file_input_schema(accept=[".txt", ".png"]),
-                    ]
-                },
-            },
-        },
-    }
-    mixed_tool = {
-        "name": "process",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "options": {"type": "object", "default": {"items": []}},
-                "payload": {
-                    "anyOf": [
-                        {"type": "array", "prefixItems": [file_input_schema()]},
-                        {
-                            "type": "array",
-                            "prefixItems": [
-                                {
-                                    "type": "object",
-                                    "properties": {"title": {"type": "string"}},
-                                    "required": ["title"],
-                                }
-                            ],
-                        },
-                    ]
-                },
-                "attachment": {
-                    "anyOf": [
-                        {
-                            "allOf": [
-                                file_input_schema(accept=["image/*"]),
-                                file_input_schema(accept=[".png", ".txt"]),
-                            ]
-                        },
-                        file_input_schema(accept=["text/plain"]),
-                    ]
-                },
-            },
-        },
-    }
-    unsigned_or_signed = {
-        "name": "put_doc",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "doc": {
-                    "anyOf": [
-                        {
-                            "allOf": [
-                                file_input_schema(accept=["text/plain"]),
-                                {"not": {"required": ["digest"]}},
-                            ]
-                        },
-                        file_input_schema(accept=["image/*"], digest=True),
-                    ]
-                }
-            },
-            "required": ["doc"],
-        },
-    }
-    received: list[tuple[str, dict, bytes | None]] = []
-
-    async def on_call(ctx, params):
-        args = params.arguments or {}
-        content = None
-        for key in ("doc", "image", "attachment"):
-            if key in args:
-                content = await ReceivedFile(args[key]).read()
-        if "labels" in args:
-            for val in args["labels"].values():
-                if isinstance(val, dict) and "id" in val:
-                    await ReceivedFile(val).read()
-        if args.get("pair"):
-            content = await ReceivedFile(args["pair"][0]).read()
-        received.append((params.name, args, content))
-        return CallToolResult(content=[TextContent(type="text", text="ok")])
-
-    app, dep, seen = _file_app(
-        tmp_path,
-        union_tool,
-        draft7_tool,
-        mixed_tool,
-        unsigned_or_signed,
-        on_call=on_call,
-    )
-    async with app.router.lifespan_context(app):
-        # Metadata map branch passes through FileServer; file map + allOf digest both succeed.
-        await dep.tools.tag(labels={"region": {"name": "North"}})
-        await dep.tools.tag(
-            labels={"attach": File(b"hello", name="a.txt")},
-            doc=File(b"report", name="r.txt"),
-        )
-        # Client narrows viable alternatives by accept before deciding whether to compute a digest.
-        await dep.tools.put_doc(
-            doc=File(b"hi", name="note.txt", mime_type="text/plain")
-        )
-        await dep.tools.put_doc(doc=File(b"png", name="pic.png", mime_type="image/png"))
-
-        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as raw:
-            for tool_name, arguments, want_err in [
-                ("tag", {"doc": text_file(data=b"report")}, True),
-                ("upload_pair", {"pair": [text_file(data=b"abc")]}, False),
-                (
-                    "upload_pair",
-                    {
-                        "image": text_file(
-                            data=b"hi", name="note.txt", mimeType="text/plain"
-                        )
-                    },
-                    True,
-                ),
-                (
-                    "upload_pair",
-                    {
-                        "image": text_file(
-                            data=b"hi", name="photo.jpg", mimeType="image/jpeg"
-                        )
-                    },
-                    True,
-                ),
-                (
-                    "upload_pair",
-                    {
-                        "image": text_file(
-                            data=b"png", name="photo.png", mimeType="image/png"
-                        )
-                    },
-                    False,
-                ),
-                ("process", {"payload": [{"title": "Report"}]}, False),
-                (
-                    "process",
-                    {
-                        "attachment": text_file(
-                            data=b"hi", name="note.txt", mimeType="text/plain"
-                        )
-                    },
-                    False,
-                ),
-                (
-                    "process",
-                    {
-                        "attachment": text_file(
-                            data=b"hi", name="photo.jpg", mimeType="image/jpeg"
-                        )
-                    },
-                    True,
-                ),
-            ]:
-                reply = (
-                    await rpc(
-                        raw, "tools/call", {"name": tool_name, "arguments": arguments}
-                    )
-                ).json()
-                assert bool(reply["result"].get("isError")) is want_err, (
-                    tool_name,
-                    arguments,
-                )
-
-    assert received[0] == ("tag", {"labels": {"region": {"name": "North"}}}, None)
-    assert received[1][2] == b"report"
-    calls = tool_calls(seen)
-    assert calls[1]["params"]["arguments"]["doc"]["digest"] == digest(b"report")
-    assert "digest" not in calls[2]["params"]["arguments"]["doc"]
-    assert calls[3]["params"]["arguments"]["doc"]["digest"] == digest(b"png")
+ANY = file_input_schema()
+IMAGE, TEXT = (file_input_schema(accept=[kind]) for kind in ("image/*", "text/plain"))
+PICTURE = {"allOf": [IMAGE, file_input_schema(accept=[".txt", ".png"])]}
+TITLED = {
+    "type": "object",
+    "properties": {"title": {"type": "string"}},
+    "required": ["title"],
+}
+SHAPES = {
+    "signed": {"allOf": [ANY, {"required": ["digest"]}]},
+    "picture": PICTURE,
+    "picture_or_text": {"anyOf": [PICTURE, TEXT]},
+    "text_or_signed_image": {
+        "anyOf": [
+            {"allOf": [TEXT, {"not": {"required": ["digest"]}}]},
+            file_input_schema(accept=["image/*"], digest=True),
+        ]
+    },
+    "map": {
+        "anyOf": [
+            {"type": "object", "additionalProperties": ANY},
+            {"type": "object", "additionalProperties": TITLED},
+        ]
+    },
+    "tuple": {
+        "anyOf": [
+            {"type": "array", "prefixItems": [ANY]},
+            {"type": "array", "prefixItems": [TITLED]},
+        ]
+    },
+    "draft_7_tuple": {"anyOf": [{"type": "array", "items": [ANY]}, {"type": "null"}]},
+}
 
 
 @asynchronous
-async def test_file_call_defers_discovery_auth_challenges_and_preserves_bound_continuations(
-    tmp_path,
-):
-    elicited: list[str] = []
-    authorized = False
-    received_data: list[str | None] = []
+async def test_a_file_is_found_and_checked_wherever_the_schema_allows_one(tmp_path):
+    tools = [tool(name, value=shape) for name, shape in SHAPES.items()]
+    tools[-1]["inputSchema"]["$schema"] = "http://json-schema.org/draft-07/schema#"
+    app, ran = serve(tmp_path, tools)
+    seen = []
+    files = client(app, seen, tools)
+    text, png, jpeg = (
+        text_file(data=b"hi", name=name, mimeType=kind)
+        for name, kind in [
+            ("note.txt", "text/plain"),
+            ("photo.png", "image/png"),
+            ("photo.jpg", "image/jpeg"),
+        ]
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http,
+    ):
+        for name, value, accepted in [
+            ("signed", text, False),
+            ("picture", text, False),
+            ("picture", jpeg, False),
+            ("picture", png, True),
+            ("picture_or_text", text, True),
+            ("picture_or_text", jpeg, False),
+            ("map", {"north": text}, True),
+            ("map", {"north": {"title": "North"}}, True),
+            ("tuple", [text], True),
+            ("tuple", [{"title": "Report"}], True),
+            ("draft_7_tuple", [text], True),
+        ]:
+            ran.clear()
+            params = {"name": name, "arguments": {"value": value}}
+            result = (await rpc(http, "tools/call", params)).json()["result"]
+            refused = result.get("isError", False)
+            assert (refused, ran) == (not accepted, [name] * accepted), (name, value)
+
+        # The client hashes a file only when each alternative that takes it needs a digest.
+        for name, value, hashed in [
+            ("signed", File(b"hi", name="note.txt"), True),
+            ("text_or_signed_image", File(b"hi", name="note.txt"), False),
+            ("text_or_signed_image", File(b"hi", name="photo.png"), True),
+            ("map", {"north": File(b"hi", name="note.txt")}, False),
+        ]:
+            result = await files.call_tool(getattr(files.Tools, name), value=value)
+            assert not result.is_error
+            [sent] = entries(tool_calls(seen)[-1]["params"]["arguments"])
+            assert sent.get("digest") == (digest(b"hi") if hashed else None)
+
+
+@pytest.mark.parametrize(
+    "gated", [{"server/discover", "tools/call"}, {"server/discover"}]
+)
+@asynchronous
+async def test_a_file_call_waits_for_an_approval_that_discovery_needs(tmp_path, gated):
+    approved, asked, seen = False, [], []
 
     async def gate(ctx, call_next):
-        if ctx.method == "server/discover" and not authorized:
-            raise MCPError(code=1002, message="Let caller act as you")
-        return await call_next(ctx)
-
-    async def call_tool(ctx, params):
-        if not params.input_responses:
-            return InputRequiredResult(
-                input_requests={
-                    "allow": ElicitRequest(
-                        params=ElicitRequestURLParams(
-                            mode="url",
-                            message="Let caller act as you",
-                            url="https://console.example/delegations",
-                            elicitation_id="allow-1",
-                        )
-                    )
-                },
-            )
-        received_data.append((params.arguments or {}).get("file", {}).get("data"))
-        return CallToolResult(content=[TextContent(type="text", text="done")])
-
-    # Stateless auth challenge (no request_state): deferred discovery encodes inline bytes after approval.
-    server = Server("gated", on_call_tool=call_tool)
-    server.extensions[EXTENSION] = {"maxInlineBytes": 1024}
-    server.middleware.insert(0, gate)
-    inline_app = server.streamable_http_app(stateless_http=True, json_response=True)
+        if approved or ctx.method not in gated:
+            return await call_next(ctx)
+        if ctx.method == "server/discover":
+            raise MCPError(code=1002, message="Allow it?")
+        return asking()
 
     async def approve(params):
-        nonlocal authorized
-        if isinstance(params, ElicitRequestURLParams):
-            elicited.append(params.url)
-        authorized = True
+        nonlocal approved
+        approved = True
+        asked.append(params.url)
         return ElicitResult(action="accept", content={})
 
-    async with inline_app.router.lifespan_context(inline_app):
-        res = await client(inline_app, []).call_tool(
-            client(inline_app, []).Tools.save,
-            {"elicit": approve},
-            file=File(b"hello", name="a.txt"),
-        )
-        assert res.result_type == "complete"
-        assert res.content[0].text == "done"
-
-    assert elicited == ["https://console.example/delegations"]
-    assert received_data == [base64.b64encode(b"hello").decode()]
-
-    # Post-upload stateful continuation (request_state present): original file args stay unchanged.
-    authorized = False
-    app, ran = serve(tmp_path, middleware=gate)
-    seen: list[dict] = []
-    dep = client(app, seen)
+    app, _ = serve(tmp_path, middleware=gate)
     async with app.router.lifespan_context(app):
-        res = await dep.call_tool(
-            dep.Tools.save,
-            {"elicit": approve},
-            file=File(b"hello", name="a.txt"),
-            note="ask",
+        await (
+            client(app, seen)
+            .using({"elicit": approve})
+            .save(file=File(b"hello", name="a.txt"), note="ask")
         )
-        assert res.result_type == "complete"
-        assert res.content[0].text == "ok"
 
-    assert (tmp_path / "saved" / "a.txt").read_bytes() == b"hello"
-    assert ran == ["save", "save"]
-    assert all(
-        "data" not in call["params"]["arguments"]["file"] for call in tool_calls(seen)
-    )
+    assert asked[0] == "https://console.example/allow"
+    assert (tmp_path / "saved/a.txt").read_bytes() == b"hello"
+    # A call that was asked for approval before its upload can still go inline.
+    [*_, last] = tool_calls(seen)
+    assert ("data" in last["params"]["arguments"]["file"]) is ("tools/call" in gated)

@@ -424,6 +424,38 @@ def test_load_supports_absolute_paths(tmp_path):
     assert loaded.server.name == "abs"
 
 
+def test_load_accepts_holon_app_and_rejects_raw_mcpserver_named_app(tmp_path):
+    paged = tmp_path / "dist"
+    paged.mkdir()
+
+    holon_app_script = tmp_path / "holon_app.py"
+    holon_app_script.write_text(
+        "from pathlib import Path\n"
+        "from holon.app import App\n"
+        'app = App("com.example/orders", version="0.1.0", description="Orders", page=Path(__file__).parent / "dist")\n'
+    )
+    loaded = load(str(holon_app_script))
+    assert loaded.server.name == "com.example/orders"
+    assert loaded.frontend == paged.resolve()
+
+    override_script = tmp_path / "override_frontend.py"
+    override_script.write_text(
+        "from pathlib import Path\n"
+        "from holon.app import App\n"
+        'app = App("com.example/orders", version="0.1.0", description="Orders", page=Path(__file__).parent / "dist")\n'
+        'frontend = Path(__file__).parent / "custom"\n'
+    )
+    loaded_override = load(str(override_script))
+    assert loaded_override.frontend == (tmp_path / "custom").resolve()
+
+    misnamed_raw = tmp_path / "misnamed_raw.py"
+    misnamed_raw.write_text(
+        'from mcp.server import MCPServer\napp = MCPServer("raw")\n'
+    )
+    with pytest.raises(TypeError, match="must define server"):
+        load(str(misnamed_raw))
+
+
 class _Collector(BaseHTTPRequestHandler):
     exports: ClassVar[list[bytes]] = []
 

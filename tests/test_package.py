@@ -171,3 +171,93 @@ _ = current_caller
         check=True,
     )
     subprocess.run([sys.executable, "check.py"], cwd=tmp_path, env=env, check=True)
+
+
+def test_app_sdk_and_testing_exports_work_from_installed_distribution(tmp_path):
+    (tmp_path / "check_app.py").write_text("""from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Annotated, TypedDict
+
+from pydantic import Field
+
+from holon.app import App, Confirmed, Context, Prompt, ToolError, ask, function
+from holon.context import RequestContext
+from holon.testing import ToolCallError, connect
+
+
+class Greeting(TypedDict):
+    result: str
+
+
+@dataclass(frozen=True)
+class Removed:
+    removed: str
+
+
+@function.read
+def greet(name: Annotated[str, Field(description="Who to greet.")]) -> Greeting:
+    \"\"\"Greet someone.\"\"\"
+    return {"result": f"Hello, {name}!"}
+
+
+app = App(
+    "com.example/dist-check",
+    version="0.1.0",
+    description="Installed distribution check",
+    functions=[greet],
+)
+
+
+def confirm_drop(ctx: RequestContext, id: str) -> Prompt[str]:
+    if ctx.principal is None:
+        raise ToolError("Sign in.")
+    return ask(f"Drop {id}?", id)
+
+
+@app.destructive(confirm=confirm_drop)
+def drop(confirmed: Confirmed[str], id: str) -> Removed:
+    \"\"\"Drop an item.\"\"\"
+    return Removed(removed=confirmed.value)
+
+
+@app.read
+def who(ctx: Context) -> Greeting:
+    \"\"\"Identify caller.\"\"\"
+    return {"result": ctx.principal.subject if ctx.principal else "anon"}
+
+
+async def main() -> None:
+    async with connect(app, principal={"subject": "ada"}) as ada:
+        assert await ada.call(greet, name="Ada") == {"result": "Hello, Ada!"}
+        assert await ada.call(who) == {"result": "ada"}
+        got = await ada.confirm("Drop x1?").call(drop, id="x1")
+        assert got == Removed(removed="x1")
+        try:
+            await ada.as_(None).call(drop, id="x1")
+        except ToolCallError as err:
+            assert "Sign in." in str(err)
+        else:
+            raise AssertionError("expected ToolCallError")
+
+
+asyncio.run(main())
+""")
+    env = os.environ.copy()
+    env.pop("MYPYPATH", None)
+    env.pop("PYTHONPATH", None)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--strict",
+            "--strict-equality",
+            "check_app.py",
+        ],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+    )
+    subprocess.run([sys.executable, "check_app.py"], cwd=tmp_path, env=env, check=True)

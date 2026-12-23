@@ -6,6 +6,7 @@ import subprocess
 import sys
 from functools import cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from threading import Thread
 from typing import Annotated, ClassVar
 
@@ -424,36 +425,22 @@ def test_load_supports_absolute_paths(tmp_path):
     assert loaded.server.name == "abs"
 
 
-def test_load_accepts_holon_app_and_rejects_raw_mcpserver_named_app(tmp_path):
-    paged = tmp_path / "dist"
-    paged.mkdir()
-
-    holon_app_script = tmp_path / "holon_app.py"
-    holon_app_script.write_text(
-        "from pathlib import Path\n"
+def test_load_serves_an_app_and_the_page_it_names(tmp_path):
+    entry = tmp_path / "orders.py"
+    source = (
         "from holon.app import App\n"
-        'app = App("com.example/orders", version="0.1.0", description="Orders", page=Path(__file__).parent / "dist")\n'
-    )
-    loaded = load(str(holon_app_script))
-    assert loaded.server.name == "com.example/orders"
-    assert loaded.frontend == paged.resolve()
-
-    override_script = tmp_path / "override_frontend.py"
-    override_script.write_text(
         "from pathlib import Path\n"
-        "from holon.app import App\n"
-        'app = App("com.example/orders", version="0.1.0", description="Orders", page=Path(__file__).parent / "dist")\n'
-        'frontend = Path(__file__).parent / "custom"\n'
+        "server = 'not an MCPServer'\n"
+        "app = App('orders', version='1', description='Orders', page=Path('dist'))\n"
     )
-    loaded_override = load(str(override_script))
-    assert loaded_override.frontend == (tmp_path / "custom").resolve()
-
-    misnamed_raw = tmp_path / "misnamed_raw.py"
-    misnamed_raw.write_text(
-        'from mcp.server import MCPServer\napp = MCPServer("raw")\n'
-    )
+    for added, frontend in [("", "dist"), ("frontend = 'custom'\n", "custom")]:
+        entry.write_text(source + added)
+        loaded = load(str(entry))
+        assert loaded.server.name == "orders"
+        assert loaded.frontend == Path(frontend).absolute()
+    entry.write_text("from mcp.server import MCPServer\napp = MCPServer('plain')\n")
     with pytest.raises(TypeError, match="must define server"):
-        load(str(misnamed_raw))
+        load(str(entry))
 
 
 class _Collector(BaseHTTPRequestHandler):

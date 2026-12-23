@@ -54,6 +54,7 @@ from mcp.types import (
     Result,
     TextContent,
     Tool,
+    ToolAnnotations,
 )
 from pydantic import TypeAdapter
 
@@ -84,7 +85,7 @@ from holon._tasks import (
     UpdateParams,
     WorkingTask,
 )
-from holon.context import _request
+from holon.context import _check_call, _request
 from holon.ext.files._client import (
     FILES,
     OutcomeUnknownError,
@@ -386,6 +387,8 @@ class App(Own[Tools], Generic[Tools]):
         name: The dependency's name.
         tools: The generated class of its tools, or ``None`` for dynamic :class:`ToolCall` dispatch.
         bindings: Connection settings by name. When given, only these dependencies are available.
+        annotations: The tools' MCP annotations by tool name. A function declared with
+            ``holon.app.fn`` cannot call a tool annotated with a stronger effect than its own.
     """
 
     @overload
@@ -396,6 +399,7 @@ class App(Own[Tools], Generic[Tools]):
         tools: type[Tools],
         bindings: Mapping[str, Binding] | None = None,
         *,
+        annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
         _override: _Identity | None = None,
     ) -> None: ...
     @overload
@@ -406,6 +410,7 @@ class App(Own[Tools], Generic[Tools]):
         tools: None = None,
         bindings: Mapping[str, Binding] | None = None,
         *,
+        annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
         _override: _Identity | None = None,
     ) -> None: ...
     def __init__(
@@ -415,6 +420,7 @@ class App(Own[Tools], Generic[Tools]):
         tools: type[Tools] | None = None,
         bindings: Mapping[str, Binding] | None = None,
         *,
+        annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
         _override: _Identity | None = None,
     ) -> None:
         resolved: type[Any] = _DynamicTools if tools is None else tools
@@ -422,6 +428,7 @@ class App(Own[Tools], Generic[Tools]):
         self.tools: Tools = self.using({})
         self._identity = identity
         self._bindings = bindings
+        self._annotations = annotations or {}
         self._override = _override
 
     def act_as(self, subject: str, *, actor: str | None = None) -> App[Tools]:
@@ -445,7 +452,13 @@ class App(Own[Tools], Generic[Tools]):
             raise TypeError(
                 "act_as and as_app are only available on environment-bound apps"
             )
-        return App(self._identity, self._name, self.Tools, _override=override)
+        return App(
+            self._identity,
+            self._name,
+            self.Tools,
+            annotations=self._annotations,
+            _override=override,
+        )
 
     def using(self, options: CallOptions) -> Tools:
         """Return the tools, called with ``options``."""
@@ -585,6 +598,11 @@ class App(Own[Tools], Generic[Tools]):
         extensions: Sequence[ClientExtension],
         decode: TypeAdapter[UploadRequiredResult | Reply],
     ) -> Reply:
+        hints = ToolAnnotations.model_validate(self._annotations.get(name, {}))
+        if hints.destructive_hint and not hints.read_only_hint:
+            _check_call("destructive", f"{self._name}.{name}, which is destructive")
+        elif hints.read_only_hint is False:
+            _check_call("write", f"{self._name}.{name}, which is not read-only")
         async with self._session(
             options.get("timeout"), f"{self._name}.{name}", extensions
         ) as (client, transfers):

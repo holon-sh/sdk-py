@@ -77,7 +77,12 @@ def _multiple_of(
 
 
 @cache
-def _exact_cls(stock: type[Validator]) -> type[Validator]:
+def _validator(listed: type[Generated], name: str) -> Validator | None:
+    schema = (definition(listed, name) or {}).get("outputSchema")
+    if schema is None:
+        return None
+    stock = validator_for(schema)
+    stock.check_schema(schema)
     inexact = Draft202012Validator.VALIDATORS["multipleOf"]
     exact: type[Validator] = extend(
         stock,
@@ -87,26 +92,12 @@ def _exact_cls(stock: type[Validator]) -> type[Validator]:
             if check is inexact
         },
     )
-    return exact
-
-
-def _exact_validator(
-    schema: dict[str, Any], format_checker: FormatChecker | None = None
-) -> Validator:
-    stock = validator_for(schema)
-    stock.check_schema(schema)
     # A subschema's validator is looked up by $schema again, which would undo the extension.
-    return _exact_cls(stock)(
+    return exact(
         {key: value for key, value in schema.items() if key != "$schema"},
         registry=Registry(),
-        format_checker=format_checker,
+        format_checker=FormatChecker(),
     )
-
-
-@cache
-def _validator(listed: type[Generated], name: str) -> Validator | None:
-    schema = (definition(listed, name) or {}).get("outputSchema")
-    return None if schema is None else _exact_validator(schema, FormatChecker())
 
 
 def validate(listed: type[Generated], name: str, value: Any, label: str) -> None:

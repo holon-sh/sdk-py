@@ -67,8 +67,8 @@ class App:
 def load(entry: str) -> App:
     """Import an app's module, such as ``server.py``, ``src/server.py``, or an absolute path.
 
-    The module defines ``server`` (an ``MCPServer``) or ``app`` (a ``holon.app.App``), and may
-    define ``frontend``, the directory of its page (falling back to ``server.page``).
+    The module defines ``server``, an ``MCPServer``, or ``app``, a ``holon.app.App``, and may define
+    ``frontend``, the directory of its page. Without one, an ``App`` serves its ``page``.
     """
     path = Path(entry)
     if path.is_absolute():
@@ -89,19 +89,11 @@ def load(entry: str) -> App:
         module = importlib.import_module(name)
     server = getattr(module, "server", None)
     if not isinstance(server, MCPServer):
-        candidate = getattr(module, "app", None)
-        if isinstance(candidate, MCPServer) and getattr(
-            candidate, "__holon_app__", False
-        ):
-            server = candidate
-        else:
-            raise TypeError(
-                f"{entry} must define server (an MCPServer) or app (a holon.app.App)"
-            )
-    raw_frontend = getattr(module, "frontend", None)
-    if raw_frontend is None:
-        raw_frontend = getattr(server, "page", None)
-    frontend = os.fspath(raw_frontend) if raw_frontend else ""
+        server = getattr(module, "app", None)
+        if not isinstance(server, MCPServer) or not hasattr(server, "__holon_app__"):
+            raise TypeError(f"{entry} must define server, an MCPServer, or app, an App")
+    page = getattr(server, "page", None)
+    frontend = os.fspath(getattr(module, "frontend", page) or "")
     return App(server, Path(frontend).absolute() if frontend else None)
 
 

@@ -3,9 +3,11 @@
 import os
 import subprocess
 import sys
+import textwrap
 
 from generated import generate
 
+import holon.app
 from holon.ext.files import file_input_schema
 
 STRING, INTEGER = {"type": "string"}, {"type": "integer"}
@@ -59,7 +61,13 @@ class _Apps:
     def __init__(self, bindings: _Mapping[str, _Binding] | None = None) -> None:
         identity = {"name": "fixtures/planner", "version": "1"}
         self.billing = _App(identity, "billing", _billing.Billing, bindings)
-        self.orders = _App(identity, "orders", _orders.Orders, bindings)
+        self.orders = _App(
+            identity,
+            "orders",
+            _orders.Orders,
+            bindings,
+            annotations={"read": {"readOnlyHint": True}},
+        )
         self.planner = _Own("planner", _planner.Planner)
 
 
@@ -173,91 +181,51 @@ _ = current_caller
     subprocess.run([sys.executable, "check.py"], cwd=tmp_path, env=env, check=True)
 
 
-def test_app_sdk_and_testing_exports_work_from_installed_distribution(tmp_path):
-    (tmp_path / "check_app.py").write_text("""from __future__ import annotations
+def test_the_documented_app_is_typed_and_runs(tmp_path):
+    documented = textwrap.dedent((holon.app.__doc__ or "").partition("::\n")[2])
+    (tmp_path / "orders.py").write_text(documented)
+    misuse = """from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
-import asyncio
-from dataclasses import dataclass
-from typing import Annotated, TypedDict
+from orders import app, confirm_remove, price_of
 
-from pydantic import Field
-
-from holon.app import App, Confirmed, Context, Prompt, ToolError, ask, function
-from holon.context import RequestContext
-from holon.testing import ToolCallError, connect
+from holon.app import App, Confirmed, fn
+from holon.testing import connect
 
 
-class Greeting(TypedDict):
-    result: str
+@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+def other_value(confirmed: Confirmed[str], item: str) -> str:
+    return confirmed.value
 
 
-@dataclass(frozen=True)
-class Removed:
-    removed: str
+@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+def other_argument(confirmed: Confirmed[int], thing: str) -> str:
+    return thing
 
 
-@function.read
-def greet(name: Annotated[str, Field(description="Who to greet.")]) -> Greeting:
-    \"\"\"Greet someone.\"\"\"
-    return {"result": f"Hello, {name}!"}
+@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+def no_proof(item: str) -> str:
+    return item
 
 
-app = App(
-    "com.example/dist-check",
-    version="0.1.0",
-    description="Installed distribution check",
-    functions=[greet],
-)
+@asynccontextmanager
+async def lifespan(app: App) -> AsyncIterator[str]:
+    yield app.name
 
 
-def confirm_drop(ctx: RequestContext, id: str) -> Prompt[str]:
-    if ctx.principal is None:
-        raise ToolError("Sign in.")
-    return ask(f"Drop {id}?", id)
+App("com.example/stock", version="1", description="Stock", lifespan=lifespan)
 
 
-@app.destructive(confirm=confirm_drop)
-def drop(confirmed: Confirmed[str], id: str) -> Removed:
-    \"\"\"Drop an item.\"\"\"
-    return Removed(removed=confirmed.value)
-
-
-@app.read
-def who(ctx: Context) -> Greeting:
-    \"\"\"Identify caller.\"\"\"
-    return {"result": ctx.principal.subject if ctx.principal else "anon"}
-
-
-async def main() -> None:
-    async with connect(app, principal={"subject": "ada"}) as ada:
-        assert await ada.call(greet, name="Ada") == {"result": "Hello, Ada!"}
-        assert await ada.call(who) == {"result": "ada"}
-        got = await ada.confirm("Drop x1?").call(drop, id="x1")
-        assert got == Removed(removed="x1")
-        try:
-            await ada.as_(None).call(drop, id="x1")
-        except ToolCallError as err:
-            assert "Sign in." in str(err)
-        else:
-            raise AssertionError("expected ToolCallError")
-
-
-asyncio.run(main())
-""")
-    env = os.environ.copy()
-    env.pop("MYPYPATH", None)
-    env.pop("PYTHONPATH", None)
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "mypy",
-            "--strict",
-            "--strict-equality",
-            "check_app.py",
-        ],
-        cwd=tmp_path,
-        env=env,
-        check=True,
-    )
-    subprocess.run([sys.executable, "check_app.py"], cwd=tmp_path, env=env, check=True)
+async def misuse() -> None:
+    async with connect(app) as client:
+        await client.call(price_of, item=1)  # type: ignore[call-overload]
+"""
+    (tmp_path / "misuse.py").write_text(misuse)
+    env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}
+    for command in (
+        ["mypy", "--strict", "orders.py", "misuse.py"],
+        ["pytest", "orders.py"],
+    ):
+        subprocess.run(
+            [sys.executable, "-m", *command], cwd=tmp_path, env=env, check=True
+        )

@@ -6,11 +6,37 @@ import httpx2
 import pytest
 from helpers import asynchronous, mcp_request, served
 from mcp.server import MCPServer
+from mcp.server.auth.middleware.auth_context import auth_context_var
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.auth.provider import AccessToken
 from mcp.server.mcpserver.exceptions import ToolError
 
 from holon.binding import Binding, EgressDestination, current_caller
-from holon.context import Caller
+from holon.context import Caller, get_context
 from holon.serve import App, _asgi
+
+RESERVED_APPS = (
+    "api",
+    "default",
+    "auth",
+    "connections",
+    "mcp",
+    "v2",
+    "registry",
+    ".well-known",
+    "me",
+    "upload-grants",
+    "values",
+    "config",
+    "sessions",
+    "platform",
+    "egress",
+    "identity",
+    "mcpb",
+    "v0.1",
+    "llms.txt",
+)
+RESERVED_SESSIONS = ("dev", "admin", "console")
 
 
 def test_caller_identifier() -> None:
@@ -34,6 +60,9 @@ def test_caller_identifier() -> None:
     single_digest = hashlib.sha256(b"a/b").hexdigest()[:8]
     assert Caller("b", "a").identifier == f"dev_b_a_{single_digest}"
 
+    dev_one_digest = hashlib.sha256(b"dev-1/orders").hexdigest()[:8]
+    assert Caller("orders", "dev-1").identifier == f"dev_orders_dev_1_{dev_one_digest}"
+
 
 @pytest.mark.parametrize(
     ("app", "session"),
@@ -48,11 +77,31 @@ def test_caller_identifier() -> None:
         ("app", "production\n"),
         ("", "production"),
         ("app", ""),
+        *((app, "production") for app in RESERVED_APPS),
+        *(("tasks", session) for session in RESERVED_SESSIONS),
     ],
 )
-def test_caller_identifier_rejects_invalid_labels(app: str, session: str) -> None:
+def test_caller_identifier_and_get_context_reject_invalid_or_reserved_names(
+    app: str, session: str
+) -> None:
     with pytest.raises(ValueError):
         _ = Caller(app, session).identifier
+
+    admitted = AuthenticatedUser(
+        AccessToken(
+            token="",
+            client_id="",
+            scopes=[],
+            claims={"caller": {"app": app, "session": session}},
+        )
+    )
+    token = auth_context_var.set(admitted)
+    try:
+        assert get_context().caller is None
+        with pytest.raises(ToolError):
+            current_caller()
+    finally:
+        auth_context_var.reset(token)
 
 
 def test_current_caller_raises_outside_request() -> None:

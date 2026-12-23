@@ -37,7 +37,7 @@ from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import holon.context as _holon_context
-from holon.context import _APP_LABEL, _SESSION_LABEL, _Request, _request
+from holon.context import _Request, _request, _valid_app_name, _valid_session_name
 
 __all__ = ["App", "load", "serve"]
 
@@ -45,7 +45,6 @@ _MCP = re.compile(
     rb"/mcp(/(?!(?:\.|%2[Ee]){1,2}\Z)(?:[^/%]|%(?!2[Ff])[0-9A-Fa-f]{2})+)?"
 )
 _CONTEXT = re.compile(r"[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+")
-_CALLER = re.compile(rf"({_SESSION_LABEL.pattern})/({_APP_LABEL.pattern})")
 _QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
 _NOSNIFF = {"x-content-type-options": "nosniff"}
 _MARKDOWN_TYPE = "text/markdown"
@@ -229,10 +228,12 @@ def _admit(
         claims = _Claims.model_validate_json(base64.urlsafe_b64decode(payload))
     client_id = ""
     if callers:
-        if (caller := _CALLER.fullmatch(callers[0].decode("latin-1"))) is None:
+        raw = callers[0].decode("latin-1")
+        session, sep, app = raw.partition("/")
+        if not sep or not _valid_app_name(app) or not _valid_session_name(session):
             raise ValueError("malformed caller")
-        client_id = caller[0]
-        extra["caller"] = {"app": caller[2], "session": caller[1]}
+        client_id = raw
+        extra["caller"] = {"app": app, "session": session}
     if (principal := claims.principal) is not None:
         client_id = principal.client_id or ""
         extra |= {"iss": principal.iss, "sub": principal.sub}

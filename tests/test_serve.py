@@ -34,7 +34,7 @@ from starlette.responses import RedirectResponse, Response
 
 from holon.client import App as Dependency
 from holon.context import Caller, Principal, RequestContext, get_context
-from holon.serve import App, _asgi, load
+from holon.serve import App, _admit, _asgi, load
 
 PERSON = {"iss": "https://id.example", "sub": "ann", "client_id": "web"}
 PROFILE = {"email": "ann@example.com", "address": {"country": "US"}}
@@ -129,6 +129,11 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
             [(CONTEXT, holon_context())] * 2,
             [(CALLER, REPORTER)] * 2,
             [(CALLER, "reporter")],
+            [(CALLER, "UPPER/app")],
+            [(CALLER, "prod/-bad")],
+            [(CALLER, "prod/bad-")],
+            [(CALLER, f"prod/{'a' * 50}")],
+            [(CALLER, f"{'a' * 64}/app")],
             [(CONTEXT, holon_context(principal="user"))],
             [(CONTEXT, holon_context(principal={"iss": "https://id.example"}))],
             [(CONTEXT, holon_context(principal={"iss": "", "sub": "ann"}))],
@@ -138,6 +143,8 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
                 origin + "/mcp", json=discover["json"], headers=headers
             )
             assert response.status_code == 400, malformed
+    with pytest.raises(ValueError):
+        _admit([(b"x-holon-caller", b"prod/app\n")])
 
 
 @asynchronous

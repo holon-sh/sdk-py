@@ -37,7 +37,7 @@ from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import holon.context as _holon_context
-from holon.context import _Request, _request
+from holon.context import _APP_LABEL, _SESSION_LABEL, _Request, _request
 
 __all__ = ["App", "load", "serve"]
 
@@ -45,7 +45,7 @@ _MCP = re.compile(
     rb"/mcp(/(?!(?:\.|%2[Ee]){1,2}\Z)(?:[^/%]|%(?!2[Ff])[0-9A-Fa-f]{2})+)?"
 )
 _CONTEXT = re.compile(r"[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+")
-_CALLER = re.compile(r"([^/]+)/([^/]+)")
+_CALLER = re.compile(rf"({_SESSION_LABEL.pattern})/({_APP_LABEL.pattern})")
 _QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
 _NOSNIFF = {"x-content-type-options": "nosniff"}
 _MARKDOWN_TYPE = "text/markdown"

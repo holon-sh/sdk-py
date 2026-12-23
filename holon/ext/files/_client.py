@@ -13,7 +13,7 @@ import re
 import secrets
 import socket
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -203,22 +203,12 @@ def _loopback(host: str) -> bool:
 
 
 class Transfers:
-    endpoint: httpx2.URL
-    http_client: Callable[[], httpx2.AsyncClient]
-    origins: set[tuple[str, str, int]] | None
-
-    def __init__(self, label: str) -> None:
+    def __init__(self, label: str, binding: Binding, http: httpx2.AsyncClient) -> None:
         self.label = label
         self.authorization: str | None = None
         self.owed: dict[str, tuple[_File, dict[str, Any]]] = {}
         self.uploaded = False
         self._deferred = False
-
-    def bind(
-        self,
-        binding: Binding,
-        http: httpx2.AsyncClient,
-    ) -> None:
         self.endpoint = httpx2.URL(binding["endpoint"])
         self.http_client = binding["http_client"]
         file_origins = binding.get("file_origins")

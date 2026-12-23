@@ -555,11 +555,7 @@ class App(Own[Tools], Generic[Tools]):
         self, task_id: str, *, timeout: float | None = None
     ) -> DetailedTask:
         request = TaskRequest(method="tasks/get", params=TaskParams(task_id=task_id))
-        transfers = Transfers(f"{self._name}.{task_id}")
-        task = await self._task(request, DETAILED, timeout, transfers)
-        if isinstance(task, CompletedTask):
-            remember(task.result, transfers)
-        return task
+        return await self._task(request, DETAILED, timeout)
 
     async def update_task(
         self,
@@ -589,10 +585,9 @@ class App(Own[Tools], Generic[Tools]):
         extensions: Sequence[ClientExtension],
         decode: TypeAdapter[UploadRequiredResult | Reply],
     ) -> Reply:
-        transfers = Transfers(f"{self._name}.{name}")
         async with self._session(
-            options.get("timeout"), transfers=transfers, extensions=extensions
-        ) as client:
+            options.get("timeout"), f"{self._name}.{name}", extensions
+        ) as (client, transfers):
             if listed := definitions(self.Tools):
                 client.session._absorb_tool_listing(
                     ListToolsResult(
@@ -630,14 +625,15 @@ class App(Own[Tools], Generic[Tools]):
         request: TaskRequest,
         decode: TypeAdapter[Reply] | type[Reply],
         timeout: float | None,
-        transfers: Transfers | None = None,
     ) -> Reply:
-        async with self._session(
-            timeout, transfers=transfers, extensions=[FILES, TASKS]
-        ) as client:
-            return await client.session.send_request(
+        label = f"{self._name}.{request.params.task_id}"
+        async with self._session(timeout, label, [FILES, TASKS]) as (client, transfers):
+            reply = await client.session.send_request(
                 request, decode, request_read_timeout_seconds=timeout
             )
+        if isinstance(reply, CompletedTask):
+            remember(reply.result, transfers)
+        return reply
 
     def _binding(self, timeout: float | None) -> Binding:
         http_client = partial(
@@ -667,15 +663,14 @@ class App(Own[Tools], Generic[Tools]):
     async def _session(
         self,
         timeout: float | None,
-        transfers: Transfers | None = None,
-        extensions: Sequence[ClientExtension] = (FILES,),
-    ) -> AsyncIterator[Client]:
+        label: str,
+        extensions: Sequence[ClientExtension],
+    ) -> AsyncIterator[tuple[Client, Transfers]]:
         binding = self._binding(timeout)
         failure: Exception | None = None
         try:
             async with binding["http_client"]() as http:
-                if transfers is not None:
-                    transfers.bind(binding, http)
+                transfers = Transfers(label, binding, http)
                 transport: Transport = streamable_http_client(
                     binding["endpoint"], http_client=http, max_sse_event_size=None
                 )
@@ -689,7 +684,7 @@ class App(Own[Tools], Generic[Tools]):
                     extensions=extensions,
                 ) as client:
                     try:
-                        yield client
+                        yield client, transfers
                     except Exception as error:  # noqa: BLE001
                         failure = error
         except Exception as error:

@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired
+from typing import Annotated, Any, Literal, NotRequired, TypeAlias
 
 from jsonschema import Draft202012Validator
 from jsonschema.validators import validator_for
@@ -24,7 +24,14 @@ from mcp.types import (
     Result,
     ServerCapabilities,
 )
-from pydantic import ConfigDict, Field, TypeAdapter, with_config
+from pydantic import (
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    TypeAdapter,
+    with_config,
+)
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
@@ -102,13 +109,15 @@ class UploadRequiredResult(Result):
     request_state: object = None
 
 
-CALL_RESULT: TypeAdapter[UploadRequiredResult | CallToolResult | InputRequiredResult]
-CALL_RESULT = TypeAdapter(
-    Annotated[
-        UploadRequiredResult | CallToolResult | InputRequiredResult,
-        Field(union_mode="left_to_right"),
-    ]
+# https://modelcontextprotocol.io/specification/2026-07-28/basic#result-responses
+RESULT_TYPE = Discriminator(lambda result: result.get("resultType", "complete"))
+
+CallResult: TypeAlias = (
+    Annotated[UploadRequiredResult, Tag("upload_required")]
+    | Annotated[CallToolResult, Tag("complete")]
+    | Annotated[InputRequiredResult, Tag("input_required")]
 )
+CALL_RESULT: TypeAdapter[CallResult] = TypeAdapter(Annotated[CallResult, RESULT_TYPE])
 
 
 def file_input_schema(

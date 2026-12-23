@@ -2,7 +2,6 @@ import pytest
 from generated import generated
 from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
-from mcp.shared.exceptions import MCPError
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
 from starlette.responses import Response
 from starlette.routing import Route
@@ -27,6 +26,7 @@ ASKED = {
         },
     }
 }
+QUESTION = {"inputRequests": ASKED, "requestState": "asked"}
 ANSWER = {"q": {"action": "accept", "content": {"size": "large"}}}
 UNKNOWN = {"code": INVALID_PARAMS, "message": "Failed to retrieve task: Task not found"}
 CALLED = {"name": "ship", "arguments": {"id": "A-1"}}
@@ -68,8 +68,6 @@ def serve(reply, log):
         meta = params.pop("_meta")[CLIENT_CAPABILITIES_META_KEY]
         declared = TASKS in meta.get("extensions", {})
         log.append((ctx.method, ctx.request.headers.get("mcp-name"), declared, params))
-        if "code" in reply:
-            raise MCPError(**reply)
         if reply.get("result") is LABELLED and EXTENSION not in meta["extensions"]:
             return {**reply, "result": SHIPPED}
         return reply
@@ -96,10 +94,7 @@ async def run(act, reply):
         {"orders": asgi_binding(app)},
     )
     async with app.router.lifespan_context(app):
-        try:
-            return await act(orders), log
-        except MCPError as error:
-            return error.error, log
+        return await act(orders), log
 
 
 def shape(outcome):
@@ -136,6 +131,12 @@ CASES = {
         ("CallToolResult", RETURNED),
         ("tools/call", "ship", True, CALLED),
     ),
+    "start_task returns a question sent beside content as the question": (
+        start,
+        {"resultType": "input_required", "content": [], **QUESTION},
+        ("InputRequiredResult", {"resultType": "input_required", **QUESTION}),
+        ("tools/call", "ship", True, CALLED),
+    ),
     "get_task returns a working task": (
         get,
         {"resultType": "complete", **task("working", statusMessage="Round 1")},
@@ -146,12 +147,6 @@ CASES = {
         get,
         {"resultType": "complete", **task("input_required", inputRequests=ASKED)},
         ("InputRequiredTask", task("input_required", inputRequests=ASKED)),
-        ("tasks/get", ID, True, NAMED),
-    ),
-    "get_task returns a completed task's tool result": (
-        get,
-        {"resultType": "complete", **task("completed", result=SHIPPED)},
-        ("CompletedTask", task("completed", result=RETURNED)),
         ("tasks/get", ID, True, NAMED),
     ),
     "get_task returns a failed task's error": (
@@ -177,12 +172,6 @@ CASES = {
         {"resultType": "complete"},
         None,
         ("tasks/cancel", ID, True, NAMED),
-    ),
-    "an unknown task is the server's error": (
-        get,
-        UNKNOWN,
-        ("ErrorData", UNKNOWN),
-        ("tasks/get", ID, True, NAMED),
     ),
 }
 

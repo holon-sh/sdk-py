@@ -6,11 +6,9 @@ import json
 import socket
 from contextlib import asynccontextmanager
 from functools import wraps
-from pathlib import Path
 
 import httpx2
 import uvicorn
-from mcp.server import MCPServer
 from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from mcp.shared.inbound import (
     MCP_METHOD_HEADER,
@@ -24,8 +22,6 @@ from mcp.types import (
     PROTOCOL_VERSION_META_KEY,
 )
 
-from holon.serve import App, _asgi
-
 ENDPOINT = "http://127.0.0.1:8000/mcp"
 
 
@@ -37,13 +33,9 @@ def asynchronous(test):
     return run
 
 
-async def until(condition):
-    while not condition():
-        await asyncio.sleep(0.01)
-
-
-async def serve(app, port=0, *, lifespan="auto"):
-    sock = socket.create_server(("127.0.0.1", port))
+@asynccontextmanager
+async def served(app, *, lifespan="auto"):
+    sock = socket.create_server(("127.0.0.1", 0))
     server = uvicorn.Server(
         uvicorn.Config(
             app,
@@ -53,22 +45,13 @@ async def serve(app, port=0, *, lifespan="auto"):
         )
     )
     task = asyncio.create_task(server.serve(sockets=[sock]))
-    await until(lambda: server.started)
-
-    async def stop():
+    while not server.started:
+        await asyncio.sleep(0.01)
+    try:
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+    finally:
         server.should_exit = True
         await task
-
-    return sock.getsockname()[1], stop
-
-
-@asynccontextmanager
-async def served(app, *, lifespan="auto"):
-    port, stop = await serve(app, lifespan=lifespan)
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        await stop()
 
 
 def asgi_binding(app, endpoint=ENDPOINT, **client_kwargs):
@@ -110,24 +93,3 @@ def holon_context(**payload):
     claims = {"exp": 1900000060.25, "aud": ["https://holon.example"], **payload}
     encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
     return f"e30.{encoded.decode()}.signature"
-
-
-@asynccontextmanager
-async def frontend_client(root: Path):
-    app = _asgi(App(MCPServer("site"), root))
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url="http://app"
-    ) as http:
-        yield http
-
-
-@asynccontextmanager
-async def site(root: Path, files: dict[str, str | bytes]):
-    root.mkdir()
-    for name, contents in files.items():
-        (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).write_bytes(
-            contents.encode() if isinstance(contents, str) else contents
-        )
-    async with frontend_client(root) as http:
-        yield http

@@ -79,7 +79,9 @@ def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path)
     (apps / "__init__.py").write_text(APPS)
     (tmp_path / "check.py").write_text("""from holon.apps import apps, create_apps
 from holon.apps.orders import Inputs, Outputs
+from holon.binding import Binding, EgressDestination, current_caller
 from holon.client import App, CreateTaskResult, DetailedTask, ToolCall, ToolResult
+from holon.context import Caller
 from holon.ext.files import File
 
 billing, orders, planner = apps.billing, apps.orders, apps.planner
@@ -151,6 +153,13 @@ assert carried == [
     {"app": "orders", "name": "get-order", "arguments": {"id": "order-1"}},
     {"app": "planner", "name": "plan.week", "arguments": {"week": 1}},
 ]
+
+bound: Binding = Binding(
+    env={"DB": Caller("tasks", "production").identifier},
+    egress=[EgressDestination(host="db.internal", ports=[5432])],
+)
+assert bound.env == {"DB": "app_tasks"}
+_ = current_caller
 """)
     env = os.environ.copy()
     env.pop("MYPYPATH", None)

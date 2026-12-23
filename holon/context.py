@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypedDict, cast
 
 from mcp.server.auth.middleware.auth_context import get_access_token
+
+_SESSION_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_APP_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?")
 
 
 class AddressClaims(TypedDict, total=False):
@@ -58,10 +63,24 @@ class Principal:
 
 @dataclass(frozen=True)
 class Caller:
-    """The app a request comes from. A lifecycle hook's job calls as its app."""
+    """The app a request comes from or is bound for."""
 
     app: str
     session: str
+
+    @property
+    def identifier(self) -> str:
+        """Deterministic lowercase identifier for this caller, at most 63 characters."""
+        if not _APP_LABEL.fullmatch(self.app) or not _SESSION_LABEL.fullmatch(
+            self.session
+        ):
+            raise ValueError(f"Invalid caller: {self.session!r}/{self.app!r}")
+        slug = self.app.replace("-", "_")
+        if self.session == "production":
+            return f"app_{slug}"
+        digest = hashlib.sha256(f"{self.session}/{self.app}".encode()).hexdigest()[:8]
+        sess = self.session.replace("-", "_")
+        return f"dev_{slug[:24]}_{sess[:16]}_{digest}"
 
 
 @dataclass(frozen=True)

@@ -599,10 +599,14 @@ class App(Own[Tools], Generic[Tools]):
         decode: TypeAdapter[UploadRequiredResult | Reply],
     ) -> Reply:
         hints = ToolAnnotations.model_validate(self._annotations.get(name, {}))
-        if hints.destructive_hint and not hints.read_only_hint:
-            _check_call("destructive", f"{self._name}.{name}, which is destructive")
-        elif hints.read_only_hint is False:
-            _check_call("write", f"{self._name}.{name}, which is not read-only")
+        # https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
+        unsaid = hints.read_only_hint is None and hints.destructive_hint is None
+        if not hints.read_only_hint and not unsaid:
+            if hints.destructive_hint is False:
+                _check_call("write", f"{self._name}.{name}, which is not read-only")
+            else:
+                called = f"{self._name}.{name}, which may be destructive"
+                _check_call("destructive", called)
         async with self._session(
             options.get("timeout"), f"{self._name}.{name}", extensions
         ) as (client, transfers):

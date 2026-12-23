@@ -329,8 +329,12 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         return stock
 
     @fn.read
-    def given(item: Item, order: Order, square: Square) -> str:
-        """Say what was sent."""
+    def given(
+        item: Annotated[Item, Field(alias="order")],
+        order: Annotated[Order, Field(alias="item")],
+        square: Square,
+    ) -> str:
+        """Say what was sent, under names that callers know differently."""
         return f"{item.model_fields_set} {order['order_id']} {square.area}"
 
     @fn.read
@@ -710,7 +714,10 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
         tool.model_dump(mode="json", by_alias=True, exclude_none=True)
         for tool in await app.list_tools()
     ]
-    annotations = {tool["name"]: tool["annotations"] for tool in listed}
+    annotations = {
+        "reserve": {"destructiveHint": False},
+        "clear": {"readOnlyHint": False},
+    }
     shop, tools = {"name": "shop", "version": "1"}, generated(*listed)
     catalog = Dependency(shop, "catalog", tools, annotations=annotations)
     harmless = {"clear": {"readOnlyHint": True, "destructiveHint": True}}
@@ -726,7 +733,9 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
     reading = (
         "order is declared read and called catalog.reserve, which is not read-only"
     )
-    writing = "order is declared write and called catalog.clear, which is destructive"
+    writing = (
+        "order is declared write and called catalog.clear, which may be destructive"
+    )
     async with served(_asgi(Served(app))) as origin:
         monkeypatch.setenv("CATALOG_MCP_URL", f"{origin}/mcp")
         for declare, call, refusal in [

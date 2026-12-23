@@ -329,12 +329,8 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         return stock
 
     @fn.read
-    def given(
-        item: Annotated[Item, Field(alias="order")],
-        order: Annotated[Order, Field(alias="item")],
-        square: Square,
-    ) -> str:
-        """Say what was sent, under names that callers know differently."""
+    def given(item: Item, order: Order, square: Square) -> str:
+        """Say what was sent."""
         return f"{item.model_fields_set} {order['order_id']} {square.area}"
 
     @fn.read
@@ -860,16 +856,21 @@ async def test_a_client_on_the_older_protocol_is_asked_once():
 async def test_a_test_answers_a_confirmation():
     @fn.write(confirm=lambda ctx, from_: f"Remove {from_}?")
     def remove(
-        confirmed: Confirmed[None], from_: Annotated[str, Field(alias="from")]
+        confirmed: Confirmed[None],
+        *,
+        to: Annotated[str, Field(alias="from_")] = "bin",
+        from_: Annotated[str, Field(alias="from")],
     ) -> str:
         """Remove."""
-        return from_
+        return f"{from_} to {to}"
 
     async with connect(offering(remove, fine)) as client:
         declining = client.using(elicit=decline)
         other = client.confirm("Other?")
-        assert await client.confirm("Remove a?").call(remove, from_="a") == "a"
-        assert await client.using(elicit=accept).call(remove, from_="a") == "a"
+        confirming = client.confirm("Remove a?")
+        assert await confirming.call(remove, from_="a") == "a to bin"
+        accepting = client.using(elicit=accept)
+        assert await accepting.call(remove, from_="a") == "a to bin"
         for refused, error, message in [
             (client.call(remove, from_="a"), ToolCallError, "Remove a?"),
             (declining.call(remove, from_="a"), ToolCallError, "not c"),

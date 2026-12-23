@@ -191,19 +191,24 @@ class Connected:
             if param.name not in (*tool.resolved_params, tool.context_kwarg)
         ]
         bound = inspect.Signature(sent).bind(*args, **kwargs).arguments
-        fields = tool.fn_metadata.arg_model.model_fields.items()
-        arguments = {
-            field.alias or name: TypeAdapter(field.rebuild_annotation()).dump_python(
-                bound[param.name],
+        model = tool.fn_metadata.arg_model
+        given = {
+            field: bound[param.name]
+            for param, field in zip(sent, model.model_fields, strict=True)
+            if param.name in bound
+        }
+        arguments = (
+            model.model_construct(**bound)
+            .model_copy(update=given)
+            .model_dump(
                 mode="json",
+                include=set(given),
                 by_alias=True,
                 exclude_unset=True,
                 round_trip=True,
                 warnings=False,
             )
-            for param, (name, field) in zip(sent, fields, strict=True)
-            if param.name in bound
-        }
+        )
         result = await self.call_tool(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)

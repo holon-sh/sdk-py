@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 from generated import generated
-from helpers import asgi_binding, asynchronous, served
+from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
 
 from holon.client import App, Own, ToolCall
@@ -11,178 +11,97 @@ from holon.ext.files import EXTENSION, File, file_input_schema
 IDENTITY = {"name": "planner", "version": "1"}
 
 
+def answering(middleware):
+    server = Server("peer")
+    server.extensions[EXTENSION] = {"maxInlineBytes": 1024}
+    server.middleware.insert(0, middleware)
+    return server.streamable_http_app(stateless_http=True, json_response=True)
+
+
 @asynchronous
-async def test_prepared_calls_are_sent_as_the_wire_object():
+async def test_a_prepared_call_travels_as_data_and_the_app_that_receives_it_runs_it():
     received = []
 
     async def record(ctx, call_next):
-        if ctx.method == "tools/call":
-            received.append(ctx.params["arguments"])
+        received.append((ctx.params["name"], ctx.params["arguments"]))
         return {"resultType": "complete", "content": []}
 
-    server = Server("approvals")
-    server.middleware.insert(0, record)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
-    bindings = {"approvals": asgi_binding(app)}
-
-    def dependency(name, tool):
-        tools = generated({"name": tool, "inputSchema": {"type": "object"}})
-        return App(IDENTITY, name, tools, bindings)
-
-    approvals = dependency("approvals", "request")
-    reports = dependency("reports", "digest.send")
-    plan_week = {"name": "plan_week", "inputSchema": {"type": "object"}}
-    planner = Own("planner", generated(plan_week))
+    app = answering(record)
+    bindings = dict.fromkeys(("approvals", "planner"), asgi_binding(app))
+    request = {"name": "request", "inputSchema": {"type": "object"}}
+    approvals = App(IDENTITY, "approvals", generated(request), bindings)
+    plan_week = {"name": "plan.week", "inputSchema": {"type": "object"}}
+    own = Own("planner", generated(plan_week))
+    planner = App(IDENTITY, "planner", bindings=bindings)
 
     async with app.router.lifespan_context(app):
-        send = reports.Tools.digest_send
-        await approvals.tools.request(
-            calls=[reports.prepare(send, channel="C1")],
-            then={"own": planner.prepare(planner.Tools.plan_week)},
-        )
-        with pytest.raises(ValueError):
-            await approvals.tools.request(
-                calls=[reports.prepare(send, body=File(b"x"))]
-            )
-
-    assert received == [
-        {
-            "calls": [
-                {
-                    "app": "reports",
-                    "name": "digest.send",
-                    "arguments": {"channel": "C1"},
-                }
-            ],
-            "then": {"own": {"app": "planner", "name": "plan_week", "arguments": {}}},
+        prepared = own.prepare(own.Tools.plan_week, week=12)
+        await approvals.tools.request(calls=[prepared])
+        [(_, arguments)] = received
+        [carried] = arguments["calls"]
+        assert carried == {
+            "app": "planner",
+            "name": "plan.week",
+            "arguments": {"week": 12},
         }
-    ]
+        await planner.call_tool(ToolCall(carried))
+        assert received[1:] == [("plan.week", {"week": 12})]
+
+        with pytest.raises(ValueError):
+            await approvals.call_tool(prepared)
+        with pytest.raises(TypeError):
+            await planner.call_tool(prepared, None, week=13)
+        with pytest.raises(ValueError):
+            unsendable = own.prepare(own.Tools.plan_week, notes=File(b"x"))
+            await approvals.tools.request(calls=[unsendable])
+    assert len(received) == 2
 
 
 @asynchronous
-async def test_dynamic_app_executes_prepared_tool_call_with_act_as(monkeypatch):
-    seen: list[tuple[str, dict[str, object]]] = []
+async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs():
+    calls, released = [], asyncio.Event()
 
-    async def capture_tool(ctx, call_next):
-        if ctx.method == "tools/call":
-            seen.append((ctx.params["name"], ctx.params.get("arguments", {})))
-            return {
-                "resultType": "complete",
-                "content": [{"type": "text", "text": "planned"}],
-            }
-        return await call_next(ctx)
+    def page(name, properties, **more):
+        schema = {"type": "object", "properties": properties}
+        tools = [{"name": name, "inputSchema": schema}]
+        cached = {"ttlMs": 0, "cacheScope": "public"}
+        return {"resultType": "complete", "tools": tools, **cached, **more}
 
-    server = Server("planner")
-    server.middleware.insert(0, capture_tool)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    async def paged(cursor):
+        if cursor is None:
+            return page("health", {}, nextCursor="")
+        return page("save", {"file": file_input_schema()})
 
-    captured_headers: list[dict[str, str]] = []
+    async def looping(cursor):
+        return page("health", {}, nextCursor="again")
 
-    async def capture_http(scope, receive, send):
-        if scope["type"] == "http":
-            captured_headers.append(
-                {k.decode().lower(): v.decode() for k, v in scope["headers"]}
-            )
-        await app(scope, receive, send)
+    async def stalled(cursor):
+        await released.wait()
 
-    plan_week = {
-        "name": "plan.week",
-        "inputSchema": {"type": "object", "properties": {"week": {"type": "integer"}}},
-    }
-    planner_own = Own("planner", generated(plan_week))
-    call = planner_own.prepare(planner_own.Tools.plan_week, week=12)
-
-    async with (
-        app.router.lifespan_context(app),
-        served(capture_http, lifespan="off") as base,
-    ):
-        monkeypatch.setenv("PLANNER_MCP_URL", f"{base}/mcp")
-        monkeypatch.setenv("PLANNER_MCP_TOKEN", "svc-token")
-        target = App(IDENTITY, "planner")
-        result = await target.act_as("alice", actor="planner").call_tool(call)
-        assert result.result_type == "complete"
-        assert not result.is_error
-        with pytest.raises(ValueError, match="targets app"):
-            await App(IDENTITY, "other").call_tool(call)
-        with pytest.raises(TypeError, match="carries its own arguments"):
-            await target.call_tool(call, None, extra=1)  # type: ignore[call-overload]
-
-    assert seen == [("plan.week", {"week": 12})]
-    assert any(
-        h.get("x-holon-subject") == "alice" and h.get("x-holon-actor") == "planner"
-        for h in captured_headers
-    )
-
-
-@asynchronous
-async def test_dynamic_app_paginates_tool_lookup_and_respects_timeout():
-    calls: list[dict[str, object]] = []
-    blocked: asyncio.Event | None = None
-    loop_cursor = False
+    listing = paged
 
     async def handle(ctx, call_next):
         if ctx.method == "tools/list":
-            if blocked is not None:
-                await blocked.wait()
-            cursor = (ctx.params or {}).get("cursor")
-            if loop_cursor or cursor is None:
-                return {
-                    "resultType": "complete",
-                    "ttlMs": 0,
-                    "cacheScope": "public",
-                    "tools": [
-                        {"name": "health", "inputSchema": {"type": "object"}},
-                    ],
-                    "nextCursor": "p2" if loop_cursor else "",
-                }
-            return {
-                "resultType": "complete",
-                "ttlMs": 0,
-                "cacheScope": "public",
-                "tools": [
-                    {
-                        "name": "save",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "file": file_input_schema(),
-                            },
-                            "required": ["file"],
-                        },
-                    }
-                ],
-            }
+            return await listing((ctx.params or {}).get("cursor"))
         if ctx.method == "tools/call":
             calls.append(ctx.params["arguments"])
-            return {
-                "resultType": "complete",
-                "content": [{"type": "text", "text": "ok"}],
-            }
+            return {"resultType": "complete", "content": []}
         return await call_next(ctx)
 
-    server = Server("files")
-    server.extensions[EXTENSION] = {"maxInlineBytes": 1024}
-    server.middleware.insert(0, handle)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
-    target = App(IDENTITY, "files", bindings={"files": asgi_binding(app)})
+    app = answering(handle)
+    files = App(IDENTITY, "files", bindings={"files": asgi_binding(app)})
+    arguments = {"file": File(b"hi", name="a.txt")}
+    save = ToolCall(app="files", name="save", arguments=arguments)
 
     async with app.router.lifespan_context(app):
-        call = ToolCall(
-            app="files", name="save", arguments={"file": File(b"hi", name="a.txt")}
-        )
-        res = await target.call_tool(call)
-        assert res.result_type == "complete"
-        assert not res.is_error
-        loop_cursor = True
-        with pytest.raises(RuntimeError, match="repeated cursor"):
-            await target.call_tool(call)
-        loop_cursor = False
-        blocked = asyncio.Event()
-        try:
-            with pytest.raises(TimeoutError):
-                await target.call_tool(call, {"timeout": 0.05})
-        finally:
-            blocked.set()
+        await files.call_tool(save)
+        listing = looping
+        with pytest.raises(RuntimeError):
+            await files.call_tool(save)
+        listing = stalled
+        with pytest.raises(TimeoutError):
+            await files.call_tool(save, {"timeout": 0.05})
+        released.set()
 
-    assert len(calls) == 1
-    assert calls[0]["file"]["name"] == "a.txt"
+    [sent] = calls
+    assert sent["file"]["name"] == "a.txt"

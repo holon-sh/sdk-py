@@ -163,28 +163,25 @@ def _asgi(app: App) -> ASGIApp:
         if not _MCP.fullmatch(scope.get("raw_path") or scope["path"].encode()):
             await _page(app.frontend, scope)(scope, receive, send)
             return
-        read = _admit(headers) if platform else ("", None, None)
-        if read is None:
+        try:
+            token, admitted, expires_at = (
+                _admit(headers) if platform else ("", None, None)
+            )
+        except ValueError:
             await _MALFORMED(scope, receive, send)
             return
-        token, admitted, expires_at = read
-        if admitted is not None and admitted.subject:
-            authenticated = True
-            scope["user"] = AuthenticatedUser(admitted)
-            scope["auth"] = AuthCredentials(admitted.scopes)
+        user = AuthenticatedUser(admitted) if admitted is not None else None
+        if user is not None and user.access_token.subject:
+            scope["user"], scope["auth"] = user, AuthCredentials(user.scopes)
         else:
-            authenticated = False
-            scope["user"] = UnauthenticatedUser()
-            scope["auth"] = AuthCredentials()
+            scope["user"], scope["auth"] = UnauthenticatedUser(), AuthCredentials()
         request = _Request(
             token,
-            authenticated=authenticated,
+            authenticated=scope["user"].is_authenticated,
             expires_at=expires_at,
         )
         current = _request.set(request)
-        auth_token = auth_context_var.set(
-            AuthenticatedUser(admitted) if admitted is not None else None
-        )
+        auth_token = auth_context_var.set(user)
         active = tracing.attach(propagate.extract(Headers(scope=scope)))
         try:
             await mcp(scope, receive, send)
@@ -208,62 +205,52 @@ class _Principal(BaseModel, strict=True):
 
 class _Claims(BaseModel, strict=True):
     principal: _Principal | None = None
-    exp: int | float | None = None
+    exp: float | None = None
 
 
 def _admit(
     headers: list[tuple[bytes, bytes]],
-) -> tuple[str, AccessToken | None, float | None] | None:
-    """The request's context and who it comes from, or None when the waypoint's headers are malformed."""
+) -> tuple[str, AccessToken | None, float | None]:
+    """The request's context, who it comes from, and when the context expires.
+
+    Raises:
+        ValueError: The waypoint's headers are malformed.
+    """
     contexts = [value for name, value in headers if name == b"x-holon-context"]
     callers = [value for name, value in headers if name == b"x-holon-caller"]
     if len(contexts) > 1 or len(callers) > 1:
-        return None
-    token, principal, caller, expires_at = "", None, None, None
+        raise ValueError("repeated header")
+    token, claims, extra = "", _Claims(), dict[str, Any]()
     if contexts:
         token = contexts[0].decode("latin-1")
         if (form := _CONTEXT.fullmatch(token)) is None:
-            return None
+            raise ValueError("malformed context")
         payload = form[1] + "=" * (-len(form[1]) % 4)
-        try:
-            claims = _Claims.model_validate_json(base64.urlsafe_b64decode(payload))
-        except ValueError:
-            return None
-        principal = claims.principal
-        if claims.exp is not None:
-            expires_at = float(claims.exp)
-    if callers and (caller := _CALLER.fullmatch(callers[0].decode("latin-1"))) is None:
-        return None
-    if principal is None and caller is None:
-        return token, None, expires_at
-    extra: dict[str, Any] = {}
-    if caller is not None:
+        claims = _Claims.model_validate_json(base64.urlsafe_b64decode(payload))
+    client_id = ""
+    if callers:
+        if (caller := _CALLER.fullmatch(callers[0].decode("latin-1"))) is None:
+            raise ValueError("malformed caller")
+        client_id = caller[0]
         extra["caller"] = {"app": caller[2], "session": caller[1]}
-    if principal is not None:
+    if (principal := claims.principal) is not None:
+        client_id = principal.client_id or ""
         extra |= {"iss": principal.iss, "sub": principal.sub}
         if principal.claims is not None:
             extra["claims"] = principal.claims
         if principal.act is not None:
             extra["act"] = principal.act
+    if not extra:
+        return token, None, claims.exp
     scope = (principal.scope if principal else None) or ""
-    if principal is not None:
-        client_id = principal.client_id or ""
-        subject: str | None = principal.sub
-    else:
-        assert caller is not None
-        client_id = f"{caller[1]}/{caller[2]}"
-        subject = None
-    return (
-        token,
-        AccessToken(
-            token="",
-            client_id=client_id,
-            scopes=[each for each in scope.split(" ") if each],
-            subject=subject,
-            claims=extra,
-        ),
-        expires_at,
+    admitted = AccessToken(
+        token="",
+        client_id=client_id,
+        scopes=[each for each in scope.split(" ") if each],
+        subject=principal.sub if principal else None,
+        claims=extra,
     )
+    return token, admitted, claims.exp
 
 
 def _prefers_markdown(accept: str) -> bool:

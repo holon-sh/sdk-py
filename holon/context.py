@@ -11,6 +11,40 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 
 _SESSION_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _APP_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?")
+_RESERVED_APPS = frozenset(
+    {
+        "api",
+        "default",
+        "auth",
+        "connections",
+        "mcp",
+        "v2",
+        "registry",
+        ".well-known",
+        "me",
+        "upload-grants",
+        "values",
+        "config",
+        "sessions",
+        "platform",
+        "egress",
+        "identity",
+        "mcpb",
+        "v0.1",
+        "llms.txt",
+    }
+)
+_RESERVED_SESSIONS = frozenset({"dev", "admin", "console"})
+
+
+def _valid_app_name(app: str) -> bool:
+    return bool(_APP_LABEL.fullmatch(app)) and app not in _RESERVED_APPS
+
+
+def _valid_session_name(session: str) -> bool:
+    return session == "production" or (
+        bool(_SESSION_LABEL.fullmatch(session)) and session not in _RESERVED_SESSIONS
+    )
 
 
 class AddressClaims(TypedDict, total=False):
@@ -71,9 +105,7 @@ class Caller:
     @property
     def identifier(self) -> str:
         """Deterministic lowercase identifier for this caller, at most 63 characters."""
-        if not _APP_LABEL.fullmatch(self.app) or not _SESSION_LABEL.fullmatch(
-            self.session
-        ):
+        if not _valid_app_name(self.app) or not _valid_session_name(self.session):
             raise ValueError(f"Invalid caller: {self.session!r}/{self.app!r}")
         slug = self.app.replace("-", "_")
         if self.session == "production":
@@ -95,7 +127,9 @@ def get_context() -> RequestContext:
     extra = (admitted.claims or {}) if admitted else {}
     caller: Caller | None = None
     match extra.get("caller"):
-        case {"app": str(app), "session": str(session)}:
+        case {"app": str(app), "session": str(session)} if _valid_app_name(
+            app
+        ) and _valid_session_name(session):
             caller = Caller(app, session)
     iss = extra.get("iss")
     if admitted is None or not admitted.subject or not isinstance(iss, str) or not iss:

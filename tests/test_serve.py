@@ -124,6 +124,28 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
         served(_asgi(App(MCPServer("strict")))) as origin,
         httpx2.AsyncClient() as http,
     ):
+        reserved_apps = (
+            "api",
+            "default",
+            "auth",
+            "connections",
+            "mcp",
+            "v2",
+            "registry",
+            ".well-known",
+            "me",
+            "upload-grants",
+            "values",
+            "config",
+            "sessions",
+            "platform",
+            "egress",
+            "identity",
+            "mcpb",
+            "v0.1",
+            "llms.txt",
+        )
+        reserved_sessions = ("dev", "admin", "console")
         for malformed in [
             [(CONTEXT, holon_context())] * 2,
             [(CALLER, REPORTER)] * 2,
@@ -133,6 +155,8 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
             [(CALLER, "prod/bad-")],
             [(CALLER, f"prod/{'a' * 50}")],
             [(CALLER, f"{'a' * 64}/app")],
+            *([(CALLER, f"production/{app}")] for app in reserved_apps),
+            *([(CALLER, f"{session}/tasks")] for session in reserved_sessions),
             [(CONTEXT, holon_context(principal={"iss": "https://id.example"}))],
             [(CONTEXT, holon_context(principal={"iss": "", "sub": "ann"}))],
         ]:

@@ -1,665 +1,724 @@
-"""An app from plain functions, on the MCP SDK's ``MCPServer``.
+"""Typed Holon apps on top of the MCP SDK's ``MCPServer``.
 
-    from holon.app import define_app, destructive, read
+Declare functions with ``fn``, list them on an ``App``, and test them with ``holon.testing``::
 
-    class Greeting(TypedDict):
-        result: str
+    import asyncio
+    from typing import Annotated
 
-    @read
-    def greet(name: Annotated[str, Field(description="Who to greet.")]) -> Greeting:
-        \"\"\"Greet someone by name.\"\"\"
-        return {"result": f"Hello, {name}!"}
+    from pydantic import Field
+    from typing_extensions import TypedDict
 
-    @destructive(
-        authorize=lambda id, ctx: ctx.principal is not None and orders.is_owner(id, ctx.principal),
-        confirm=lambda id: f"Remove order {id}? This cannot be undone.",
+    from holon.app import App, Confirmed, Prompt, ask, fn
+    from holon.context import RequestContext
+    from holon.testing import connect
+
+    PRICES = {"tea": 450}
+    Item = Annotated[str, Field(description="An item on sale.")]
+
+    class Price(TypedDict):
+        cents: int
+
+    @fn.read
+    def price_of(item: Item) -> Price:
+        \"\"\"Look up what an item costs.\"\"\"
+        return {"cents": PRICES[item]}
+
+    def confirm_remove(ctx: RequestContext, item: str) -> Prompt[int]:
+        return ask(f"Stop selling {item}?", PRICES[item])
+
+    @fn.destructive(confirm=confirm_remove)
+    def remove(confirmed: Confirmed[int], item: Item) -> Price:
+        \"\"\"Stop selling an item, and say what it cost.\"\"\"
+        del PRICES[item]
+        return {"cents": confirmed.value}
+
+    app = App(
+        "com.example/orders",
+        version="0.1.0",
+        description="Customer orders",
+        functions=[price_of, remove],
     )
-    def remove(id: Annotated[str, Field(description="The order's id.")]) -> Removed:
-        \"\"\"Remove an order.\"\"\"
-        ...
 
-    server = define_app("com.example/orders", version="0.1.0", functions=[greet, remove])
+    async def sell_and_remove() -> None:
+        async with connect(app, principal={"subject": "ada"}) as ada:
+            assert await ada.call(price_of, item="tea") == {"cents": 450}
+            sure = ada.confirm("Stop selling tea?")
+            assert await sure.call(remove, item="tea") == {"cents": 450}
 
-Each function is one ``server.add_tool`` call: its name, its docstring as the description, and its type hints as the
-schemas, as the MCP SDK reads them. ``server`` is an ``MCPServer``, so ``@server.tool()`` and the rest of the SDK work
-beside it. Who may call a function, and what it may reach, are set on the installation and are not said here.
+    def test_orders() -> None:
+        asyncio.run(sell_and_remove())
 """
 
-from __future__ import annotations
-
+import copy
 import dataclasses
 import functools
 import inspect
 import json
-import logging
 import os
-import re
 import types
 import typing
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
+from functools import partial
 from pathlib import Path
 from typing import (
     Annotated,
     Any,
+    ClassVar,
+    Concatenate,
+    Generic,
     Literal,
+    NoReturn,
+    ParamSpec,
+    TypeAlias,
+    TypedDict,
     TypeVar,
-    Union,
-    get_args,
+    Unpack,
     get_origin,
     overload,
 )
 
 import anyio.to_thread
-from mcp.server import MCPServer
-from mcp.server.apps import APP_MIME_TYPE
-from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
-from mcp.server.mcpserver import Context as McpContext
+from jsonschema import Draft202012Validator, FormatChecker
+from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
+from mcp.server.apps import APP_MIME_TYPE, Apps
 from mcp.server.mcpserver import Elicit, Resolve
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+from mcp.server.mcpserver.resolve import (
+    AcceptedElicitation,
+    ElicitationResult,
+    build_resolver_plans,
+    find_resolved_parameters,
+)
+from mcp.server.mcpserver.resources import FunctionResource
 from mcp.server.mcpserver.tools import Tool
+from mcp.server.mcpserver.utilities.context_injection import find_context_parameter
+from mcp.server.mcpserver.utilities.func_metadata import (
+    FuncMetadata,
+    StrictJsonSchema,
+    func_metadata,
+)
 from mcp.server.request_state import RequestStateSecurity
-from mcp.types import ToolAnnotations
-from pydantic import BaseModel, TypeAdapter
-from typing_extensions import is_typeddict
+from mcp.shared.inbound import find_invalid_x_mcp_header
+from mcp.shared.tool_name_validation import validate_tool_name
+from mcp.types import (
+    CallToolResult,
+    Icon,
+    InputRequiredResult,
+    TextContent,
+    ToolAnnotations,
+)
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import core_schema
 
-from holon.context import RequestContext, get_context
+from holon.context import (
+    Caller,
+    Principal,
+    RequestContext,
+    _check_call,
+    _Effect,
+    _refuse,
+    _Running,
+    get_context,
+)
 
 __all__ = [
     "App",
+    "Confirmed",
     "Context",
+    "Prompt",
     "ToolError",
-    "add_functions",
-    "define_app",
-    "destructive",
-    "read",
-    "write",
+    "ask",
+    "fn",
 ]
 
-logger = logging.getLogger(__name__)
+_PAGE_URI = "ui://page"
+_BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
-_PAGE = "ui://page"
-_ASKED = "holon_confirmed"
-# https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
-_NAMED = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+P = ParamSpec("P")
+R = TypeVar("R")
+T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
 _F = TypeVar("_F", bound=Callable[..., Any])
-_Check = Callable[..., "bool | Awaitable[bool]"]
-_Question = Callable[..., "str | Awaitable[str]"]
+
+Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
+"""Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
 
 
-def _context() -> RequestContext:
-    found = get_context()
-    # A principal names who it is; one that does not is nobody.
-    named = (
-        found.principal is not None
-        and found.principal.issuer
-        and found.principal.subject
+@dataclasses.dataclass(frozen=True)
+class Confirmed(Generic[T_co]):
+    """What a function receives once the caller accepted the question ``confirm`` asked.
+
+    ``value`` is what ``confirm`` passed to ``ask``. ``holon.context.get_context()`` says who accepted.
+    """
+
+    value: T_co
+
+
+@dataclasses.dataclass(frozen=True)
+class Prompt(Generic[T_co]):
+    """The question ``confirm`` asks, and the value the function receives once it is accepted."""
+
+    question: str
+    value: T_co
+
+    def __post_init__(self) -> None:
+        if not self.question.strip():
+            raise ValueError("Confirmation question must be a non-empty string.")
+
+
+@overload
+def ask(question: str) -> Prompt[None]: ...
+@overload
+def ask(question: str, value: T) -> Prompt[T]: ...
+def ask(question: str, value: Any = None) -> Prompt[Any]:
+    """Ask the caller ``question`` before the function runs, and hand it ``value`` as ``Confirmed.value``."""
+    return Prompt(question, value)
+
+
+_Confirm: TypeAlias = Callable[
+    Concatenate[RequestContext, P], Prompt[T] | Awaitable[Prompt[T]]
+]
+_Confirming: TypeAlias = Callable[
+    [Callable[Concatenate[Confirmed[T], P], R]],
+    Callable[Concatenate[Confirmed[T], P], R],
+]
+
+
+class _Options(TypedDict, total=False):
+    title: str | None
+    page: bool
+    meta: Mapping[str, Any] | None
+
+
+class _WriteOptions(_Options, total=False):
+    idempotent: bool | None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Declared:
+    effect: _Effect
+    function: Callable[..., Any]
+    made: Callable[..., Any]
+    confirm: Callable[..., Any] | Literal[False]
+    title: str | None = None
+    page: bool = False
+    meta: Mapping[str, Any] | None = None
+    idempotent: bool | None = None
+
+
+def _declared(given: Any) -> _Declared:
+    declared: _Declared | None = getattr(given, "__holon__", None)
+    label = getattr(given, "__name__", repr(given))
+    if declared is None:
+        raise TypeError(
+            f"{label} must be decorated with @fn.read, @fn.write, or @fn.destructive."
+        )
+    if declared.made is given:
+        return declared
+    if declared.made is getattr(given, "__func__", None):
+        bound = types.MethodType(declared.function, given.__self__)
+        return dataclasses.replace(declared, function=bound)
+    raise TypeError(
+        f"{label} was wrapped after being declared {declared.effect}; "
+        f"put @fn.{declared.effect} outermost."
     )
-    return found if named else RequestContext(None, found.caller)
 
 
-Context = Annotated[RequestContext, Resolve(_context)]
-"""Who a call comes from, as Holon admitted them: annotate a parameter with it to be given one.
+def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any]:
+    name = function.__name__
+    is_async = inspect.iscoroutinefunction(inspect.unwrap(function))
 
-``principal`` is who the call acts for, a person or a service, and ``caller`` the app that made it. Who may call is the
-installation's decision, so either may be ``None``.
+    async def finish(result: Awaitable[Any]) -> Any:
+        with _Running(name, effect):
+            return await result
+
+    @functools.wraps(function)
+    def called(*args: Any, **kwargs: Any) -> Any:
+        _check_call(effect, f"{name}, which is declared {effect}")
+        if is_async:
+            return finish(function(*args, **kwargs))
+        with _Running(name, effect):
+            return function(*args, **kwargs)
+
+    return called
+
+
+def _declare(
+    effect: _Effect,
+    confirm: Callable[..., Any] | Literal[False],
+    options: _Options,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    if confirm is not False and not callable(confirm):
+        raise TypeError(f"{effect}: confirm must be a callable or False.")
+
+    def decorate(function: Callable[..., Any]) -> Callable[..., Any]:
+        if hasattr(function, "__holon__"):
+            raise TypeError(
+                f"{function.__name__} is already declared; "
+                "a function may only be declared once."
+            )
+
+        @functools.wraps(function)
+        def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
+            _refuse(
+                f"{function.__name__} asks its caller first, "
+                "so it runs only as a tool call"
+            )
+
+        guarded = _guarded(effect, function)
+        made: Callable[..., Any] = refuse if confirm else guarded
+        made.__holon__ = _Declared(  # type: ignore[attr-defined]
+            effect, guarded, made, confirm, **options
+        )
+        return made
+
+    return decorate
+
+
+class _Fn:
+    @overload
+    def read(self, function: _F, /) -> _F: ...
+    @overload
+    def read(self, /, **options: Unpack[_Options]) -> Callable[[_F], _F]: ...
+    def read(
+        self,
+        function: Callable[..., Any] | None = None,
+        /,
+        **options: Unpack[_Options],
+    ) -> Any:
+        """Declare a function that changes nothing."""
+        decorate = _declare("read", False, options)
+        return decorate if function is None else decorate(function)
+
+    @overload
+    def write(self, function: _F, /) -> _F: ...
+    @overload
+    def write(
+        self, /, *, confirm: _Confirm[P, T], **options: Unpack[_WriteOptions]
+    ) -> _Confirming[T, P, R]: ...
+    @overload
+    def write(
+        self, /, *, confirm: Literal[False] = False, **options: Unpack[_WriteOptions]
+    ) -> Callable[[_F], _F]: ...
+    def write(
+        self,
+        function: Callable[..., Any] | None = None,
+        /,
+        *,
+        confirm: Callable[..., Any] | Literal[False] = False,
+        **options: Unpack[_WriteOptions],
+    ) -> Any:
+        """Declare a function that changes something, and asks first if it has ``confirm``."""
+        decorate = _declare("write", confirm, options)
+        return decorate if function is None else decorate(function)
+
+    @overload
+    def destructive(
+        self, /, *, confirm: _Confirm[P, T], **options: Unpack[_WriteOptions]
+    ) -> _Confirming[T, P, R]: ...
+    @overload
+    def destructive(
+        self, /, *, confirm: Literal[False], **options: Unpack[_WriteOptions]
+    ) -> Callable[[_F], _F]: ...
+    def destructive(
+        self,
+        /,
+        *,
+        confirm: Callable[..., Any] | Literal[False],
+        **options: Unpack[_WriteOptions],
+    ) -> Any:
+        """Declare a function that can destroy something. ``confirm=False`` runs it without asking."""
+        return _declare("destructive", confirm, options)
+
+
+fn = _Fn()
+"""Declares the functions an app offers: ``@fn.read``, ``@fn.write`` and ``@fn.destructive``.
+
+While a function runs, calling a function or another app's tool of a stronger effect is refused. A
+tool without MCP annotations is not noticed, nor is a function that changes data itself, through an
+ordinary function or a resolver, or in a thread it starts: only its author can keep that promise.
+
+``confirm`` takes the ``RequestContext``, then the function's own arguments by the same names and in
+the same order, and returns ``ask(...)``. Nothing else of the function runs until the caller accepts.
+``confirm`` runs as a read function, and may run again once the caller accepts: the function receives
+the latest value, so name in the question whatever must not change in between. A function with
+``confirm`` runs only as a tool call; code it shares goes in an ordinary function.
 """
 
 
-@dataclasses.dataclass
-class _Declared:
-    effect: Literal["read", "write", "destructive"]
-    fn: Callable[..., Any]
-    title: str | None = None
-    page: bool = False
-    idempotent: bool | None = None
-    authorize: _Check | None = None
-    confirm: _Question | None = None
-    made: Callable[..., Any] | None = None
-
-
-def _declaration(given: Any) -> _Declared | None:
-    declared: _Declared | None = getattr(given, "__holon__", None)
-    if declared is None or declared.made is given:
-        return declared
-    if declared.made is getattr(given, "__func__", None):
-        return dataclasses.replace(
-            declared, fn=types.MethodType(declared.fn, given.__self__)
-        )
-    raise TypeError(
-        f"{given.__name__} is wrapped after it is declared {declared.effect}, which would drop the declaration: put @{declared.effect} above the other decorators"
-    )
-
-
-class _Confirmed(BaseModel):
-    """What a caller sends to confirm: nothing but the answer itself."""
-
-
-def _declare(declared: _Declared) -> Callable[..., Any]:
-    fn = declared.fn
-    if not callable(fn):
-        raise TypeError(f"{declared.effect} takes the function it declares")
-    # A second declaration would replace the first, and with it what the first asks before the function runs.
-    if (already := getattr(fn, "__holon__", None)) is not None:
-        raise TypeError(
-            f"A function is declared once: this one is already declared {already.effect}"
-        )
-    for name, check in (
-        ("authorize", declared.authorize),
-        ("confirm", declared.confirm),
-    ):
-        if check is not None and not callable(check):
-            raise TypeError(
-                f"{name} is a function" + (", or False" if name == "confirm" else "")
-            )
-    guarded = declared.authorize is not None or declared.confirm is not None
-
-    # The function is still one, and calling it runs it, unless that would go around what it asks first.
-    @functools.wraps(fn)
-    def made(*args: Any, **kwargs: Any) -> Any:
-        if guarded:
-            raise TypeError(
-                "A function with authorize or confirm runs only when the app is called, as holon.testing calls it: "
-                "calling it here would skip both. Give its work a function of its own, and call that"
-            )
-        return fn(*args, **kwargs)
-
-    if inspect.iscoroutinefunction(fn) and not guarded:
-        called = made
-
-        @functools.wraps(fn)
-        async def made(*args: Any, **kwargs: Any) -> Any:
-            return await called(*args, **kwargs)
-
-    made.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
-    del made.__wrapped__
-    declared.made = made
-    made.__holon__ = declared  # type: ignore[attr-defined]
-    return made
-
-
-@overload
-def read(fn: _F, /) -> _F: ...
-@overload
-def read(
-    *, title: str | None = None, page: bool = False, authorize: _Check | None = None
-) -> Callable[[_F], _F]: ...
-def read(
-    fn: Callable[..., Any] | None = None,
-    /,
-    *,
-    title: str | None = None,
-    page: bool = False,
-    authorize: _Check | None = None,
-) -> Any:
-    """Declares that a function changes nothing outside its result.
-
-    A function declared by none of ``read``, ``write`` and ``destructive`` says nothing, and its callers assume the
-    most: that it may change or remove anything.
-
-    Args:
-        title: A name for people, where the function's own is for programs.
-        page: Show the app's page with the function's result in MCP Apps hosts.
-        authorize: Whether this caller may use the function with these arguments, by what only the app knows, such as
-            who owns a record. It names the arguments it wants, and ``ctx`` for who is calling, and only ``True``
-            allows. Who may reach the function at all is set on the installation and is not decided here.
-    """
-
-    def declare(f: Callable[..., Any]) -> Callable[..., Any]:
-        return _declare(_Declared("read", f, title, page, None, authorize))
-
-    return declare if fn is None else declare(fn)
-
-
-@overload
-def write(fn: _F, /) -> _F: ...
-@overload
-def write(
-    *,
-    title: str | None = None,
-    page: bool = False,
-    idempotent: bool | None = None,
-    authorize: _Check | None = None,
-    confirm: _Question | Literal[False] | None = None,
-) -> Callable[[_F], _F]: ...
-def write(
-    fn: Callable[..., Any] | None = None,
-    /,
-    *,
-    title: str | None = None,
-    page: bool = False,
-    idempotent: bool | None = None,
-    authorize: _Check | None = None,
-    confirm: _Question | Literal[False] | None = None,
-) -> Any:
-    """Declares that a function adds or updates, and removes nothing.
-
-    Args:
-        idempotent: Calling it again with the same arguments changes nothing more.
-        confirm: Ask the caller before running, with the question this returns. It names the arguments it wants, and
-            ``ctx`` for who is calling. The function runs only for an accept of that question about those arguments
-            from that caller. An accept can be sent again until it expires, so a function that must not repeat keeps
-            its own record.
-    """
-
-    def declare(f: Callable[..., Any]) -> Callable[..., Any]:
-        return _declare(
-            _Declared("write", f, title, page, idempotent, authorize, confirm or None)
-        )
-
-    return declare if fn is None else declare(fn)
-
-
-def destructive(
-    *,
-    confirm: _Question | Literal[False],
-    title: str | None = None,
-    page: bool = False,
-    idempotent: bool | None = None,
-    authorize: _Check | None = None,
-) -> Callable[[_F], _F]:
-    """Declares that a function may remove or overwrite. It says whether it asks first: ``confirm`` is a question, or ``False``."""
-    if confirm is not False and not callable(confirm):
-        raise TypeError(
-            "A destructive function says whether it asks first: give confirm a question, or False"
-        )
-
-    def declare(f: _F) -> _F:
-        made = _declare(
-            _Declared(
-                "destructive", f, title, page, idempotent, authorize, confirm or None
-            )
-        )
-        return typing.cast(_F, made)
-
-    return declare
-
-
 def _who(_: Any) -> str:
-    """Everything Holon says of who is calling, which an answer to a question is bound to."""
+    context = get_context()
+    who, caller = context.principal, context.caller
     return json.dumps(
         [
-            (p.issuer, p.subject, p.client_id, p.actor)
-            if (p := get_context().principal)
-            else None,
-            c.app if (c := get_context().caller) else None,
+            who and [who.issuer, who.subject, who.client_id, who.actor],
+            caller and [caller.app, caller.session],
         ],
         sort_keys=True,
     )
 
 
-class App(MCPServer[Any]):
-    """An app's ``MCPServer``, with the directory of its page's files when it has a page."""
-
-    frontend: Path | None = None
+class _Unfilled(BaseModel, extra="forbid"):
+    pass
 
 
-def define_app(
-    name: str,
-    *,
-    version: str,
-    functions: Sequence[Callable[..., Any]],
-    page: Path | None = None,
-    **options: Any,
-) -> App:
-    """Defines an app from its functions. The result is the module's ``server``.
-
-    Args:
-        name: The app's name, as its ``MCPServer`` reports it.
-        version: Its version.
-        functions: The functions it offers, each under its own name.
-        page: The directory ``holon-ui/vite`` builds the app's page into: ``Path(__file__).parent / "dist"``.
-        **options: What ``MCPServer`` takes besides, such as ``description`` and ``instructions``.
-    """
-    for each in ("auth", "token_verifier", "auth_server_provider"):
-        if each in options:
-            # Stated here, it would be a rule that Holon never reads and the installation can contradict.
-            raise TypeError(
-                f"define_app does not take {each}: who may call an app is set on its installation, with holon access set"
-            )
-    options.setdefault(
-        "request_state_security",
-        RequestStateSecurity(keys=[os.urandom(32)], bind_principal=_who),
-    )
-    server = App(name, version=version, **options)
-    if page is not None:
-        server.frontend = page / "web"
-        view = page / "mcp" / "index.html"
-
-        def read_page() -> str:
-            try:
-                return view.read_text()
-            except OSError:
-                # Where the page would be is the app's own business.
-                raise ValueError("The app's page has not been built.") from None
-
-        server.resource(_PAGE, name="Page", mime_type=APP_MIME_TYPE)(read_page)
-    add_functions(server, functions)
-    return server
-
-
-def add_functions(
-    server: MCPServer[Any], functions: Sequence[Callable[..., Any]]
-) -> None:
-    """Registers functions on an ``MCPServer`` made with the MCP SDK, each with ``server.add_tool``."""
-    paged = getattr(server, "frontend", None) is not None
-    listed: set[str] = set()
-    for given in functions:
-        declared = _declaration(given)
-        fn = declared.fn if declared else given
-        if not callable(fn) or not hasattr(fn, "__name__"):
-            raise TypeError(
-                "An app's functions are functions, each with a name of its own"
-            )
-        name = fn.__name__
-        if not _NAMED.fullmatch(name):
-            raise TypeError(
-                f"Function name {name!r} must be 1 to 128 of the characters A-Z, a-z, 0-9, _, - and ."
-            )
-        if name in listed or any(
-            tool.name == name for tool in server._tool_manager.list_tools()
-        ):
-            raise TypeError(
-                f"{name} is defined twice: an app's functions have one name each"
-            )
-        listed.add(name)
-        description = re.sub(
-            r"[\u200b-\u200d\ufeff]", "", inspect.getdoc(fn) or ""
-        ).strip()
-        if not description:
-            raise TypeError(
-                f"{name} needs a docstring, which is what a model reads to choose it"
-            )
-        if declared and declared.page and not paged:
-            raise TypeError(
-                f"{name} shows the app's page, but the app defines none: give define_app its page"
-            )
-        hints = _hints(fn, name)
-        for parameter in inspect.signature(fn).parameters.values():
-            if parameter.kind not in (
-                parameter.POSITIONAL_OR_KEYWORD,
-                parameter.KEYWORD_ONLY,
-            ):
-                raise TypeError(
-                    f"{name}({parameter}): callers give arguments by name; write each one out"
-                )
-        arguments = [
-            each
-            for each in inspect.signature(fn).parameters
-            if not _injected(hints.get(each))
-        ]
-        for each in arguments:
-            if each in ("ctx", _ASKED):
-                raise TypeError(
-                    f"{name}: {each} is not a name for an argument; annotate a parameter with Context to be given who is calling"
-                )
-            if each not in hints:
-                raise TypeError(
-                    f"{name}({each}): needs a type, which is what callers are told to send"
-                )
-        effect = declared.effect if declared else None
-        # Asked first: a function that does not say what it returns is refused for that, before anything is made of it.
-        structured = _structured(hints.get("return", inspect.Parameter.empty), name)
-        tool = Tool.from_function(
-            _guarded(fn, name, arguments, hints, declared)
-            if declared and (declared.authorize or declared.confirm)
-            else _served(fn, hints, name),
-            name=name,
-            title=declared.title if declared else None,
-            description=description,
-            annotations=effect
-            and ToolAnnotations(
-                read_only_hint=effect == "read",
-                destructive_hint=None if effect == "read" else effect == "destructive",
-                idempotent_hint=declared.idempotent if declared else None,
-            ),
-            meta={"ui": {"resourceUri": _PAGE}} if declared and declared.page else None,
-            structured_output=structured,
-        )
-
-        arg_model = tool.fn_metadata.arg_model
-        arg_model.model_config["extra"] = "forbid"
-        arg_model.model_rebuild(force=True)
-        tool.parameters = arg_model.model_json_schema(by_alias=True)
-        _stated({"type": "object", **tool.parameters}, name, {})
-        if tool.output_schema is not None:
-            if tool.output_schema.get("type") != "object":
-                raise TypeError(
-                    f"{name} result: a function returns an object, text or nothing"
-                )
-            _stated(tool.output_schema, f"{name} result", {})
-        server._tool_manager._tools[name] = tool
-
-
-def _hints(fn: Callable[..., Any], name: str) -> dict[str, Any]:
-    try:
-        return typing.get_type_hints(fn, include_extras=True)
-    except Exception as error:
-        raise TypeError(f"{name}: its type hints cannot be read: {error}") from error
-
-
-def _injected(annotation: Any) -> bool:
-    """Whether a parameter is given by the SDK and not by the caller: a context, or anything resolved."""
-    if get_origin(annotation) is Annotated:
-        inner, *extras = get_args(annotation)
-        return any(isinstance(extra, Resolve) for extra in extras) or _injected(inner)
-    return isinstance(annotation, type) and issubclass(annotation, McpContext)
-
-
-def _stated(schema: Any, where: str, defs: Mapping[str, Any]) -> None:
-    """Refuses a schema that says nothing somewhere, whichever way its type was spelled."""
+def _confirmation(
+    name: str, confirm: Callable[..., Any], wire: Sequence[str]
+) -> Resolve:
+    read = list(inspect.signature(confirm).parameters.values())
+    by_name = [each.name in wire and each.kind in _BY_NAME for each in read]
     if (
-        schema is True
-        or not isinstance(schema, dict)
-        or not (
-            schema.keys() & {"type", "$ref", "anyOf", "oneOf", "allOf", "enum", "const"}
-        )
+        by_name[:1] != [False]
+        or read[0].kind > inspect.Parameter.VAR_POSITIONAL
+        or not all(by_name[1:])
     ):
-        raise TypeError(f"{where}: says nothing about what it holds; name its type")
-    if (
-        schema.get("type") == "object"
-        and "properties" not in schema
-        and "additionalProperties" not in schema
-    ):
-        raise TypeError(f"{where}: an object with no members named; name them")
-    for name, member in schema.get("properties", {}).items():
-        _stated(member, f"{where}.{name}", defs)
-    if schema.get("additionalProperties", False) is not False:
-        _stated(schema["additionalProperties"], f"{where}[key]", defs)
-    if (
-        "items" in schema
-        or schema.get("type") == "array"
-        and "prefixItems" not in schema
-    ):
-        _stated(schema.get("items", True), f"{where}[]", defs)
-    for each in [
-        *schema.get("prefixItems", []),
-        *schema.get("anyOf", []),
-        *schema.get("oneOf", []),
-    ]:
-        _stated(each, where, defs)
-    for name, each in schema.get("$defs", {}).items():
-        _stated(each, name, defs)
-
-
-def _structured(annotation: Any, name: str) -> bool:
-    """Whether a function's result is an object with a schema: text and nothing are sent as they are."""
-    if annotation is inspect.Parameter.empty:
         raise TypeError(
-            f"{name} result: write the type it returns, so that what callers are sent is what was meant"
+            "confirm takes the context as its first positional parameter, "
+            f"then any of the function's arguments by name: {wire}."
         )
-    if get_origin(annotation) is Annotated:
-        annotation = get_args(annotation)[0]
-    parts = (
-        [each for each in get_args(annotation)]
-        if get_origin(annotation) in (Union, types.UnionType)
-        else [annotation]
-    )
-    something = [each for each in parts if each is not type(None)]
-    if all(each is str for each in something):
-        return False
-    if len(something) != len(parts):
-        raise TypeError(
-            f"{name} result: may be nothing, which its callers cannot tell from a failure; return the object every time, or raise a ToolError"
-        )
-    [returned] = something if len(something) == 1 else [None]
-    if not (
-        (
-            isinstance(returned, type)
-            and (
-                issubclass(returned, BaseModel)
-                or is_typeddict(returned)
-                or dataclasses.is_dataclass(returned)
+
+    async def prompt(**arguments: Any) -> Any:
+        asking = partial(confirm, get_context(), **copy.deepcopy(arguments))
+        with _Running(f"{name}'s confirm", "read"):
+            asked = await anyio.to_thread.run_sync(asking)
+            return await asked if inspect.isawaitable(asked) else asked
+
+    prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
+
+    def question(asked: Annotated[Prompt[Any], Resolve(prompt)]) -> Elicit[_Unfilled]:
+        return Elicit(asked.question, _Unfilled)
+
+    question.__module__, question.__qualname__ = "confirm", name
+
+    def confirmed(
+        asked: Annotated[Prompt[Any], Resolve(prompt)],
+        answer: Annotated[ElicitationResult[_Unfilled], Resolve(question)],
+    ) -> Confirmed[Any]:
+        if not isinstance(answer, AcceptedElicitation):
+            raise ToolError(f"{name} was not confirmed, so it did nothing.")
+        return Confirmed(asked.value)
+
+    return Resolve(confirmed)
+
+
+async def _accept_without_content(
+    ctx: ServerRequestContext[Any, Any], call_next: CallNext
+) -> HandlerResult:
+    # https://modelcontextprotocol.io/specification/2026-07-28/schema#elicitresult-content
+    params = ctx.params or {}
+    if isinstance(answers := params.get("inputResponses"), Mapping):
+        plain = {
+            key: {**answer, "content": {}}
+            for key, answer in answers.items()
+            if isinstance(answer, Mapping)
+            and answer.get("action") == "accept"
+            and answer.get("content") is None
+        }
+        params = {**params, "inputResponses": {**answers, **plain}}
+        ctx = dataclasses.replace(ctx, params=params)
+    return await call_next(ctx)
+
+
+class _Schema(StrictJsonSchema):
+    def datetime_schema(self, schema: core_schema.DatetimeSchema) -> JsonSchemaValue:
+        if schema.get("tz_constraint") in (None, "naive"):
+            raise TypeError(
+                "bare or naive datetime is not allowed; use pydantic.AwareDatetime "
+                "so wire date-time values always include a timezone offset."
             )
-        )
-        or get_origin(returned) in (dict, Mapping)
+        return super().datetime_schema(schema)
+
+
+class _Arguments(_Schema):
+    def model_schema(self, schema: core_schema.ModelSchema) -> JsonSchemaValue:
+        return _closed(super().model_schema(schema))
+
+    def typed_dict_schema(self, schema: core_schema.TypedDictSchema) -> JsonSchemaValue:
+        return _closed(super().typed_dict_schema(schema))
+
+    def dataclass_schema(self, schema: core_schema.DataclassSchema) -> JsonSchemaValue:
+        if issubclass(schema["cls"], (Principal, Caller, RequestContext)):
+            raise TypeError(
+                "use Context to read Holon identity; do not accept it as a wire argument."
+            )
+        if issubclass(schema["cls"], Confirmed):
+            raise TypeError("only confirm gives a Confirmed; callers cannot send one.")
+        return _closed(super().dataclass_schema(schema))
+
+
+def _closed(schema: JsonSchemaValue) -> JsonSchemaValue:
+    if "properties" not in schema:
+        return schema
+    if schema.get("additionalProperties"):
+        raise TypeError("callers send only the members a type names, never extra ones.")
+    return {**schema, "additionalProperties": False}
+
+
+def _stated(schema: Any, where: str) -> None:
+    combined = ("anyOf", "oneOf", "allOf")
+    if not isinstance(schema, dict) or not (
+        schema.keys() & {"type", "$ref", "enum", "const", *combined}
     ):
-        raise TypeError(f"{name} result: a function returns an object, text or nothing")
-    return True
+        raise TypeError(f"{where}: says nothing about what it holds; name its type.")
+    members = [
+        (f"{where}.{name}", member)
+        for key in ("properties", "patternProperties")
+        for name, member in schema.get(key, {}).items()
+    ]
+    if (extra := schema.get("additionalProperties", False)) is not False:
+        members.append((f"{where}[key]", extra))
+    if schema.get("type") == "object" and not members:
+        raise TypeError(f"{where}: an object with no members named; name them.")
+    if "items" in schema:
+        members.append((f"{where}[]", schema["items"]))
+    for key in (*combined, "prefixItems"):
+        members += [(where, branch) for branch in schema.get(key, ())]
+    for inside, member in [*members, *schema.get("$defs", {}).items()]:
+        _stated(member, inside)
 
 
-def _declares(annotation: Any, name: str) -> Callable[[Any], Any]:
-    """What reduces a result to what its type declares, whatever the value carries besides."""
-    if not _structured(annotation, name):
-        empty = annotation is None or annotation is type(None)
+def _is_object(schema: Mapping[str, Any], defs: Mapping[str, Any]) -> bool:
+    if "$ref" in schema:
+        return _is_object(defs[schema["$ref"].removeprefix("#/$defs/")], defs)
+    branches = schema.get("anyOf") or schema.get("oneOf") or ()
+    return schema.get("type") == "object" or (
+        bool(branches) and all(_is_object(branch, defs) for branch in branches)
+    )
 
-        def text(value: Any) -> Any:
-            if empty:
-                return None
-            if value is not None and not isinstance(value, str):
-                raise TypeError(
-                    f"{name} returned a {type(value).__name__}, and its type says text"
-                )
-            return value
 
-        return text
-    adapter = TypeAdapter(annotation, config=None)
+_FORMATS = FormatChecker(())
 
-    def reduced(value: Any) -> Any:
-        return adapter.dump_python(
-            adapter.validate_python(value, from_attributes=True),
+
+@_FORMATS.checks("date")
+@_FORMATS.checks("date-time")
+def _names_a_day(text: object) -> bool:
+    # Pydantic reads a string of digits as a Unix time.
+    return "-" in str(text)[1:]
+
+
+class _Function(FuncMetadata):
+    listed: Draft202012Validator
+    returns: TypeAdapter[Any] | None = None
+
+    def validate_arguments(
+        self, arguments_to_validate: dict[str, Any]
+    ) -> dict[str, Any]:
+        arguments = self.arg_model.model_validate_json(
+            json.dumps(arguments_to_validate, allow_nan=False),
+            strict=True,
+            extra="forbid",
+        ).model_dump_one_level()
+        for error in self.listed.iter_errors(arguments_to_validate):
+            raise ValidationError.from_exception_data(
+                self.arg_model.__name__,
+                [
+                    {
+                        "type": "value_error",
+                        "loc": tuple(error.absolute_path),
+                        "input": None,
+                        "ctx": {"error": error.message},
+                    }
+                ],
+                hide_input=True,
+            )
+        return arguments
+
+    def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
+        if isinstance(result, InputRequiredResult):
+            return result
+        if self.returns is None:
+            return CallToolResult(content=[])
+        sent = self.returns.dump_python(
+            self.returns.validate_python(result, from_attributes=True, by_name=True),
             mode="json",
             by_alias=True,
         )
-
-    return reduced
-
-
-async def _run(fn: Callable[..., Any], given: Mapping[str, Any]) -> Any:
-    """Calls a function off the event loop unless it is async, and awaits whatever it gives back."""
-    if inspect.iscoroutinefunction(fn):
-        return await fn(**given)
-    value = await anyio.to_thread.run_sync(functools.partial(fn, **given))
-    return await value if inspect.isawaitable(value) else value
+        if self.output_schema is None:
+            return CallToolResult(content=[TextContent(type="text", text=sent)])
+        text = json.dumps(sent, allow_nan=False)
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)], structured_content=sent
+        )
 
 
-def _served(
-    fn: Callable[..., Any], hints: Mapping[str, Any], name: str
-) -> Callable[..., Any]:
-    declares = _declares(hints["return"], name)
-
-    async def run(**given: Any) -> Any:
-        return declares(await _run(fn, given))
-
-    served: Any = run
-    signature = inspect.signature(fn)
-    served.__signature__ = signature.replace(
-        parameters=[
-            each.replace(annotation=hints[each.name])
-            for each in signature.parameters.values()
-        ],
-        return_annotation=hints["return"],
-    )
-    served.__name__, served.__annotations__ = name, dict(hints)
-    return run
+def _tool(declared: _Declared) -> Tool:
+    name: str = declared.function.__name__
+    try:
+        return _build(name, declared)
+    except Exception as error:
+        raise TypeError(f"{name}: {error}") from error
 
 
-def _named(
-    check: Callable[..., Any], what: str, name: str, arguments: Sequence[str]
-) -> list[str]:
-    """The arguments a check asks for by name, each one of the function's own or ``ctx``."""
-    wanted = list(inspect.signature(check).parameters)
-    for each in wanted:
-        if each != "ctx" and each not in arguments:
+def _build(name: str, declared: _Declared) -> Tool:
+    function = declared.function
+    # https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
+    if not (checked := validate_tool_name(name)).is_valid:
+        raise TypeError(" ".join(checked.warnings))
+    if not (description := (inspect.getdoc(function) or "").strip()):
+        raise TypeError("needs a docstring, which is what a model reads to choose it.")
+
+    parameters = inspect.signature(function).parameters
+    hints = typing.get_type_hints(function, include_extras=True)
+    if any(param.kind not in _BY_NAME for param in parameters.values()):
+        raise TypeError("callers pass arguments by name; write each parameter out.")
+    if untyped := [each for each in (*parameters, "return") if each not in hints]:
+        raise TypeError(
+            f"write the type of {', '.join(untyped)}, so callers know what to send and expect."
+        )
+    proven = [
+        param
+        for param in parameters
+        if (get_origin(hints[param]) or hints[param]) is Confirmed
+    ]
+    if len(proven) != bool(declared.confirm):
+        raise TypeError(
+            "a function takes one Confirmed[...] parameter if it sets confirm, and none otherwise."
+        )
+    context = find_context_parameter(function)
+    resolved = find_resolved_parameters(function)
+    wire = [param for param in parameters if param not in (*proven, context, *resolved)]
+    if declared.confirm:
+        if any(marker.fn is not get_context for marker, _ in resolved.values()):
             raise TypeError(
-                f"{name}: {what} asks for {each}, which is neither one of the function's arguments nor ctx"
+                "a function with confirm takes no Resolve(...) of its own; "
+                "load it in confirm and pass it on with ask(question, value)."
             )
-    return wanted
+        resolved[proven[0]] = (_confirmation(name, declared.confirm, wire), False)
 
+    arguments = func_metadata(
+        function,
+        skip_names=[param for param in parameters if param not in wire],
+        structured_output=False,
+    ).arg_model
+    schema = arguments.model_json_schema(schema_generator=_Arguments)
+    if list(schema["properties"]) != wire:
+        raise TypeError(
+            "a parameter's own name is what callers send; "
+            "rename the parameter instead of giving it an alias."
+        )
+    if (reason := find_invalid_x_mcp_header(schema)) is not None:
+        raise TypeError(f"invalid x-mcp-header: {reason}")
+    if wire:
+        _stated(schema, "arguments")
+    schema.pop("title")
 
-async def _asked(
-    check: Callable[..., Any], wanted: Sequence[str], given: Mapping[str, Any]
-) -> Any:
-    return await _run(
-        check, {each: _context() if each == "ctx" else given[each] for each in wanted}
-    )
+    returns: TypeAdapter[Any] = TypeAdapter(hints["return"])
+    result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+    written = "text" if returns.core_schema["type"] in ("str", "literal") else "object"
+    kind = {"null": "void", "string": written}.get(result.get("type", ""), "object")
+    if kind == "object":
+        if not _is_object(result, result.get("$defs", {})):
+            raise TypeError(
+                "a function returns an object, text (str or string literals), or nothing; "
+                "for a value that may be missing, use an optional field or raise ToolError."
+            )
+        _stated(result, "result")
 
-
-def _guarded(
-    fn: Callable[..., Any],
-    name: str,
-    arguments: Sequence[str],
-    hints: Mapping[str, Any],
-    declared: _Declared,
-) -> Callable[..., Any]:
-    """The function as the MCP SDK runs it: behind a resolver that asks what the function asks first.
-
-    The SDK seals a question to the tool, its arguments and the caller it was asked of, and counts an answer only for
-    the question as it was asked: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr
-    """
-    authorize, confirm = declared.authorize, declared.confirm
-    allows = _named(authorize, "authorize", name, arguments) if authorize else []
-    asks = _named(confirm, "confirm", name, arguments) if confirm else []
-
-    async def guard(**given: Any) -> Any:
-        if authorize is not None:
-            allowed: Any = False
-            try:
-                allowed = await _asked(authorize, allows, given)
-            except ToolError:
-                raise
-            except Exception:
-                # A check that fails says no more than one that refuses, or its failing would tell which records exist.
-                logger.exception("%s refused: its authorize failed", name)
-            if allowed is not True:
-                raise ToolError(f"{name} is not allowed for this caller.")
-        if confirm is None:
-            return _Confirmed()
-        question = await _asked(confirm, asks, given)
-        if not isinstance(question, str) or not question.strip():
-            raise RuntimeError(f"{name}'s confirm returned no question")
-        return Elicit(question, _Confirmed)
-
-    # The resolver takes the function's arguments by name, as the SDK gives them, and is named for what it asks.
-    resolver: Any = guard
-    resolver.__signature__ = inspect.Signature(
-        [inspect.Parameter(each, inspect.Parameter.KEYWORD_ONLY) for each in arguments]
-    )
-    resolver.__annotations__ = {}
-    resolver.__module__, resolver.__qualname__ = "holon", f"{name}.confirm"
-
-    @functools.wraps(fn)
-    async def run(**given: Any) -> Any:
-        if not isinstance(given.pop(_ASKED), AcceptedElicitation):
-            raise ToolError(f"{name} was not confirmed, so it did nothing.")
-        return declares(await _run(fn, given))
-
-    declares = _declares(hints["return"], name)
-    answer = Annotated[ElicitationResult[_Confirmed], Resolve(guard)]
-    signature = inspect.signature(fn)
-    asked = inspect.Parameter(_ASKED, inspect.Parameter.KEYWORD_ONLY, annotation=answer)
-    served: Any = run
-    served.__signature__ = signature.replace(
-        parameters=[
-            asked,  # First, so that nothing the function itself resolves runs for a caller who may not use it.
-            *(
-                each.replace(
-                    kind=inspect.Parameter.KEYWORD_ONLY, annotation=hints[each.name]
-                )
-                for each in signature.parameters.values()
+    meta: dict[str, Any] = {
+        "sh.holon/fn": {
+            "effect": declared.effect,
+            "output": kind,
+            "confirm": bool(declared.confirm),
+        }
+    }
+    if declared.page:
+        meta["ui"] = {"resourceUri": _PAGE_URI}
+    if meta.keys() & (own := declared.meta or {}).keys():
+        raise TypeError("meta cannot set 'sh.holon/fn', or 'ui' when page=True.")
+    return Tool(
+        fn=function,
+        name=name,
+        title=declared.title,
+        description=description,
+        parameters=schema,
+        fn_metadata=_Function(
+            arg_model=arguments,
+            listed=Draft202012Validator(schema, format_checker=_FORMATS),
+            output_schema={"type": "object", **result} if kind == "object" else None,
+            returns=None if kind == "void" else returns,
+        ),
+        is_async=inspect.iscoroutinefunction(inspect.unwrap(function)),
+        context_kwarg=context,
+        resolved_params=resolved,
+        resolver_plans=build_resolver_plans(resolved, set(wire)),
+        annotations=ToolAnnotations(
+            read_only_hint=declared.effect == "read",
+            destructive_hint=(
+                None if declared.effect == "read" else declared.effect == "destructive"
             ),
-        ],
-        return_annotation=hints["return"],
+            idempotent_hint=declared.idempotent,
+        ),
+        meta={**own, **meta},
     )
-    served.__annotations__ = {**hints, _ASKED: answer}
-    del served.__wrapped__
-    return run
+
+
+class App(MCPServer[Any]):
+    """An MCP server offering the ``functions`` declared with ``fn``.
+
+    ``page`` is the directory of the app's built page, which functions declared with ``page=True``
+    show. ``confirm_within`` is how many seconds a caller has to answer a confirmation.
+    """
+
+    __holon_app__: ClassVar[Literal[True]] = True
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        version: str,
+        description: str,
+        functions: Sequence[Callable[..., Any]] = (),
+        page: Path | None = None,
+        confirm_within: float = 300.0,
+        title: str | None = None,
+        instructions: str | None = None,
+        website_url: str | None = None,
+        icons: list[Icon] | None = None,
+        lifespan: "Callable[[App], AbstractAsyncContextManager[Any]] | None" = None,
+    ) -> None:
+        self.page = page
+        tools: dict[str, Tool] = {}
+        for given in functions:
+            declared = _declared(given)
+            tool = _tool(declared)
+            if declared.page and page is None:
+                raise TypeError(
+                    f"{tool.name} sets page=True, but this App was created without page=..."
+                )
+            if tools.setdefault(tool.name, tool) is not tool:
+                raise TypeError(
+                    f"{tool.name} is listed twice on this app; tool names must be unique."
+                )
+        extensions: list[Apps] = []
+        if page is not None:
+
+            def read_page() -> str:
+                try:
+                    return (page / "index.html").read_text(encoding="utf-8")
+                except OSError:
+                    raise ResourceError("The app's page has not been built.") from None
+
+            extensions.append(Apps())
+            extensions[0].add_resource(
+                FunctionResource.from_function(
+                    read_page, uri=_PAGE_URI, name="Page", mime_type=APP_MIME_TYPE
+                )
+            )
+        super().__init__(
+            name=name,
+            version=version,
+            description=description,
+            title=title,
+            instructions=instructions,
+            website_url=website_url,
+            icons=icons,
+            tools=list(tools.values()),
+            lifespan=None if lifespan is None else lambda _: lifespan(self),
+            extensions=extensions,
+            middleware=[_accept_without_content],
+            request_state_security=RequestStateSecurity(
+                keys=[os.urandom(32)], ttl=confirm_within, bind_principal=_who
+            ),
+        )

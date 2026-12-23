@@ -1,141 +1,101 @@
-import asyncio
-from typing import Annotated
+from contextlib import asynccontextmanager
 
-import httpx2
 import pytest
 from generated import generated
-from mcp.server import MCPServer
-from mcp.server.mcpserver import Elicit, Resolve
-from mcp.types import (
-    CallToolResult,
-    ElicitRequest,
-    ElicitRequestFormParams,
-    ElicitResult,
-    InputRequiredResult,
-)
-from pydantic import BaseModel
+from helpers import asgi_binding, asynchronous
+from mcp.server.lowlevel import Server
+from mcp.types import ElicitResult
 
-from holon.client import App, NoEvents, ToolCallError
+from holon.client import App, ToolCallError
 
-QUESTION = "Which size should I ship?"
-ID_ONLY = {
-    "type": "object",
-    "properties": {"id": {"type": "string"}},
-    "required": ["id"],
+QUESTION = "Allow checkout to use refund?"
+REFUND = {
+    "name": "refund",
+    "inputSchema": {"type": "object"},
+    "outputSchema": {
+        "type": "object",
+        "properties": {"approved": {"type": "string"}},
+        "required": ["approved"],
+    },
 }
-
-
-class Choice(BaseModel):
-    size: str
-
-
-class Shipped(BaseModel):
-    shipped: str
-
-
-SHIP = {
-    "name": "ship",
-    "inputSchema": ID_ONLY,
-    "outputSchema": Shipped.model_json_schema(),
-}
-NAG = {"name": "nag", "inputSchema": ID_ONLY}
-
-
-def ask_size() -> Elicit[Choice]:
-    return Elicit(QUESTION, Choice)
-
-
-def exercise(body):
-    async def run():
-        server = MCPServer("orders")
-
-        @server.tool()
-        async def ship(
-            id: str, choice: Annotated[Choice, Resolve(ask_size)]
-        ) -> Shipped:
-            return Shipped(shipped=choice.size)
-
-        @server.tool()
-        async def nag(id: str) -> CallToolResult | InputRequiredResult:
-            form = ElicitRequestFormParams(
-                message=QUESTION,
-                requested_schema={"type": "object", "properties": {}},
-            )
-            return InputRequiredResult(input_requests={"q": ElicitRequest(params=form)})
-
-        app = server.streamable_http_app(stateless_http=True)
-
-        def http_client():
-            return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))
-
-        orders = App(
-            {"name": "checkout", "version": "1"},
-            "orders",
-            generated(SHIP, NAG),
-            NoEvents,
-            {
-                "orders": {
-                    "endpoint": "http://127.0.0.1:8000/mcp",
-                    "http_client": http_client,
-                }
+ASKED = {
+    "resultType": "input_required",
+    "content": [],
+    "inputRequests": {
+        "choice": {
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": QUESTION,
+                "requestedSchema": {"type": "object", "properties": {}},
             },
-        )
-        async with app.router.lifespan_context(app):
-            await body(orders)
+        }
+    },
+    "requestState": "asked",
+}
 
-    asyncio.run(asyncio.wait_for(run(), timeout=15))
+
+async def refund(ctx, call_next):
+    answer = (ctx.params.get("inputResponses") or {}).get("choice", {})
+    if ctx.params.get("requestState") != "asked" or answer.get("action") != "accept":
+        return ASKED
+    return {
+        "resultType": "complete",
+        "content": [],
+        "structuredContent": {"approved": answer["content"]["choice"]},
+    }
 
 
-def test_elicit_answers_in_place_and_the_call_returns_typed_output():
+@asynccontextmanager
+async def orders_app():
+    server = Server("orders")
+    server.middleware.insert(0, refund)
+    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    orders = App(
+        {"name": "checkout", "version": "1"},
+        "orders",
+        generated(REFUND),
+        {"orders": asgi_binding(app)},
+    )
+    async with app.router.lifespan_context(app):
+        yield orders
+
+
+@asynchronous
+async def test_elicit_answers_in_place_and_the_call_returns_typed_output():
     asked = []
 
     async def elicit(params):
         asked.append(params.message)
-        return ElicitResult(action="accept", content={"size": "large"})
+        return ElicitResult(action="accept", content={"choice": "ALLOW_ONCE"})
 
-    async def body(orders):
-        assert await orders.using({"elicit": elicit}).ship(id="A-1") == {
-            "shipped": "large"
+    async with orders_app() as orders:
+        assert await orders.using({"elicit": elicit}).refund() == {
+            "approved": "ALLOW_ONCE"
         }
-
-    exercise(body)
     assert asked == [QUESTION]
 
 
-def test_a_server_that_keeps_asking_stops_and_the_call_raises():
+@asynchronous
+async def test_a_server_that_keeps_asking_stops_and_the_call_raises():
     async def elicit(params):
         return ElicitResult(action="decline")
 
-    async def body(orders):
+    async with orders_app() as orders:
         with pytest.raises(ToolCallError):
-            await orders.using({"elicit": elicit}).nag(id="A-1")
-
-    exercise(body)
+            await orders.using({"elicit": elicit}).refund()
 
 
-def test_without_elicit_the_question_reaches_the_caller_who_continues():
-    async def body(orders):
+@asynchronous
+async def test_without_elicit_the_question_reaches_the_caller_who_continues():
+    async with orders_app() as orders:
         with pytest.raises(ToolCallError) as error:
-            await orders.tools.ship(id="A-1")
+            await orders.tools.refund()
         result = error.value.result
         [key] = result.input_requests
-        answer = ElicitResult(action="accept", content={"size": "small"})
+        answer = ElicitResult(action="accept", content={"choice": "ALLOW_ONCE"})
         continued = await orders.call_tool(
-            orders.Tools.ship,
+            orders.Tools.refund,
             {"input_responses": {key: answer}, "request_state": result.request_state},
-            id="A-1",
         )
-        assert continued.structured_content == {"shipped": "small"}
-
-    exercise(body)
-
-
-def test_an_error_while_answering_reaches_the_caller_unwrapped():
-    async def elicit(params):
-        raise LookupError("no answer")
-
-    async def body(orders):
-        with pytest.raises(LookupError):
-            await orders.using({"elicit": elicit}).ship(id="A-1")
-
-    exercise(body)
+        assert continued.structured_content == {"approved": "ALLOW_ONCE"}

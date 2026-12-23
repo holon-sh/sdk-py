@@ -13,36 +13,34 @@ import re
 import secrets
 import socket
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 from uuid import uuid4
 
 import anyio
 import httpx2
 from mcp import Client
 from mcp.client.extension import advertise
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, DiscoverResult
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypeVar
 
 from holon.ext.files._wire import (
-    DOWNLOAD,
     EXTENSION,
-    MEDIA_TYPE,
-    UPLOAD,
+    TOKEN,
     Digest,
     DownloadTarget,
-    Rejected,
+    FileRules,
+    UploadForm,
     UploadRequiredResult,
     UploadTarget,
     b64url,
-    check_target,
     declared,
-    digest_required,
-    expires_at,
     media_type,
     walk_files,
     writing,
@@ -54,8 +52,50 @@ if TYPE_CHECKING:
 FILES = advertise(EXTENSION, {"upload": {}, "download": {}})
 _CHUNK = 1 << 16
 _TIMEOUT = httpx2.Timeout(60.0, connect=10.0)
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 # Filename escapes: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
 _QUOTE = {ord('"'): "%22"} | {c: f"%{c:02X}" for c in range(32)}
+_MEDIA_TYPE = re.compile(
+    rf"{TOKEN}/{TOKEN}(?:[ \t]*;[ \t]*{TOKEN}="
+    rf'(?:{TOKEN}|"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"))*'
+)
+# https://fetch.spec.whatwg.org/#forbidden-request-header
+_FORBIDDEN = frozenset(
+    {"accept-charset", "accept-encoding", "authorization", "connection", "cookie"}
+    | {"access-control-request-headers", "access-control-request-method"}
+    | {"content-length", "cookie2", "date", "dnt", "expect", "host", "keep-alive"}
+    | {"origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding"}
+    | {"upgrade", "via"}
+)
+_OVERRIDES = frozenset({"x-http-method", "x-http-method-override", "x-method-override"})
+_ROUTING = _OVERRIDES | {"forwarded", "x-original-url", "x-rewrite-url"}
+_CONTENT = ("type", "encoding", "range", "digest")
+_FORM_HEADERS = {f"content-{name}" for name in _CONTENT} | {"repr-digest"}
+_UPLOAD, _DOWNLOAD = TypeAdapter(UploadTarget), TypeAdapter(DownloadTarget)
+_Kind = TypeVar("_Kind", UploadTarget, DownloadTarget)
+
+
+class _Rejected(Exception): ...
+
+
+def _absent(value: object, key: object = None) -> object:
+    if isinstance(value, dict) and key != "headers":
+        return {
+            name: _absent(item, name)
+            for name, item in value.items()
+            if item is not None
+        }
+    return [_absent(item) for item in value] if isinstance(value, list) else value
+
+
+@dataclass(frozen=True)
+class _Target:
+    location: httpx2.URL | str
+    credentials: Literal["omit", "include"]
+    headers: dict[str, str]
+    expires_at: datetime | None
+    method: Literal["PUT", "POST"] = "PUT"
+    form: UploadForm | None = None
 
 
 class FileTransferError(RuntimeError):
@@ -163,21 +203,12 @@ def _loopback(host: str) -> bool:
 
 
 class Transfers:
-    endpoint: httpx2.URL
-    http_client: Callable[[], httpx2.AsyncClient]
-    origins: set[tuple[str, str, int]] | None
-
-    def __init__(self, label: str) -> None:
+    def __init__(self, label: str, binding: Binding, http: httpx2.AsyncClient) -> None:
         self.label = label
         self.authorization: str | None = None
         self.owed: dict[str, tuple[_File, dict[str, Any]]] = {}
         self.uploaded = False
-
-    def bind(
-        self,
-        binding: Binding,
-        http: httpx2.AsyncClient,
-    ) -> None:
+        self._deferred = False
         self.endpoint = httpx2.URL(binding["endpoint"])
         self.http_client = binding["http_client"]
         file_origins = binding.get("file_origins")
@@ -200,54 +231,126 @@ class Transfers:
     def _listed(self, url: httpx2.URL) -> bool:
         return self.origins is not None and _origin(url) in self.origins
 
-    def check(self, target: UploadTarget | DownloadTarget) -> None:
-        """Reject a target the Credentials rules or ``file_origins`` forbid."""
-        if "url" not in target:
+    def parse_target(
+        self, raw: object, kind: TypeAdapter[_Kind]
+    ) -> tuple[_Kind, _Target]:
+        """Parse and validate a target against Targets rules 1-5, Credentials, and ``file_origins``."""
+        try:
+            checked = kind.validate_python(_absent(raw))
+        except ValidationError as error:
+            first = error.errors()[0]
+            where = ".".join(str(part) for part in first["loc"][:1]) or "it"
+            raise _Rejected(f"{where}: {first['msg']}") from None
+        target: Mapping[str, Any] = checked
+        if ("url" in target) == ("path" in target):
+            raise _Rejected("it needs exactly one of url and path")
+        deadline: datetime | None = None
+        if "expiresAt" in target:
+            try:
+                deadline = datetime.fromisoformat(target["expiresAt"])
+            except ValueError:
+                raise _Rejected("its expiresAt is not an RFC 3339 time") from None
+            if deadline.tzinfo is None:
+                raise _Rejected("its expiresAt is not an RFC 3339 time")
+        location: httpx2.URL | str
+        if "url" in target:
+            try:
+                url = httpx2.URL(target["url"])
+            except httpx2.InvalidURL:
+                raise _Rejected("its url is not an absolute https URL") from None
+            if url.scheme not in ("https", "http") or not url.host or url.userinfo:
+                raise _Rejected("its url is not an absolute https URL without userinfo")
+            if target["credentials"] == "include" and _origin(url) != _origin(
+                self.endpoint
+            ):
+                raise _Rejected("it asks for credentials on another origin")
+            if not self._listed(url) and (
+                self.origins is not None or url.scheme != "https"
+            ):
+                raise _Rejected("its url is not an allowed https origin")
+            location = url
+        else:
             if not (
                 self.endpoint.scheme == "https"
                 or _loopback(self.endpoint.host)
                 or self._listed(self.endpoint)
             ):
-                raise Rejected("its path is under a plain-http MCP address")
-            return
-        url = httpx2.URL(target["url"])
-        if target["credentials"] == "include" and _origin(url) != _origin(
-            self.endpoint
-        ):
-            raise Rejected("it asks for credentials on another origin")
-        if self.origins is not None and not self._listed(url):
-            raise Rejected("its origin is not in file_origins")
-        if url.scheme != "https" and not self._listed(url):
-            raise Rejected("its url is not https")
+                raise _Rejected("its path is under a plain-http MCP address")
+            location = target["path"]
+        headers: dict[str, str] = target.get("headers", {})
+        names: set[str] = set()
+        check_routing = isinstance(location, str) or target["credentials"] == "include"
+        for name, value in headers.items():
+            lower = name.lower()
+            if lower in names:
+                raise _Rejected("it repeats a header")
+            names.add(lower)
+            if (
+                lower in _FORBIDDEN
+                or lower.startswith(("proxy-", "sec-"))
+                or (
+                    lower in _OVERRIDES
+                    and {"CONNECT", "TRACE", "TRACK"}
+                    & {method.strip().upper() for method in value.split(",")}
+                )
+            ):
+                raise _Rejected(f"it sets the forbidden header {name}")
+            if check_routing and (
+                lower in _ROUTING or lower.startswith("x-forwarded-")
+            ):
+                raise _Rejected("it sets a routing header")
+        if form := target.get("form"):
+            if target.get("method") != "POST":
+                raise _Rejected("its form needs method POST")
+            if _FORM_HEADERS & names:
+                raise _Rejected("its form sets a content header")
+            if form["fileField"] in {field["name"] for field in form["fields"]}:
+                raise _Rejected("a form field name is invalid")
+        parsed = _Target(
+            location,
+            target["credentials"],
+            headers,
+            deadline,
+            target.get("method", "PUT"),
+            form,
+        )
+        return checked, parsed
 
     @asynccontextmanager
     async def exchange(
         self,
-        target: UploadTarget | DownloadTarget,
+        target: _Target,
         method: str,
-        headers: dict[str, str],
+        headers: dict[str, str] | None = None,
         content: AsyncIterator[bytes] | None = None,
     ) -> AsyncIterator[httpx2.Response]:
-        if target["credentials"] == "include" and self.authorization:
+        headers = target.headers if headers is None else headers
+        if target.credentials == "include" and self.authorization:
             headers = {**headers, "Authorization": self.authorization}
         quiet = _quiet.set(True)
         try:
             async with AsyncExitStack() as stack:
-                if "url" not in target:
+                if isinstance(target.location, str):
                     client = await stack.enter_async_context(self.http_client())
-                    path = self.endpoint.path.rstrip("/") + target["path"]
+                    path = self.endpoint.path.rstrip("/") + target.location
                     request = client.build_request(
                         method,
                         self.endpoint.copy_with(path=path),
                         headers=headers,
                         content=content,
                     )
-                    listed = {name.lower() for name in headers}
-                    for name in ("authorization", "cookie", "content-type"):
-                        if name not in listed:
-                            request.headers.pop(name, None)
+                    drop = {"authorization", "cookie", "content-type"}
+                    if target.credentials == "omit":
+                        drop |= {"x-holon-context", "x-holon-subject", "x-holon-actor"}
+                    for name in drop - {name.lower() for name in headers}:
+                        request.headers.pop(name, None)
+                    send_auth: httpx2.Auth | httpx2._client.UseClientDefault | None = (
+                        httpx2.USE_CLIENT_DEFAULT
+                        if target.credentials == "include"
+                        else None
+                    )
                 else:
-                    url = httpx2.URL(target["url"])
+                    url = target.location
                     client = await stack.enter_async_context(
                         httpx2.AsyncClient(trust_env=False, timeout=_TIMEOUT)
                     )
@@ -258,8 +361,9 @@ class Transfers:
                         content=content,
                         extensions={"sni_hostname": url.raw_host.decode()},
                     )
+                    send_auth = None
                 response = await client.send(
-                    request, stream=True, auth=None, follow_redirects=False
+                    request, stream=True, auth=send_auth, follow_redirects=False
                 )
                 stack.push_async_callback(response.aclose)
                 yield response
@@ -273,55 +377,82 @@ class Transfers:
                 url.raw_host.decode(), None, type=socket.SOCK_STREAM
             )
         except OSError:
-            raise Rejected("its host does not resolve") from None
+            raise _Rejected("its host does not resolve") from None
         for *_, sockaddr in found:
-            address = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
-            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-                address = address.ipv4_mapped
+            raw = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
+            checked: ipaddress.IPv4Address | ipaddress.IPv6Address = raw
+            dial: ipaddress.IPv4Address | ipaddress.IPv6Address = raw
+            if isinstance(raw, ipaddress.IPv6Address):
+                if raw.ipv4_mapped:
+                    checked = dial = raw.ipv4_mapped
+                elif raw in _NAT64:
+                    checked = ipaddress.IPv4Address(raw.packed[12:])
             if url.scheme == "http":
-                usable = address.is_loopback
+                usable = checked.is_loopback
             else:
                 usable = self._listed(url) or (
-                    address.is_global and not address.is_multicast
+                    checked.is_global and not checked.is_multicast
                 )
             if usable:
-                return str(address)
-        raise Rejected("its address is not globally reachable")
+                return str(dial)
+        raise _Rejected("its address is not globally reachable")
+
+    async def _discover(
+        self, client: Client, timeout: float | None
+    ) -> Mapping[str, Any] | None:
+        try:
+            with anyio.fail_after(timeout):
+                raw = await client.session.send_discover(client.protocol_version)
+        except MCPError as error:
+            if error.error.code in (1001, 1002):
+                return None
+            raise
+        advertised = declared(DiscoverResult.model_validate(raw).capabilities)
+        if advertised is None:
+            raise self.fail("the server does not accept file arguments")
+        return advertised
 
     async def prepare(
         self,
         client: Client,
         schema: Mapping[str, Any],
         arguments: dict[str, Any],
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        sent: list[tuple[_File, dict[str, Any], Mapping[str, Any]]] = []
+        sent: list[tuple[_File, dict[str, Any], list[FileRules]]] = []
 
-        def place(value: Any, marked: Mapping[str, Any]) -> Any:
+        def place(value: Any, rules: list[FileRules]) -> Any:
             if not isinstance(value, _File):
                 return None
             entry = {"id": uuid4().hex, "mimeType": value.mime_type}
             if value.name is not None:
                 entry["name"] = value.name
-            sent.append((value, entry, marked))
+            sent.append((value, entry, rules))
             return entry
 
-        replaced: dict[str, Any] = walk_files(schema, arguments, place)
+        replaced: dict[str, Any] = walk_files(
+            schema, arguments, place, holds=holds_file
+        )
         if holds_file(replaced):
             raise ValueError(
                 f"{self.label}: a File was passed where the tool takes no file"
             )
-        raw = await client.session.send_discover(client.protocol_version)
-        settings = declared(DiscoverResult.model_validate(raw).capabilities)
-        if settings is None:
-            raise self.fail("the server does not accept file arguments")
-        for file, entry, marked in sent:
+        settings = await self._discover(client, timeout)
+        for file, entry, alternatives in sent:
             entry["size"] = size = await file._size()
-            max_size = marked["x-mcp-file"].get("maxSize")
-            if isinstance(max_size, int) and size > max_size:
+            fitting = [
+                rules
+                for rules in alternatives
+                if rules.max_size is None or size <= rules.max_size
+            ]
+            if not fitting:
                 raise self.fail(
                     f"{_file_name(file.name)!r} is larger than the tool accepts"
                 )
-            if digest_required(marked):
+            accepting = [
+                rules for rules in fitting if rules.accepts(file.mime_type, file.name)
+            ]
+            if any(rules.digest for rules in accepting or fitting):
                 hasher = hashlib.sha256()
                 async for chunk in file._chunks(size):
                     hasher.update(chunk)
@@ -329,18 +460,37 @@ class Transfers:
                     "algorithm": "sha-256",
                     "value": b64url(hasher.digest()),
                 }
+            if size:
+                self.owed[entry["id"]] = (file, entry)
+        if settings is None:
+            self._deferred = True
+        else:
+            await self._encode_inline(settings)
+        return replaced
+
+    async def finish_deferred(
+        self, client: Client, timeout: float | None = None
+    ) -> None:
+        if self.uploaded or not self._deferred:
+            return
+        settings = await self._discover(client, timeout)
+        if settings is not None:
+            self._deferred = False
+            await self._encode_inline(settings)
+
+    async def _encode_inline(self, settings: Mapping[str, Any]) -> None:
+        """Put the smallest files owed in the request itself, as far as the server allows."""
         budget = settings.get("maxInlineBytes")
         budget = budget if isinstance(budget, int) else 0
-        for file, entry, _ in sorted(sent, key=lambda item: item[1]["size"]):
-            if 0 < entry["size"] <= budget:
-                budget -= entry["size"]
-                data = b"".join([chunk async for chunk in file._chunks(entry["size"])])
-                entry["data"] = base64.b64encode(data).decode()
-            elif entry["size"]:
-                self.owed[entry["id"]] = (file, entry)
+        for file, entry in sorted(self.owed.values(), key=lambda item: item[1]["size"]):
+            if entry["size"] > budget:
+                break
+            budget -= entry["size"]
+            data = b"".join([chunk async for chunk in file._chunks(entry["size"])])
+            entry["data"] = base64.b64encode(data).decode()
+            del self.owed[entry["id"]]
         if self.owed and not isinstance(settings.get("upload"), dict):
             raise self.fail("the server takes no file this large")
-        return replaced
 
     async def send(self, result: UploadRequiredResult) -> str:
         if self.uploaded:
@@ -351,16 +501,15 @@ class Transfers:
         if not isinstance(state, str):
             raise self.fail("the upload request has no requestState")
         uploads = result.uploads if isinstance(result.uploads, list) else []
-        targets: dict[str | None, UploadTarget] = {}
+        targets: dict[str | None, _Target] = {}
         for number, raw in enumerate(uploads, 1):
             try:
-                target = check_target(raw, UPLOAD)
-                self.check(target)
-            except Rejected as error:
+                checked, parsed = self.parse_target(raw, _UPLOAD)
+            except _Rejected as error:
                 raise self.fail(
                     f"upload target {number} was rejected: {error}"
                 ) from None
-            targets[target.get("fileId")] = target
+            targets[checked.get("fileId")] = parsed
         if (
             not self.owed
             or len(uploads) != len(targets)
@@ -379,24 +528,22 @@ class Transfers:
         return state
 
     async def _transfer(
-        self, target: UploadTarget, file: _File, entry: dict[str, Any]
+        self, target: _Target, file: _File, entry: dict[str, Any]
     ) -> None:
-        method = target.get("method", "PUT")
-        deadline = expires_at(target)
         reason = "it was not sent"
-        for _ in range(3 if method == "PUT" else 1):
-            if deadline is not None and datetime.now(UTC) >= deadline:
+        for _ in range(3 if target.method == "PUT" else 1):
+            if target.expires_at is not None and datetime.now(UTC) >= target.expires_at:
                 reason = "its target expired before the transfer started"
                 break
             try:
                 async with self.exchange(
-                    target, method, *_body(target, file, entry)
+                    target, target.method, *_body(target, file, entry)
                 ) as response:
                     status = response.status_code
             except (httpx2.HTTPError, OSError) as error:
                 reason = f"the transfer failed ({type(error).__name__})"
                 continue
-            except (FileTransferError, Rejected) as error:
+            except (FileTransferError, _Rejected) as error:
                 reason = str(error)
                 break
             if httpx2.codes.is_success(status):
@@ -411,13 +558,13 @@ class Transfers:
 
 
 def _body(
-    target: UploadTarget, file: _File, entry: Mapping[str, Any]
+    target: _Target, file: _File, entry: Mapping[str, Any]
 ) -> tuple[dict[str, str], AsyncIterator[bytes]]:
     size: int = entry["size"]
-    headers = dict(target.get("headers", {}))
+    headers = dict(target.headers)
     head = tail = b""
-    if "form" in target:
-        form, boundary, mime = target["form"], secrets.token_hex(16), entry["mimeType"]
+    if target.form is not None:
+        form, boundary, mime = target.form, secrets.token_hex(16), entry["mimeType"]
         parts = [
             f'--{boundary}\r\nContent-Disposition: form-data; name="{field["name"]}"'
             f"\r\n\r\n{field['value']}\r\n"
@@ -426,7 +573,7 @@ def _body(
         parts.append(
             f'--{boundary}\r\nContent-Disposition: form-data; name="{form["fileField"]}";'
             f' filename="{_file_name(entry.get("name")).translate(_QUOTE)}"\r\n'
-            f"Content-Type: {mime if MEDIA_TYPE.fullmatch(mime) else 'application/octet-stream'}"
+            f"Content-Type: {mime if _MEDIA_TYPE.fullmatch(mime) else 'application/octet-stream'}"
             "\r\n\r\n"
         )
         head, tail = "".join(parts).encode(), f"\r\n--{boundary}--\r\n".encode()
@@ -476,7 +623,7 @@ class Download:
     size: int
     digest: str | None
     expires_at: datetime | None
-    _target: DownloadTarget = field(repr=False)
+    _target: _Target = field(repr=False)
     _call: Transfers = field(repr=False)
 
     async def read(self) -> bytes:
@@ -517,9 +664,7 @@ class Download:
         hasher = hashlib.sha256()
         received = 0
         try:
-            async with self._call.exchange(
-                self._target, "GET", dict(self._target.get("headers", {}))
-            ) as response:
+            async with self._call.exchange(self._target, "GET") as response:
                 if response.status_code != httpx2.codes.OK:
                     raise FileTransferError(
                         f"{label} failed: HTTP {response.status_code}"
@@ -530,7 +675,7 @@ class Download:
                         raise FileTransferError(f"{label} is larger than declared")
                     hasher.update(chunk)
                     yield chunk
-        except Rejected as error:
+        except _Rejected as error:
             raise FileTransferError(f"{label} was rejected: {error}") from None
         except (httpx2.HTTPError, OSError) as error:
             raise FileTransferError(
@@ -561,9 +706,8 @@ def downloads(result: CallToolResult) -> list[Download]:
     found = []
     for number, raw in enumerate(listed, 1):
         try:
-            target = check_target(raw, DOWNLOAD)
-            call.check(target)
-        except Rejected as error:
+            target, destination = call.parse_target(raw, _DOWNLOAD)
+        except _Rejected as error:
             raise ValueError(f"download {number} was rejected: {error}") from None
         digest = target["digest"]["value"] if "digest" in target else None
         found.append(
@@ -572,8 +716,8 @@ def downloads(result: CallToolResult) -> list[Download]:
                 target["mimeType"],
                 target["size"],
                 digest,
-                expires_at(target),
-                target,
+                destination.expires_at,
+                destination,
                 call,
             )
         )

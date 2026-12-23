@@ -3,9 +3,11 @@
 import os
 import subprocess
 import sys
+import textwrap
 
 from generated import generate
 
+import holon.app
 from holon.ext.files import file_input_schema
 
 STRING, INTEGER = {"type": "string"}, {"type": "integer"}
@@ -32,7 +34,6 @@ COVERS = {"type": "array", "items": file_input_schema()}
 SIGNED = file_input_schema(digest=True)
 UPLOAD = closed("signed", "covers", title=STRING, signed=SIGNED, covers=COVERS)
 TOTAL = closed("total", total={"type": "number"})
-SHIPPED = closed("order", order=STRING)
 LISTS = {
     "billing": [tool("charge", closed("amount", amount={"type": "number"}))],
     "orders": [
@@ -42,7 +43,6 @@ LISTS = {
         tool("ping", closed()),
         tool("upload", UPLOAD),
     ],
-    "orders_events": [tool("order.shipped", closed("region", region=STRING), SHIPPED)],
     "planner": [tool("plan.week", closed("week", week=INTEGER))],
 }
 APPS = """
@@ -50,20 +50,24 @@ from collections.abc import Mapping as _Mapping
 
 from holon.client import App as _App
 from holon.client import Binding as _Binding
-from holon.client import NoEvents as _NoEvents
 from holon.client import Own as _Own
 
 from . import billing as _billing
 from . import orders as _orders
-from . import orders_events as _orders_events
 from . import planner as _planner
 
 
 class _Apps:
     def __init__(self, bindings: _Mapping[str, _Binding] | None = None) -> None:
         identity = {"name": "fixtures/planner", "version": "1"}
-        self.billing = _App(identity, "billing", _billing.Billing, _NoEvents, bindings)
-        self.orders = _App(identity, "orders", _orders.Orders, _orders_events.OrdersEvents, bindings)
+        self.billing = _App(identity, "billing", _billing.Billing, bindings)
+        self.orders = _App(
+            identity,
+            "orders",
+            _orders.Orders,
+            bindings,
+            annotations={"read": {"readOnlyHint": True}},
+        )
         self.planner = _Own("planner", _planner.Planner)
 
 
@@ -83,20 +87,12 @@ def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path)
     (apps / "__init__.py").write_text(APPS)
     (tmp_path / "check.py").write_text("""from holon.apps import apps, create_apps
 from holon.apps.orders import Inputs, Outputs
-from holon.client import CreateTaskResult, DetailedTask, ToolCall, ToolResult
-from holon.ext.events import Events, EventType
+from holon.binding import Binding, EgressDestination, current_caller
+from holon.client import App, CreateTaskResult, DetailedTask, ToolCall, ToolResult
+from holon.context import Caller
 from holon.ext.files import File
 
 billing, orders, planner = apps.billing, apps.orders, apps.planner
-shipped = orders.Events.order_shipped
-
-def emit() -> None:
-    changed: EventType[dict[str, str], dict[str, str]] = Events().event(
-        "board.changed", input_schema={"type": "object"},
-        payload_schema={"type": "object", "additionalProperties": {"type": "string"}},
-    )
-    changed.emit({"text": "hello"})
-    changed.emit("wrong")  # type: ignore[arg-type]
 
 async def run() -> float:
     arguments: Inputs.read = {
@@ -104,6 +100,8 @@ async def run() -> float:
         "self": "s", "arguments": "a", "class": "c", "order-id": "id",
     }
     output: Outputs.read = await orders.tools.read(**arguments)
+    await orders.act_as("bob", actor="demo").tools.read(**arguments)
+    await orders.as_app().tools.ping()
     await orders.using({"timeout": 5}).get_order(id="order-1")
     await billing.tools.charge(amount=1.5)
     result = await orders.call_tool(orders.Tools.read, {"timeout": 5}, **arguments)
@@ -128,25 +126,13 @@ async def files() -> None:
     await orders.tools.upload(title=File(b"x"), signed=File(b"x"), covers=[])  # type: ignore[arg-type]
     await orders.call_tool(orders.Tools.upload, title=File(b"x"), signed=File(b"x"), covers=[])  # type: ignore[call-overload]
 
-async def events() -> None:
-    listed: list[dict[str, object]] = await billing.ext.events.list()
-    subscribe = orders.ext.events.subscribe(shipped, cursor="c", max_age=60, delivery="poll")
-    async with subscribe(region="eu") as occurrences:
-        async for occurrence in occurrences:
-            order: str = occurrence.data["order"]
-            occurrence.data["nope"]  # type: ignore[misc]
-    subscribe(region=1)  # type: ignore[arg-type]
-    orders.ext.events.subscribe("order.shipped")  # type: ignore[arg-type]
-    orders.ext.events.subscribe(orders.Events.missing)  # type: ignore[attr-defined]
-    billing.ext.events.subscribe(shipped)  # type: ignore[arg-type]
-
 async def invalid() -> None:
     await orders.tools.read(id=1)  # type: ignore[arg-type]
     await orders.using({"timeout": "soon"}).ping()  # type: ignore[typeddict-item]
     await orders.call_tool(orders.Tools.read, id=1)  # type: ignore[call-overload]
     await orders.call_tool(orders.Tools.read)  # type: ignore[call-overload]
     await orders.call_tool(orders.Tools.find, id=1)  # type: ignore[call-overload]
-    await orders.call_tool(orders.Tools.missing)  # type: ignore[attr-defined, call-overload]
+    await orders.call_tool(orders.Tools.missing)  # type: ignore[attr-defined]
     await orders.call_tool("read", id="order-1")  # type: ignore[call-overload]
     await orders.call_tool(orders.tools.read, id="order-1")  # type: ignore[call-overload]
     await orders.call_tool(billing.Tools.charge, amount=1.5)  # type: ignore[call-overload]
@@ -155,19 +141,34 @@ async def invalid() -> None:
     orders.prepare(billing.Tools.charge, amount=1.5)  # type: ignore[arg-type]
     planner.prepare(planner.Tools.plan_week, week="one")  # type: ignore[arg-type]
     planner.tools  # type: ignore[attr-defined]
+    await dynamic.call_tool("plan.week")  # type: ignore[call-overload]
+    await dynamic.call_tool(prepared, extra=1)  # type: ignore[call-overload]
+    await dynamic.tools.plan_week(week=1)  # type: ignore[attr-defined]
     create_apps({"orders": {"url": "http://127.0.0.1:1"}})  # type: ignore[typeddict-item]
 
 carried: list[dict[str, object]] = [
     orders.prepare(orders.Tools.get_order, id="order-1"),
     planner.prepare(planner.Tools.plan_week, week=1),
 ]
+prepared: ToolCall = planner.prepare(planner.Tools.plan_week, week=1)
+dynamic = App({"name": "fixtures/scheduler", "version": "1"}, "planner")
+
+async def dispatch() -> ToolResult[object]:
+    await dynamic.start_task(prepared)
+    return await dynamic.act_as("alice", actor="planner").call_tool(prepared, {"timeout": 5})
+
 assert carried == [
     {"app": "orders", "name": "get-order", "arguments": {"id": "order-1"}},
     {"app": "planner", "name": "plan.week", "arguments": {"week": 1}},
 ]
+
+bound: Binding = Binding(
+    env={"DB": Caller("tasks", "production").identifier},
+    egress=[EgressDestination(host="db.internal", ports=[5432])],
+)
+assert bound.env == {"DB": "app_tasks"}
+_ = current_caller
 """)
-    # Runtime and typing must agree across the two namespace portions. No
-    # MYPYPATH/PYTHONPATH override is allowed to hide packaging problems.
     env = os.environ.copy()
     env.pop("MYPYPATH", None)
     env.pop("PYTHONPATH", None)
@@ -178,3 +179,53 @@ assert carried == [
         check=True,
     )
     subprocess.run([sys.executable, "check.py"], cwd=tmp_path, env=env, check=True)
+
+
+def test_the_documented_app_is_typed_and_runs(tmp_path):
+    documented = textwrap.dedent((holon.app.__doc__ or "").partition("::\n")[2])
+    (tmp_path / "orders.py").write_text(documented)
+    misuse = """from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from orders import app, confirm_remove, price_of
+
+from holon.app import App, Confirmed, fn
+from holon.testing import connect
+
+
+@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+def other_value(confirmed: Confirmed[str], item: str) -> str:
+    return confirmed.value
+
+
+@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+def other_argument(confirmed: Confirmed[int], thing: str) -> str:
+    return thing
+
+
+@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+def no_proof(item: str) -> str:
+    return item
+
+
+@asynccontextmanager
+async def lifespan(app: App) -> AsyncIterator[str]:
+    yield app.name
+
+
+App("com.example/stock", version="1", description="Stock", lifespan=lifespan)
+
+
+async def misuse() -> None:
+    async with connect(app) as client:
+        await client.call(price_of, item=1)  # type: ignore[call-overload]
+"""
+    (tmp_path / "misuse.py").write_text(misuse)
+    env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}
+    for command in (
+        ["mypy", "--strict", "orders.py", "misuse.py"],
+        ["pytest", "orders.py"],
+    ):
+        subprocess.run(
+            [sys.executable, "-m", *command], cwd=tmp_path, env=env, check=True
+        )

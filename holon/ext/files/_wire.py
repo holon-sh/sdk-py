@@ -8,13 +8,15 @@ import mimetypes
 import os
 import re
 import secrets
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
-from datetime import datetime
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired, TypeVar
+from typing import Annotated, Any, Literal, NotRequired, TypeAlias
 
-import httpx2
+from jsonschema import Draft202012Validator
+from jsonschema.validators import validator_for
 from mcp.types import (
     CallToolResult,
     ClientCapabilities,
@@ -22,40 +24,61 @@ from mcp.types import (
     Result,
     ServerCapabilities,
 )
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, with_config
+from pydantic import (
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    TypeAdapter,
+    with_config,
+)
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 from typing_extensions import TypedDict  # pydantic validates it on Python 3.11
 
 EXTENSION = "io.modelcontextprotocol/files"
+TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
 
 # Targets rule 1: no unknown members or values.
-_SHAPE = ConfigDict(extra="forbid", strict=True)
+_SHAPE = ConfigDict(extra="forbid", strict=True, regex_engine="python-re")
+_FormName = Annotated[str, Field(pattern=r'\A[^\x00-\x1f\x7f"\\]+\Z')]
+_FormValue = Annotated[str, Field(pattern=r"\A[^\r\n\0]*\Z")]
+_HeaderName = Annotated[str, Field(pattern=rf"\A{TOKEN}\Z")]
+_HeaderValue = Annotated[
+    str,
+    Field(
+        pattern=r"\A(?:[\x21-\x7e\x80-\xff](?:[ \t\x21-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?)?\Z"
+    ),
+]
+_PlainPath = Annotated[
+    str, Field(pattern=r"\A(?:/(?!\.\.?(?:/|\Z))[A-Za-z0-9\-_~.]+)+\Z")
+]
+_Sha256 = Annotated[str, Field(pattern=r"\A[A-Za-z0-9_-]{43}\Z")]
 
 
 @with_config(_SHAPE)
 class Digest(TypedDict):
     algorithm: Literal["sha-256"]
-    value: str
+    value: _Sha256
 
 
 @with_config(_SHAPE)
 class FormField(TypedDict):
-    name: str
-    value: str
+    name: _FormName
+    value: _FormValue
 
 
 @with_config(_SHAPE)
 class UploadForm(TypedDict):
     fields: list[FormField]
-    fileField: str
+    fileField: _FormName
 
 
 class _Target(TypedDict):
     url: NotRequired[str]
-    path: NotRequired[str]
-    headers: NotRequired[dict[str, str]]
+    path: NotRequired[_PlainPath]
+    headers: NotRequired[dict[_HeaderName, _HeaderValue]]
     credentials: Literal["omit", "include"]
     expiresAt: NotRequired[str]
     _meta: NotRequired[dict[str, Any]]
@@ -76,11 +99,8 @@ class DownloadTarget(_Target):
 
     name: NotRequired[str]
     mimeType: str
-    size: int
+    size: Annotated[int, Field(ge=0)]
     digest: NotRequired[Digest]
-
-
-UPLOAD, DOWNLOAD = TypeAdapter(UploadTarget), TypeAdapter(DownloadTarget)
 
 
 class UploadRequiredResult(Result):
@@ -89,13 +109,15 @@ class UploadRequiredResult(Result):
     request_state: object = None
 
 
-CALL_RESULT: TypeAdapter[UploadRequiredResult | CallToolResult | InputRequiredResult]
-CALL_RESULT = TypeAdapter(
-    Annotated[
-        UploadRequiredResult | CallToolResult | InputRequiredResult,
-        Field(union_mode="left_to_right"),
-    ]
+# https://modelcontextprotocol.io/specification/2026-07-28/basic#result-responses
+RESULT_TYPE = Discriminator(lambda result: result.get("resultType", "complete"))
+
+CallResult: TypeAlias = (
+    Annotated[UploadRequiredResult, Tag("upload_required")]
+    | Annotated[CallToolResult, Tag("complete")]
+    | Annotated[InputRequiredResult, Tag("input_required")]
 )
+CALL_RESULT: TypeAdapter[CallResult] = TypeAdapter(Annotated[CallResult, RESULT_TYPE])
 
 
 def file_input_schema(
@@ -151,11 +173,6 @@ def media_type(name: str | None, given: str | None) -> str:
     return given or guessed or "application/octet-stream"
 
 
-def digest_required(schema: Mapping[str, Any]) -> bool:
-    required = schema.get("required")
-    return isinstance(required, list) and "digest" in required
-
-
 def declared(
     capabilities: ClientCapabilities | ServerCapabilities | None,
 ) -> Mapping[str, Any] | None:
@@ -176,52 +193,126 @@ async def writing(destination: Path, overwrite: bool) -> AsyncIterator[Path]:
         partial.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class FileRules:
+    """What one way of satisfying a tool's schema asks of a file argument."""
+
+    max_size: int | None
+    accept: list[list[str]]
+    digest: bool
+
+    def accepts(self, mime_type: str, name: str | None) -> bool:
+        media = mime_type.split(";")[0].strip().lower()
+        return all(
+            any(
+                (name or "").lower().endswith(entry)
+                if entry.startswith(".")
+                else entry == media
+                or (entry.endswith("/*") and media.startswith(entry[:-1]))
+                for entry in entries
+            )
+            for entries in self.accept
+        )
+
+
+def _file_rules(schemas: Sequence[Mapping[str, Any]]) -> FileRules | None:
+    marks = [
+        mark
+        for schema in schemas
+        if isinstance(mark := schema.get("x-mcp-file"), Mapping)
+    ]
+    if not marks:
+        return None
+    sizes = [size for mark in marks if isinstance(size := mark.get("maxSize"), int)]
+    return FileRules(
+        max_size=min(sizes, default=None),
+        accept=[
+            [entry.strip().lower() for entry in accept if isinstance(entry, str)]
+            for mark in marks
+            if isinstance(accept := mark.get("accept"), list)
+        ],
+        digest=any(
+            isinstance(required := schema.get("required"), list)
+            and "digest" in required
+            for schema in schemas
+        ),
+    )
+
+
 def walk_files(
     schema: Mapping[str, Any],
     value: Any,
-    visit: Callable[[Any, Mapping[str, Any]], Any],
+    visit: Callable[[Any, list[FileRules]], Any],
+    *,
+    holds: Callable[[Any], bool] | None = None,
 ) -> Any:
+    """Copy ``value``, replacing each part ``schema`` marks as a file with what ``visit`` returns.
+
+    ``visit`` gets the part and the rules of every way the schema allows it, and returns None to
+    keep it. ``value`` is JSON and skips the union branches it fails, unless it fails all. If its
+    files are not JSON yet, ``holds`` tells which parts hold any: the rest is kept, and no branch is
+    skipped.
+    """
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
+    validator: Any = validator_for(schema, default=Draft202012Validator)(schema)
 
-    def expand(schemas: list[Any]) -> list[Mapping[str, Any]]:
-        """Visit each schema once in node, local ref, anyOf, oneOf order."""
-        pending = schemas[::-1]
-        applicable: dict[int, Mapping[str, Any]] = {}
-        while pending:
-            node = pending.pop()
-            if not isinstance(node, Mapping) or (schema_id := id(node)) in applicable:
-                continue
-            applicable[schema_id] = node
-            nested = [*node.get("anyOf", ()), *node.get("oneOf", ())]
-            pending.extend(reversed(nested))
-            if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
-                try:
-                    pending.append(resolver.lookup(ref).contents)
-                except (Unresolvable, LookupError, TypeError):
-                    pass
-        return list(applicable.values())
+    def matches(value: Any, branch: Mapping[str, Any]) -> bool:
+        try:
+            return next(validator.descend(value, branch), None) is None
+        except (Unresolvable, LookupError, TypeError, ValueError, AttributeError):
+            return True
 
-    def walk(schemas: list[Any], value: Any) -> Any:
-        applicable = expand(schemas)
-        if not applicable:
+    def expand(value: Any, nodes: Sequence[Any]) -> Iterator[list[Mapping[str, Any]]]:
+        """Each way ``value`` can satisfy all of ``nodes``, as the schemas that then apply."""
+        partial: list[tuple[list[Mapping[str, Any]], set[int], list[Any]]]
+        partial = [([], set(), [*reversed(nodes)])]
+        while partial:
+            way, seen, pending = partial.pop()
+            while pending:
+                node = pending.pop()
+                if not isinstance(node, Mapping) or id(node) in seen:
+                    continue
+                way.append(node)
+                seen.add(id(node))
+                if isinstance(all_of := node.get("allOf"), list):
+                    pending.extend(reversed(all_of))
+                if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
+                    with suppress(Unresolvable, LookupError, TypeError):
+                        pending.append(resolver.lookup(ref).contents)
+                if unions := [*branches(value, node)]:
+                    partial.extend(
+                        ([*way], {*seen}, [*pending, *reversed(chosen)])
+                        for chosen in reversed([*product(*unions)])
+                    )
+                    break
+            else:
+                yield way
+
+    def branches(value: Any, node: Mapping[str, Any]) -> Iterator[list[Any]]:
+        for key in ("anyOf", "oneOf"):
+            if isinstance(listed := node.get(key), list):
+                every = [each for each in listed if isinstance(each, Mapping)]
+                if every:
+                    fitting = [
+                        each for each in every if holds is None and matches(value, each)
+                    ]
+                    yield fitting or every
+
+    def walk(ways: list[list[Any]], value: Any) -> Any:
+        if holds is not None and not holds(value):
             return value
-        for marked in applicable:
-            if isinstance(marked.get("x-mcp-file"), Mapping):
-                replaced = visit(value, marked)
-                if replaced is not None:
-                    return replaced
+        expanded = [way for nodes in ways for way in expand(value, nodes) if way]
+        if not expanded:
+            return value
+        rules = [found for way in expanded if (found := _file_rules(way)) is not None]
+        if rules and (replaced := visit(value, rules)) is not None:
+            return replaced
         if isinstance(value, dict):
-            properties = [
-                props
-                for candidate in applicable
-                if isinstance(props := candidate.get("properties"), Mapping)
-            ]
             return {
                 key: walk(
                     [
-                        child
-                        for props in properties
-                        if (child := props.get(key)) is not None
+                        [sub for node in way for sub in _member_schemas(node, key)]
+                        for way in expanded
                     ],
                     item,
                 )
@@ -229,12 +320,27 @@ def walk_files(
             }
         if isinstance(value, list):
             return [
-                walk([_item_schema(schema, index) for schema in applicable], item)
+                walk(
+                    [[_item_schema(node, index) for node in way] for way in expanded],
+                    item,
+                )
                 for index, item in enumerate(value)
             ]
         return value
 
-    return walk([schema], value)
+    return walk([[schema]], value)
+
+
+def _member_schemas(schema: Mapping[str, Any], key: str) -> list[Any]:
+    found = []
+    if isinstance(named := schema.get("properties"), Mapping) and key in named:
+        found.append(named[key])
+    if isinstance(patterns := schema.get("patternProperties"), Mapping):
+        for pattern, sub in patterns.items():
+            with suppress(re.error):
+                if re.search(pattern, key):
+                    found.append(sub)
+    return found or [schema.get("additionalProperties")]
 
 
 def _item_schema(schema: Mapping[str, Any], index: int) -> Any:
@@ -242,117 +348,3 @@ def _item_schema(schema: Mapping[str, Any], index: int) -> Any:
     if isinstance(items, list):  # draft 2019-09 tuple form
         prefix, items = items, schema.get("additionalItems")
     return prefix[index] if isinstance(prefix, list) and index < len(prefix) else items
-
-
-class Rejected(Exception): ...
-
-
-_TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
-_HEADER_NAME = re.compile(_TOKEN)
-_HEADER_VALUE = re.compile(
-    r"(?:[\x21-\x7e\x80-\xff](?:[ \t\x21-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?)?"
-)
-MEDIA_TYPE = re.compile(
-    rf"{_TOKEN}/{_TOKEN}(?:[ \t]*;[ \t]*{_TOKEN}="
-    rf'(?:{_TOKEN}|"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"))*'
-)
-_PATH = re.compile(r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9\-_~.]+)+")
-_DIGEST = re.compile(r"[A-Za-z0-9_-]{43}")
-_FORM_NAME = re.compile(r'[^\x00-\x1f\x7f"\\]+')
-# https://fetch.spec.whatwg.org/#forbidden-request-header
-_FORBIDDEN = frozenset(
-    {"accept-charset", "accept-encoding", "authorization", "connection", "cookie"}
-    | {"access-control-request-headers", "access-control-request-method"}
-    | {"content-length", "cookie2", "date", "dnt", "expect", "host", "keep-alive"}
-    | {"origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding"}
-    | {"upgrade", "via"}
-)
-_OVERRIDES = frozenset({"x-http-method", "x-http-method-override", "x-method-override"})
-_ROUTING = _OVERRIDES | {"forwarded", "x-original-url", "x-rewrite-url"}
-_CONTENT = ("type", "encoding", "range", "digest")
-_FORM_HEADERS = {f"content-{name}" for name in _CONTENT} | {"repr-digest"}
-
-_Kind = TypeVar("_Kind", UploadTarget, DownloadTarget)
-
-
-def _absent(value: object, key: object = None) -> object:
-    if isinstance(value, dict) and key != "headers":
-        return {
-            name: _absent(item, name)
-            for name, item in value.items()
-            if item is not None
-        }
-    return [_absent(item) for item in value] if isinstance(value, list) else value
-
-
-def check_target(raw: object, kind: TypeAdapter[_Kind]) -> _Kind:
-    """Return the target, or raise Rejected if it breaks Targets rules 1-5."""
-    try:
-        checked = kind.validate_python(_absent(raw))
-    except ValidationError as error:
-        first = error.errors()[0]
-        where = ".".join(str(part) for part in first["loc"][:1]) or "it"
-        raise Rejected(f"{where}: {first['msg']}") from None
-    target: Mapping[str, Any] = checked
-    if ("url" in target) == ("path" in target):
-        raise Rejected("it needs exactly one of url and path")
-    expires_at(target)
-    if "url" in target:
-        try:
-            url = httpx2.URL(target["url"])
-        except httpx2.InvalidURL:
-            raise Rejected("its url is not an absolute https URL") from None
-        if url.scheme not in ("https", "http") or not url.host:
-            raise Rejected("its url is not an absolute https URL")
-        if url.userinfo:
-            raise Rejected("its url carries userinfo")
-    elif not _PATH.fullmatch(target["path"]):
-        raise Rejected("its path is not a plain path")
-    if target.get("size", 0) < 0:
-        raise Rejected("its size is negative")
-    if "digest" in target and not _DIGEST.fullmatch(target["digest"]["value"]):
-        raise Rejected("its digest is not a SHA-256 digest")
-    names = []
-    for name, value in target.get("headers", {}).items():
-        lower = name.lower()
-        if not (_HEADER_NAME.fullmatch(name) and _HEADER_VALUE.fullmatch(value)):
-            raise Rejected("it has an invalid header")
-        methods = {method.strip().upper() for method in value.split(",")}
-        if (
-            lower in _FORBIDDEN
-            or lower.startswith(("proxy-", "sec-"))
-            or (lower in _OVERRIDES and {"CONNECT", "TRACE", "TRACK"} & methods)
-        ):
-            raise Rejected(f"it sets the forbidden header {name}")
-        if ("path" in target or target["credentials"] == "include") and (
-            lower in _ROUTING or lower.startswith("x-forwarded-")
-        ):
-            raise Rejected("it sets a routing header")
-        names.append(lower)
-    if len(set(names)) != len(names):
-        raise Rejected("it repeats a header")
-    if form := target.get("form"):
-        fields: list[str] = [field["name"] for field in form["fields"]]
-        if target.get("method") != "POST":
-            raise Rejected("its form needs method POST")
-        if _FORM_HEADERS.intersection(names):
-            raise Rejected("its form sets a content header")
-        if form["fileField"] in fields or not all(
-            _FORM_NAME.fullmatch(name) for name in [form["fileField"], *fields]
-        ):
-            raise Rejected("a form field name is invalid")
-        if any(c in field["value"] for field in form["fields"] for c in "\r\n\0"):
-            raise Rejected("a form field value is invalid")
-    return checked
-
-
-def expires_at(target: Mapping[str, Any]) -> datetime | None:
-    if "expiresAt" not in target:
-        return None
-    try:
-        parsed = datetime.fromisoformat(target["expiresAt"])
-        if parsed.tzinfo is not None:
-            return parsed
-    except ValueError:
-        pass
-    raise Rejected("its expiresAt is not an RFC 3339 time")

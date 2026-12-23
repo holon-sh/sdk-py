@@ -150,9 +150,16 @@ def _refuse(refusal: str) -> NoReturn:
     raise RuntimeError(refusal)
 
 
-def _check_call(effect: _Effect, called: str) -> None:
+def _caller() -> _Running | None:
     caller = _running.get()
-    if caller and not caller.ended and _RANK[effect] > _RANK[caller.effect]:
+    while caller and caller.ended:
+        caller = caller.within
+    return caller
+
+
+def _check_call(effect: _Effect, called: str) -> None:
+    caller = _caller()
+    if caller and _RANK[effect] > _RANK[caller.effect]:
         _refuse(f"{caller.name} is declared {caller.effect} and called {called}")
 
 
@@ -163,6 +170,7 @@ class _Running:
     ended: bool = False
 
     def __enter__(self) -> None:
+        self.within = _caller()
         self._outer = _running.set(self)
 
     def __exit__(self, *_: object) -> None:

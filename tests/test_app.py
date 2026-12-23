@@ -18,7 +18,14 @@ from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Resolve
 from mcp.shared.exceptions import MCPError
 from mcp.types import ElicitResult, InputRequiredResult
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_validator,
+)
 from typing_extensions import TypeAliasType, TypedDict
 
 from holon.app import App, Confirmed, Context, ToolError, ask, fn
@@ -187,6 +194,7 @@ async def test_a_result_carries_only_what_the_return_type_declares():
     for annotation, value, content in [
         (Item, Row(name="lamp"), {"name": "lamp", "qty": 1}),
         (Item, SimpleNamespace(name="lamp", key="SECRET"), {"name": "lamp", "qty": 1}),
+        (dict[str, JsonValue], {"any": [1, None]}, {"any": [1, None]}),
         (Text, {"value": "ok", "password": "SECRET"}, {"value": "ok"}),
         (Hidden, Hidden(id="1", secret="SECRET"), {"id": "1"}),
         (Order, {"order_id": "1"}, {"orderId": "1"}),
@@ -544,6 +552,13 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
 
         left_behind.append(asyncio.create_task(work()))
 
+    @fn.read
+    async def wait() -> None:
+        """Wait for what another read left behind."""
+        await watch()
+        released.set()
+        await left_behind.pop()
+
     async def confirm(ctx):
         reprice()
 
@@ -562,6 +577,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
         (peek, f"peek {price_changed}"),
         (hide, f"hide {price_changed}"),
         (declared(fn.write, "outer", peek), f"peek {price_changed}"),
+        (wait, f"wait {price_changed}"),
         (remove, f"remove's confirm {price_changed}"),
         (browse, "browse is declared read and called restock, which is declared write"),
         (tidy, "tidy is declared write and called wipe, which is declared destructive"),
@@ -578,8 +594,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
             logged = [each.message for each in caplog.records if "holon" in each.name]
             assert (logged, changed) == ([refusal], [])
         await client.call(watch)
-        released.set()
-        await left_behind[0]
+        await left_behind.pop()
         assert changed == ["price"]
     with pytest.raises(RuntimeError, match=f"peek {price_changed}"):
         peek()
@@ -718,23 +733,6 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
         done = await answer(ada, ElicitResult(action="accept"))
         assert done.structured_content == {"value": "['a'] r1 7"}
         assert ran == ["delete"]
-
-
-@asynchronous
-async def test_a_confirmation_expires():
-    app = offering(
-        fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(proven), confirm_within=0.05
-    )
-    async with connect(app) as client:
-        asked = await client.call_tool("proven", {"it": "a"})
-        await asyncio.sleep(0.1)
-        with pytest.raises(MCPError, match="Invalid or expired requestState"):
-            await client.call_tool(
-                "proven",
-                {"it": "a"},
-                input_responses=dict.fromkeys(asked.input_requests, YES),
-                request_state=asked.request_state,
-            )
 
 
 @asynchronous

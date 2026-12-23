@@ -476,7 +476,8 @@ def _stated(schema: Any, where: str) -> None:
     for key in (*combined, "prefixItems"):
         members += [(where, branch) for branch in schema.get(key, ())]
     for inside, member in [*members, *schema.get("$defs", {}).items()]:
-        _stated(member, inside)
+        if inside != "JsonValue":
+            _stated(member, inside)
 
 
 def _is_object(schema: Mapping[str, Any], defs: Mapping[str, Any]) -> bool:
@@ -658,7 +659,7 @@ class App(MCPServer[Any]):
     """An MCP server offering the ``functions`` declared with ``fn``.
 
     ``page`` is the directory of the app's built page, which functions declared with ``page=True``
-    show. ``confirm_within`` is how many seconds a caller has to answer a confirmation.
+    show.
     """
 
     __holon_app__: ClassVar[Literal[True]] = True
@@ -671,7 +672,6 @@ class App(MCPServer[Any]):
         description: str,
         functions: Sequence[Callable[..., Any]] = (),
         page: Path | None = None,
-        confirm_within: float = 300.0,
         title: str | None = None,
         instructions: str | None = None,
         website_url: str | None = None,
@@ -719,6 +719,6 @@ class App(MCPServer[Any]):
             extensions=extensions,
             middleware=[_accept_without_content],
             request_state_security=RequestStateSecurity(
-                keys=[os.urandom(32)], ttl=confirm_within, bind_principal=_who
+                keys=[os.urandom(32)], bind_principal=_who
             ),
         )

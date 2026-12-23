@@ -44,8 +44,9 @@ An independent reviewer broke the first version of this layer in eleven ways. Th
 undeclared members reaching callers, an accepted confirm usable through another calling app, a function's own lookups
 running before `authorize`, and declarations lost under a decorator. The fixes have not been reviewed.
 
-Still open: an accept with no content is an error, as a TypeScript client sends it; `authorize=None, confirm=""` runs
-with no check; internal wording reaches callers, most of it the MCP SDK's; a plain `MCPServer` given `add_functions`
+Not supported: an accept with no content, as a TypeScript client sends it, since the Python MCP SDK takes an accept
+with its content. Still open: `authorize=None, confirm=""` runs
+with no check; the layer's own confirm key appears in two error messages; a plain `MCPServer` given `add_functions`
 binds a confirm only to what its own settings bind; and the layer registers tools through a private attribute of the
-MCP SDK. The report is `reviews/09-round-2-v3.1-python.md` in the sdk-ts folder, and each finding's status is in that
+MCP SDK, which has to go: the layer should use only what the SDK offers publicly. The report is `reviews/09-round-2-v3.1-python.md` in the sdk-ts folder, and each finding's status is in that
 folder's `STATUS.md`.

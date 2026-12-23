@@ -471,7 +471,7 @@ class App(Own[Tools], Generic[Tools]):
             arguments = tool.get("arguments")
             if not isinstance(arguments, Mapping | None):
                 raise TypeError("ToolCall 'arguments' must be a mapping.")
-            return name, dict(arguments or {})
+            return name, {} if arguments is None else dict(arguments)
         return named(self.Tools, tool, *args, **kwargs)
 
     @overload

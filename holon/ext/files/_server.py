@@ -40,12 +40,9 @@ from pydantic_core import CoreSchema, core_schema
 from holon.ext.files._wire import (
     EXTENSION,
     DownloadTarget,
+    FileRules,
     UploadTarget,
-    accept_lists,
-    accepted_file,
     declared,
-    digest_required,
-    file_alternatives,
     file_input_schema,
     media_type,
     sha256,
@@ -285,12 +282,12 @@ class FileServer:
         ):
             return await call_next(ctx)
         definition = self._tools(name) or {}
-        found: list[tuple[Any, Mapping[str, Any]]] = []
+        found: list[tuple[dict[str, Any], list[FileRules]]] = []
 
-        def collect(value: Any, marked: Mapping[str, Any]) -> Any:
+        def collect(value: Any, rules: list[FileRules]) -> Any:
             if not isinstance(value, dict):
                 return None
-            found.append((value, marked))
+            found.append((value, rules))
             return value
 
         if isinstance(schema := definition.get("inputSchema"), Mapping):
@@ -417,35 +414,29 @@ def _canonical(value: Any) -> Any:
     return value
 
 
-def _check_alternative(
-    file: _FileInput, label: str, candidate: Mapping[str, Any]
-) -> str | None:
-    rules = candidate["x-mcp-file"]
-    max_size = rules.get("maxSize")
-    if isinstance(max_size, int) and file.size > max_size:
+def _check(file: _FileInput, label: str, rules: FileRules) -> str | None:
+    """The digest that ``rules`` require of ``file``, if any."""
+    if rules.max_size is not None and file.size > rules.max_size:
         raise _Refused(
-            f"File {label} is larger than this tool accepts ({max_size} bytes)."
+            f"File {label} is larger than this tool accepts ({rules.max_size} bytes)."
         )
-    if any(
-        not accepted_file(accept, file.mimeType, file.name)
-        for accept in accept_lists(candidate)
-    ):
+    if not rules.accepts(file.mimeType, file.name):
         raise _Refused(f"This tool does not accept the type of file {label}.")
-    verify = digest_required(candidate)
-    digest = file.digest.value if verify and file.digest else None
-    if verify and digest is None:
+    if not rules.digest:
+        return None
+    if file.digest is None:
         raise _Refused(f"File {label} needs a SHA-256 digest.")
-    return digest
+    return file.digest.value
 
 
 def _inspect(
-    found: list[tuple[Any, Mapping[str, Any]]], max_inline_bytes: int
+    found: list[tuple[dict[str, Any], list[FileRules]]], max_inline_bytes: int
 ) -> tuple[dict[str, ReceivedFile], list[tuple[_FileInput, str | None]]]:
     received: dict[str, ReceivedFile] = {}
     owed: list[tuple[_FileInput, str | None]] = []
     seen: set[str] = set()
     inline = 0
-    for value, marked in found:
+    for value, alternatives in found:
         try:
             file = _FileInput.model_validate(value)
         except ValidationError:
@@ -454,20 +445,15 @@ def _inspect(
         if file.id in seen:
             raise _Refused(f"Two file arguments share the id {file.id!r}.")
         seen.add(file.id)
-        first_refusal: _Refused | None = None
-        digest: str | None = None
-        matched = False
-        for candidate in file_alternatives(marked):
+        refusals: list[_Refused] = []
+        for rules in alternatives:
             try:
-                digest = _check_alternative(file, label, candidate)
-                matched = True
+                digest = _check(file, label, rules)
                 break
             except _Refused as refusal:
-                if first_refusal is None:
-                    first_refusal = refusal
-        if not matched:
-            assert first_refusal is not None
-            raise first_refusal
+                refusals.append(refusal)
+        else:
+            raise refusals[0]
         if file.size and "data" not in file.model_fields_set:
             owed.append((file, digest))
             continue

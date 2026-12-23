@@ -8,12 +8,14 @@ import mimetypes
 import os
 import re
 import secrets
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from typing import Annotated, Any, Literal, NotRequired
 
-from jsonschema import Draft202012Validator, SchemaError
+from jsonschema import Draft202012Validator
 from jsonschema.validators import validator_for
 from mcp.types import (
     CallToolResult,
@@ -162,11 +164,6 @@ def media_type(name: str | None, given: str | None) -> str:
     return given or guessed or "application/octet-stream"
 
 
-def digest_required(schema: Mapping[str, Any]) -> bool:
-    required = schema.get("required")
-    return isinstance(required, list) and "digest" in required
-
-
 def declared(
     capabilities: ClientCapabilities | ServerCapabilities | None,
 ) -> Mapping[str, Any] | None:
@@ -187,217 +184,135 @@ async def writing(destination: Path, overwrite: bool) -> AsyncIterator[Path]:
         partial.unlink(missing_ok=True)
 
 
-def _is_json_value(value: Any) -> bool:
-    if value is None or isinstance(value, bool | int | float | str):
-        return True
-    if isinstance(value, list):
-        return all(_is_json_value(item) for item in value)
-    if isinstance(value, dict):
+@dataclass(frozen=True)
+class FileRules:
+    """What one way of satisfying a tool's schema asks of a file argument."""
+
+    max_size: int | None
+    accept: list[list[str]]
+    digest: bool
+
+    def accepts(self, mime_type: str, name: str | None) -> bool:
+        media = mime_type.split(";")[0].strip().lower()
         return all(
-            isinstance(key, str) and _is_json_value(item) for key, item in value.items()
+            any(
+                (name or "").lower().endswith(entry)
+                if entry.startswith(".")
+                else entry == media
+                or (entry.endswith("/*") and media.startswith(entry[:-1]))
+                for entry in entries
+            )
+            for entries in self.accept
         )
-    return False
 
 
-def accept_lists(schema: Mapping[str, Any]) -> list[list[Any]]:
-    if isinstance(all_accept := schema.get("_x_mcp_file_accept_all"), list):
-        return all_accept
-    rules = schema.get("x-mcp-file")
-    accept = rules.get("accept") if isinstance(rules, Mapping) else None
-    return [accept] if isinstance(accept, list) else []
-
-
-def file_alternatives(schema: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    if isinstance(alts := schema.get("_x_mcp_file_alternatives"), list) and alts:
-        return alts
-    return [schema]
-
-
-def accepted_file(accept: Sequence[Any], mime_type: str, name: str | None) -> bool:
-    media = mime_type.split(";")[0].strip().lower()
-    return any(
-        (name or "").lower().endswith(entry)
-        if entry.startswith(".")
-        else entry == media or (entry.endswith("/*") and media.startswith(entry[:-1]))
-        for entry in (item.strip().lower() for item in accept if isinstance(item, str))
+def _file_rules(schemas: Sequence[Mapping[str, Any]]) -> FileRules | None:
+    marks = [
+        mark
+        for schema in schemas
+        if isinstance(mark := schema.get("x-mcp-file"), Mapping)
+    ]
+    if not marks:
+        return None
+    sizes = [size for mark in marks if isinstance(size := mark.get("maxSize"), int)]
+    return FileRules(
+        max_size=min(sizes, default=None),
+        accept=[
+            [entry.strip().lower() for entry in accept if isinstance(entry, str)]
+            for mark in marks
+            if isinstance(accept := mark.get("accept"), list)
+        ],
+        digest=any(
+            isinstance(required := schema.get("required"), list)
+            and "digest" in required
+            for schema in schemas
+        ),
     )
-
-
-def _merge_file_schema(group: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
-    marked = [node for node in group if isinstance(node.get("x-mcp-file"), Mapping)]
-    primary = marked[0]
-    descriptor: dict[str, Any] = {}
-    accepts: list[list[Any]] = []
-    for node in marked:
-        for key, val in node["x-mcp-file"].items():
-            if (
-                key == "maxSize"
-                and isinstance(val, int)
-                and isinstance(descriptor.get("maxSize"), int)
-            ):
-                descriptor["maxSize"] = min(descriptor["maxSize"], val)
-            elif key == "accept" and isinstance(val, list):
-                accepts.append(val)
-                descriptor["accept"] = val
-            else:
-                descriptor[key] = val
-    required: list[str] = []
-    for node in group:
-        req = node.get("required")
-        if isinstance(req, list):
-            for field_name in req:
-                if isinstance(field_name, str) and field_name not in required:
-                    required.append(field_name)
-    merged: dict[str, Any] = {**primary, "x-mcp-file": descriptor}
-    if required:
-        merged["required"] = required
-    if len(accepts) > 1:
-        merged["_x_mcp_file_accept_all"] = accepts
-    return merged
 
 
 def walk_files(
     schema: Mapping[str, Any],
     value: Any,
-    visit: Callable[[Any, Mapping[str, Any]], Any],
+    visit: Callable[[Any, list[FileRules]], Any],
+    *,
+    holds: Callable[[Any], bool] | None = None,
 ) -> Any:
+    """Copy ``value``, replacing each part ``schema`` marks as a file with what ``visit`` returns.
+
+    ``visit`` gets the part and the rules of every way the schema allows it, and returns None to
+    keep it. ``value`` is JSON and skips the union branches it fails, unless it fails all. If its
+    files are not JSON yet, ``holds`` tells which parts hold any: the rest is kept, and no branch is
+    skipped.
+    """
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
     validator: Any = validator_for(schema, default=Draft202012Validator)(schema)
 
-    def matches(val: Any, branch: Mapping[str, Any]) -> bool:
+    def matches(value: Any, branch: Mapping[str, Any]) -> bool:
         try:
-            return next(validator.descend(val, branch), None) is None
-        except (
-            Unresolvable,
-            LookupError,
-            TypeError,
-            ValueError,
-            SchemaError,
-            AttributeError,
-        ):
+            return next(validator.descend(value, branch), None) is None
+        except (Unresolvable, LookupError, TypeError, ValueError, AttributeError):
             return True
 
-    def expand_conj(
-        nodes: Sequence[Any], seen: frozenset[int]
-    ) -> tuple[list[Mapping[str, Any]], frozenset[int]]:
-        pending = list(reversed(nodes))
-        conj: list[Mapping[str, Any]] = []
-        visited = set(seen)
-        while pending:
-            node = pending.pop()
-            if not isinstance(node, Mapping) or (node_id := id(node)) in visited:
-                continue
-            visited.add(node_id)
-            conj.append(node)
-            if isinstance(all_of := node.get("allOf"), list):
-                pending.extend(reversed(all_of))
-            if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
-                try:
-                    pending.append(resolver.lookup(ref).contents)
-                except (Unresolvable, LookupError, TypeError):
-                    pass
-        return conj, frozenset(visited)
+    def expand(value: Any, nodes: Sequence[Any]) -> Iterator[list[Mapping[str, Any]]]:
+        """Each way ``value`` can satisfy all of ``nodes``, as the schemas that then apply."""
+        partial: list[tuple[list[Mapping[str, Any]], set[int], list[Any]]]
+        partial = [([], set(), [*reversed(nodes)])]
+        while partial:
+            way, seen, pending = partial.pop()
+            while pending:
+                node = pending.pop()
+                if not isinstance(node, Mapping) or id(node) in seen:
+                    continue
+                way.append(node)
+                seen.add(id(node))
+                if isinstance(all_of := node.get("allOf"), list):
+                    pending.extend(reversed(all_of))
+                if isinstance(ref := node.get("$ref"), str) and ref.startswith("#"):
+                    with suppress(Unresolvable, LookupError, TypeError):
+                        pending.append(resolver.lookup(ref).contents)
+                if unions := [*branches(value, node)]:
+                    partial.extend(
+                        ([*way], {*seen}, [*pending, *reversed(chosen)])
+                        for chosen in reversed([*product(*unions)])
+                    )
+                    break
+            else:
+                yield way
 
-    def expand_groups(
-        nodes: Sequence[Any],
-        val: Any,
-        json_val: bool,
-        seen: frozenset[int] = frozenset(),
-    ) -> list[list[Mapping[str, Any]]]:
-        conj, visited = expand_conj(nodes, seen)
-        if not conj:
-            return []
-        unions: list[list[Mapping[str, Any]]] = []
-        for node in conj:
-            for key in ("anyOf", "oneOf"):
-                alts = node.get(key)
-                if isinstance(alts, list):
-                    entries = [alt for alt in alts if isinstance(alt, Mapping)]
-                    if entries:
-                        unions.append(entries)
-        if not unions:
-            return [conj]
-        groups: list[tuple[list[Mapping[str, Any]], frozenset[int]]] = [(conj, visited)]
-        for alts in unions:
-            chosen = (
-                [alt for alt in alts if matches(val, alt)] if json_val else []
-            ) or alts
-            next_groups: list[tuple[list[Mapping[str, Any]], frozenset[int]]] = []
-            for base, base_seen in groups:
-                for alt in chosen:
-                    sub_groups = expand_groups([alt], val, json_val, base_seen)
-                    if not sub_groups:
-                        next_groups.append((base, base_seen))
-                    else:
-                        for sub in sub_groups:
-                            next_groups.append(
-                                (base + sub, base_seen | {id(n) for n in sub})
-                            )
-            groups = next_groups
-        return [group for group, _ in groups]
+    def branches(value: Any, node: Mapping[str, Any]) -> Iterator[list[Any]]:
+        for key in ("anyOf", "oneOf"):
+            if isinstance(listed := node.get(key), list):
+                every = [each for each in listed if isinstance(each, Mapping)]
+                if every:
+                    fitting = [
+                        each for each in every if holds is None and matches(value, each)
+                    ]
+                    yield fitting or every
 
-    def walk(groups: list[list[Any]], value: Any) -> Any:
-        json_val = _is_json_value(value)
-        expanded: list[list[Mapping[str, Any]]] = []
-        for group in groups:
-            expanded.extend(expand_groups(group, value, json_val))
+    def walk(ways: list[list[Any]], value: Any) -> Any:
+        if holds is not None and not holds(value):
+            return value
+        expanded = [way for nodes in ways for way in expand(value, nodes) if way]
         if not expanded:
             return value
-        marked_groups = [
-            _merge_file_schema(group)
-            for group in expanded
-            if any(isinstance(node.get("x-mcp-file"), Mapping) for node in group)
-        ]
-        if marked_groups:
-            effective = marked_groups[0]
-            if len(marked_groups) > 1:
-                effective = {**effective, "_x_mcp_file_alternatives": marked_groups}
-            replaced = visit(value, effective)
-            if replaced is not None:
-                return replaced
+        rules = [found for way in expanded if (found := _file_rules(way)) is not None]
+        if rules and (replaced := visit(value, rules)) is not None:
+            return replaced
         if isinstance(value, dict):
-            result: dict[str, Any] = {}
-            for key, item in value.items():
-                next_groups: list[list[Any]] = []
-                for group in expanded:
-                    children: list[Any] = []
-                    for candidate in group:
-                        matched = False
-                        props = candidate.get("properties")
-                        if isinstance(props, Mapping) and key in props:
-                            children.append(props[key])
-                            matched = True
-                        patterns = candidate.get("patternProperties")
-                        if isinstance(patterns, Mapping):
-                            for pattern, sub in patterns.items():
-                                try:
-                                    if re.search(pattern, key):
-                                        children.append(sub)
-                                        matched = True
-                                except re.error:
-                                    pass
-                        if not matched and isinstance(
-                            extra := candidate.get("additionalProperties"), Mapping
-                        ):
-                            children.append(extra)
-                    if children:
-                        next_groups.append(children)
-                result[key] = walk(next_groups, item)
-            return result
+            return {
+                key: walk(
+                    [
+                        [sub for node in way for sub in _member_schemas(node, key)]
+                        for way in expanded
+                    ],
+                    item,
+                )
+                for key, item in value.items()
+            }
         if isinstance(value, list):
             return [
                 walk(
-                    [
-                        children
-                        for group in expanded
-                        if (
-                            children := [
-                                sub
-                                for node in group
-                                if (sub := _item_schema(node, index)) is not None
-                            ]
-                        )
-                    ],
+                    [[_item_schema(node, index) for node in way] for way in expanded],
                     item,
                 )
                 for index, item in enumerate(value)
@@ -405,6 +320,18 @@ def walk_files(
         return value
 
     return walk([[schema]], value)
+
+
+def _member_schemas(schema: Mapping[str, Any], key: str) -> list[Any]:
+    found = []
+    if isinstance(named := schema.get("properties"), Mapping) and key in named:
+        found.append(named[key])
+    if isinstance(patterns := schema.get("patternProperties"), Mapping):
+        for pattern, sub in patterns.items():
+            with suppress(re.error):
+                if re.search(pattern, key):
+                    found.append(sub)
+    return found or [schema.get("additionalProperties")]
 
 
 def _item_schema(schema: Mapping[str, Any], index: int) -> Any:

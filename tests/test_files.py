@@ -667,6 +667,7 @@ SHAPES = {
             file_input_schema(accept=["image/*"], digest=True),
         ]
     },
+    "wide": {"allOf": [{"minLength": 0} for _ in range(1000)] + [IMAGE]},
     "map": {
         "anyOf": [
             {"type": "object", "additionalProperties": ANY},
@@ -710,6 +711,8 @@ async def test_a_file_is_found_and_checked_wherever_the_schema_allows_one(tmp_pa
             ("picture", png, True),
             ("picture_or_text", text, True),
             ("picture_or_text", jpeg, False),
+            ("wide", text, False),
+            ("wide", png, True),
             ("map", {"north": text}, True),
             ("map", {"north": {"title": "North"}}, True),
             ("tuple", [text], True),

@@ -431,31 +431,21 @@ class App(Own[Tools], Generic[Tools]):
             subject: The person's ``principal.subject``.
             actor: The app acting for ``subject``, when it is not this app. Empty strings are omitted.
         """
-        if self._bindings is not None:
-            raise TypeError("act_as is only available on environment-bound apps")
         trimmed = subject.strip()
         if not trimmed:
             raise ValueError("act_as requires a non-empty subject")
-        clean_actor = actor.strip() or None if actor is not None else None
-        return App(
-            self._identity,
-            self._name,
-            self.Tools,
-            None,
-            _override=_UserIdentity(trimmed, clean_actor),
-        )
+        return self._calling_as(_UserIdentity(trimmed, (actor or "").strip() or None))
 
     def as_app(self) -> App[Tools]:
         """Return a view of this app calling as this application itself, with no user principal."""
+        return self._calling_as(_AppIdentity())
+
+    def _calling_as(self, override: _Identity) -> App[Tools]:
         if self._bindings is not None:
-            raise TypeError("as_app is only available on environment-bound apps")
-        return App(
-            self._identity,
-            self._name,
-            self.Tools,
-            None,
-            _override=_AppIdentity(),
-        )
+            raise TypeError(
+                "act_as and as_app are only available on environment-bound apps"
+            )
+        return App(self._identity, self._name, self.Tools, _override=override)
 
     def using(self, options: CallOptions) -> Tools:
         """Return the tools, called with ``options``."""
@@ -478,12 +468,10 @@ class App(Own[Tools], Generic[Tools]):
             name = tool.get("name")
             if not isinstance(name, str) or not name:
                 raise ValueError("ToolCall requires a non-empty string 'name'.")
-            raw_args = tool.get("arguments", {})
-            if raw_args is None:
-                return name, {}
-            if not isinstance(raw_args, Mapping):
+            arguments = tool.get("arguments")
+            if not isinstance(arguments, Mapping | None):
                 raise TypeError("ToolCall 'arguments' must be a mapping.")
-            return name, dict(raw_args)
+            return name, {} if arguments is None else dict(arguments)
         return named(self.Tools, tool, *args, **kwargs)
 
     @overload
@@ -704,13 +692,10 @@ class App(Own[Tools], Generic[Tools]):
                         yield client
                     except Exception as error:  # noqa: BLE001
                         failure = error
-        except ExceptionGroup as group:
+        except Exception as error:
             if failure is None:
-                if len(group.exceptions) == 1:
-                    raise group.exceptions[0] from None
-                raise
-        except Exception:
-            if failure is None:
+                if isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+                    raise error.exceptions[0] from None
                 raise
         if failure is not None:
             raise failure

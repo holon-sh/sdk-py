@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import atexit
 import base64
 import contextvars
-import hashlib
 import json
 import os
 import secrets
 import shutil
-import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -39,18 +36,13 @@ from mcp.types import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_core import CoreSchema, core_schema
-from starlette import status
-from starlette.requests import ClientDisconnect, Request
-from starlette.responses import FileResponse, Response
-from starlette.routing import Route, Router
 
 from holon.ext.files._wire import (
     EXTENSION,
     DownloadTarget,
+    FileRules,
     UploadTarget,
-    b64url,
     declared,
-    digest_required,
     file_input_schema,
     media_type,
     sha256,
@@ -290,12 +282,12 @@ class FileServer:
         ):
             return await call_next(ctx)
         definition = self._tools(name) or {}
-        found: list[tuple[Any, Mapping[str, Any]]] = []
+        found: list[tuple[dict[str, Any], list[FileRules]]] = []
 
-        def collect(value: Any, marked: Mapping[str, Any]) -> Any:
+        def collect(value: Any, rules: list[FileRules]) -> Any:
             if not isinstance(value, dict):
                 return None
-            found.append((value, marked))
+            found.append((value, rules))
             return value
 
         if isinstance(schema := definition.get("inputSchema"), Mapping):
@@ -422,34 +414,46 @@ def _canonical(value: Any) -> Any:
     return value
 
 
+def _check(file: _FileInput, label: str, rules: FileRules) -> str | None:
+    """The digest that ``rules`` require of ``file``, if any."""
+    if rules.max_size is not None and file.size > rules.max_size:
+        raise _Refused(
+            f"File {label} is larger than this tool accepts ({rules.max_size} bytes)."
+        )
+    if not rules.accepts(file.mimeType, file.name):
+        raise _Refused(f"This tool does not accept the type of file {label}.")
+    if not rules.digest:
+        return None
+    if file.digest is None:
+        raise _Refused(f"File {label} needs a SHA-256 digest.")
+    return file.digest.value
+
+
 def _inspect(
-    found: list[tuple[Any, Mapping[str, Any]]], max_inline_bytes: int
+    found: list[tuple[dict[str, Any], list[FileRules]]], max_inline_bytes: int
 ) -> tuple[dict[str, ReceivedFile], list[tuple[_FileInput, str | None]]]:
     received: dict[str, ReceivedFile] = {}
     owed: list[tuple[_FileInput, str | None]] = []
     seen: set[str] = set()
     inline = 0
-    for value, marked in found:
+    for value, alternatives in found:
         try:
             file = _FileInput.model_validate(value)
         except ValidationError:
             raise _Refused("A file argument is not a valid FileInput.") from None
         label = repr(file.name or file.id)
-        rules = marked["x-mcp-file"]
         if file.id in seen:
             raise _Refused(f"Two file arguments share the id {file.id!r}.")
         seen.add(file.id)
-        max_size, accept = rules.get("maxSize"), rules.get("accept")
-        if isinstance(max_size, int) and file.size > max_size:
-            raise _Refused(
-                f"File {label} is larger than this tool accepts ({max_size} bytes)."
-            )
-        if isinstance(accept, list) and not _accepted(accept, file.mimeType, file.name):
-            raise _Refused(f"This tool does not accept the type of file {label}.")
-        verify = digest_required(marked)
-        digest = file.digest.value if verify and file.digest else None
-        if verify and digest is None:
-            raise _Refused(f"File {label} needs a SHA-256 digest.")
+        refusals: list[_Refused] = []
+        for rules in alternatives:
+            try:
+                digest = _check(file, label, rules)
+                break
+            except _Refused as refusal:
+                refusals.append(refusal)
+        else:
+            raise refusals[0]
         if file.size and "data" not in file.model_fields_set:
             owed.append((file, digest))
             continue
@@ -468,166 +472,3 @@ def _inspect(
     if inline > max_inline_bytes:
         raise _Refused("The inline file data is larger than this server accepts.")
     return received, owed
-
-
-def _accepted(accept: list[Any], mime_type: str, name: str | None) -> bool:
-    media = mime_type.split(";")[0].strip().lower()
-    return any(
-        (name or "").lower().endswith(entry)
-        if entry.startswith(".")
-        else entry == media or (entry.endswith("/*") and media.startswith(entry[:-1]))
-        for entry in (item.strip().lower() for item in accept if isinstance(item, str))
-    )
-
-
-def _rfc3339(when: float) -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
-
-
-def _hash_file(path: Path) -> str:
-    with path.open("rb") as source:
-        return b64url(hashlib.file_digest(source, "sha256").digest())
-
-
-class LocalStorage:
-    """``Storage`` in a local directory, for a single server process.
-
-    Mount ``app`` at ``{MCP address}{path}``.
-
-    Args:
-        root: Directory for files. Defaults to a temporary directory.
-        path: Where ``app`` is mounted, relative to the MCP address.
-    """
-
-    def __init__(
-        self, root: str | os.PathLike[str] | None = None, *, path: str = "/files"
-    ) -> None:
-        self._root = None if root is None else Path(root)
-        self._path = path.rstrip("/")
-        self._codec = AESGCMRequestStateCodec([os.urandom(32)])
-        self._files: dict[Path, float] = {}
-        self._nonces: dict[str, float] = {}
-        self.app = Router(
-            routes=[
-                Route("/u/{token}", self._put, methods=["PUT"]),
-                Route("/d/{token}", self._get, methods=["GET"]),
-            ]
-        )
-
-    async def issue(
-        self, key: str, size: int, mime_type: str, expires_at: float
-    ) -> UploadTarget:
-        self._sweep()
-        now = time.time()
-        start_by = now + (expires_at - now) / 2
-        return {
-            "path": f"{self._path}/u/{self._seal('u', start_by, key, size, expires_at)}",
-            "method": "PUT",
-            "credentials": "omit",
-            "expiresAt": _rfc3339(start_by),
-        }
-
-    async def confirm(self, key: str, size: int, digest: str | None) -> Path | None:
-        path = self._dir("u") / key
-        if not path.is_file() or path.stat().st_size != size:
-            return None
-        if digest is not None and digest != await anyio.to_thread.run_sync(
-            _hash_file, path
-        ):
-            return None
-        return path
-
-    async def consume(self, nonce: str, expires_at: float) -> bool:
-        self._sweep()
-        if nonce in self._nonces:
-            return False
-        self._nonces[nonce] = expires_at
-        return True
-
-    async def publish(
-        self, source: Path | bytes, name: str | None, mime_type: str, expires_at: float
-    ) -> DownloadTarget:
-        self._sweep()
-        path = self._dir("d") / secrets.token_hex(16)
-        if isinstance(source, bytes):
-            await anyio.Path(path).write_bytes(source)
-        else:
-            await anyio.to_thread.run_sync(shutil.copyfile, source, path)
-        self._files[path] = expires_at
-        token = self._seal("d", expires_at, path.name, name, mime_type)
-        target: DownloadTarget = {
-            "mimeType": mime_type,
-            "size": path.stat().st_size,
-            "digest": {
-                "algorithm": "sha-256",
-                "value": await anyio.to_thread.run_sync(_hash_file, path),
-            },
-            "path": f"{self._path}/d/{token}",
-            "credentials": "omit",
-            "expiresAt": _rfc3339(expires_at),
-        }
-        if name is not None:
-            target["name"] = name
-        return target
-
-    def _dir(self, kind: str) -> Path:
-        if self._root is None:
-            self._root = Path(tempfile.mkdtemp(prefix="holon-files-"))
-            atexit.register(shutil.rmtree, self._root, ignore_errors=True)
-        directory = self._root / kind
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return directory
-
-    def _sweep(self) -> None:
-        now = time.time()
-        for path in [path for path, until in self._files.items() if until <= now]:
-            del self._files[path]
-            path.unlink(missing_ok=True)
-        self._nonces = {n: until for n, until in self._nonces.items() if until > now}
-
-    def _seal(self, kind: str, until: float, *claims: object) -> str:
-        return self._codec.seal(json.dumps([kind, until, *claims]).encode())
-
-    def _unseal(self, request: Request, kind: str) -> list[Any] | None:
-        try:
-            claims = json.loads(self._codec.unseal(request.path_params["token"]))
-        except (InvalidRequestState, ValueError):
-            return None
-        if claims[0] != kind or claims[1] <= time.time():
-            return None
-        return list(claims[2:])
-
-    async def _put(self, request: Request) -> Response:
-        claims = self._unseal(request, "u")
-        if claims is None:
-            return Response(status_code=status.HTTP_404_NOT_FOUND)
-        key, size, keep_until = claims
-        staged = self._dir("u") / key
-        if staged.exists():  # One write: the target is spent.
-            return Response(status_code=status.HTTP_409_CONFLICT)
-        written = 0
-        try:
-            if request.headers.get("content-length") != str(size):
-                raise ValueError("not the declared size")
-            async with (
-                writing(staged, overwrite=False) as partial,
-                await anyio.open_file(partial, "xb") as out,
-            ):
-                async for chunk in request.stream():
-                    written += len(chunk)
-                    if written > size:
-                        raise ValueError("more than the declared size")
-                    await out.write(chunk)
-                if written != size:
-                    raise ValueError("less than the declared size")
-        except (ValueError, OSError, ClientDisconnect):
-            return Response(status_code=status.HTTP_400_BAD_REQUEST)
-        self._files[staged] = keep_until
-        return Response(status_code=status.HTTP_201_CREATED)
-
-    async def _get(self, request: Request) -> Response:
-        claims = self._unseal(request, "d")
-        if claims is None:
-            return Response(status_code=status.HTTP_404_NOT_FOUND)
-        file, name, mime_type = claims
-        return FileResponse(self._dir("d") / file, media_type=mime_type, filename=name)

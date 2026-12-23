@@ -22,9 +22,9 @@ uv add --dev holon-types
 uvx create-holon-app foo
 ```
 
-## Invoking MCP Servers
+## Invoking MCP servers
 
-Declare dependencies under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) beside the server, here the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
+List the MCP servers your app uses under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) next to your server. This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
 
 ```json
 {
@@ -49,7 +49,7 @@ Declare dependencies under `sh.holon.requires` in a [`server.json`](https://mode
 uv run holon types check
 ```
 
-A wrong tool name or argument is a type error:
+This checks your calls against each server's tools. A misspelled tool name or a wrong argument fails the check:
 
 ```python
 from holon.apps import apps
@@ -57,14 +57,25 @@ from holon.apps import apps
 await apps.huggingface.tools.hub_repo_search(query="llama")
 
 await apps.huggingface.tools.hub_repo_search(limit="3")
-# error: Argument "limit" to "hub_repo_search" of "HuggingfaceTools" has incompatible type "str"; expected "float"  [arg-type]
+# error: Argument "limit" to "hub_repo_search" of "Huggingface" has incompatible type "str"; expected "float"  [arg-type]
 
 await apps.huggingface.tools.hub_repo_details()
-# error: Missing named argument "repo_ids" for "hub_repo_details" of "HuggingfaceTools"  [call-arg]
+# error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
 
 await apps.huggingface.tools.hub_search(query="llama")
-# error: "HuggingfaceTools" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
+# error: "Huggingface" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
 ```
+
+## Acting on behalf of a user or the app
+
+Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, narrow the client view:
+
+```python
+await apps.agent.act_as(subject).tools.run(prompt=prompt)
+await apps.agent.as_app().tools.health()
+```
+
+Pass `actor="<other-app>"` to `act_as` only when acting on behalf of another app whose `mayAct` lists this app.
 
 ## Community
 

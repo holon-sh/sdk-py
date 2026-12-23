@@ -1,61 +1,107 @@
 import asyncio
 
-import httpx2
 import pytest
+from generated import generated
+from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
 
-from holon.client import Apps
-from holon.ext.files import File
+from holon.client import App, Own, ToolCall
+from holon.ext.files import EXTENSION, File, file_input_schema
 
-IDENTITY = {"name": "planner", "version": "1", "requires": {}}
-CONTRACTS = {
-    "approvals": {"tools": [{"name": "request", "inputSchema": {}}]},
-    "reports": {"tools": [{"name": "send_digest", "inputSchema": {}}]},
-}
+IDENTITY = {"name": "planner", "version": "1"}
 
 
-def test_prepared_calls_are_sent_as_the_wire_object():
+def answering(middleware):
+    server = Server("peer")
+    server.extensions[EXTENSION] = {"maxInlineBytes": 1024}
+    server.middleware.insert(0, middleware)
+    return server.streamable_http_app(stateless_http=True, json_response=True)
+
+
+@asynchronous
+async def test_a_prepared_call_travels_as_data_and_the_app_that_receives_it_runs_it():
     received = []
 
     async def record(ctx, call_next):
-        if ctx.method == "tools/call":
-            received.append(ctx.params["arguments"])
+        received.append((ctx.params["name"], ctx.params["arguments"]))
         return {"resultType": "complete", "content": []}
 
-    server = Server("approvals")
-    server.middleware.insert(0, record)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
-    binding = {
-        "endpoint": "http://127.0.0.1:8000/mcp",
-        "http_client": lambda: httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app)
-        ),
-    }
-    apps = Apps(IDENTITY, CONTRACTS, dict.fromkeys(CONTRACTS, binding), own="planner")
-    with pytest.raises(TypeError):
-        apps.planner.tools.plan_week()
+    app = answering(record)
+    bindings = dict.fromkeys(("approvals", "planner"), asgi_binding(app))
+    request = {"name": "request", "inputSchema": {"type": "object"}}
+    approvals = App(IDENTITY, "approvals", generated(request), bindings)
+    plan_week = {"name": "plan.week", "inputSchema": {"type": "object"}}
+    own = Own("planner", generated(plan_week))
+    planner = App(IDENTITY, "planner", bindings=bindings)
 
-    async def main():
-        async with app.router.lifespan_context(app):
-            await apps.approvals.tools.request(
-                calls=[apps.reports.tools.send_digest.prepare(channel="C1")],
-                then={"own": apps.planner.tools.plan_week.prepare()},
-            )
-            with pytest.raises(ValueError, match="takes no file"):
-                await apps.approvals.tools.request(
-                    calls=[apps.reports.tools.send_digest.prepare(body=File(b"x"))]
-                )
-
-    asyncio.run(main())
-    assert received == [
-        {
-            "calls": [
-                {
-                    "app": "reports",
-                    "name": "send_digest",
-                    "arguments": {"channel": "C1"},
-                }
-            ],
-            "then": {"own": {"app": "planner", "name": "plan_week", "arguments": {}}},
+    async with app.router.lifespan_context(app):
+        prepared = own.prepare(own.Tools.plan_week, week=12)
+        await approvals.tools.request(calls=[prepared])
+        [(_, arguments)] = received
+        [carried] = arguments["calls"]
+        assert carried == {
+            "app": "planner",
+            "name": "plan.week",
+            "arguments": {"week": 12},
         }
-    ]
+        await planner.call_tool(ToolCall(carried))
+        assert received[1:] == [("plan.week", {"week": 12})]
+
+        with pytest.raises(ValueError):
+            await approvals.call_tool(prepared)
+        with pytest.raises(TypeError):
+            await planner.call_tool(prepared, None, week=13)
+        with pytest.raises(ValueError):
+            unsendable = own.prepare(own.Tools.plan_week, notes=File(b"x"))
+            await approvals.tools.request(calls=[unsendable])
+    assert len(received) == 2
+
+
+@asynchronous
+async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs():
+    calls, released = [], asyncio.Event()
+
+    def page(name, properties, **more):
+        schema = {"type": "object", "properties": properties}
+        tools = [{"name": name, "inputSchema": schema}]
+        cached = {"ttlMs": 0, "cacheScope": "public"}
+        return {"resultType": "complete", "tools": tools, **cached, **more}
+
+    async def paged(cursor):
+        if cursor is None:
+            return page("health", {}, nextCursor="")
+        return page("save", {"file": file_input_schema()})
+
+    async def looping(cursor):
+        return page("health", {}, nextCursor="again")
+
+    async def stalled(cursor):
+        await released.wait()
+
+    listing = paged
+
+    async def handle(ctx, call_next):
+        if ctx.method == "tools/list":
+            return await listing((ctx.params or {}).get("cursor"))
+        if ctx.method == "tools/call":
+            calls.append(ctx.params["arguments"])
+            return {"resultType": "complete", "content": []}
+        return await call_next(ctx)
+
+    app = answering(handle)
+    files = App(IDENTITY, "files", bindings={"files": asgi_binding(app)})
+    arguments = {"file": File(b"hi", name="a.txt")}
+    save = ToolCall(app="files", name="save", arguments=arguments)
+
+    async with app.router.lifespan_context(app):
+        await files.call_tool(save)
+        listing = looping
+        with pytest.raises(RuntimeError):
+            await files.call_tool(save)
+        listing = stalled
+        with pytest.raises(TimeoutError):
+            await files.call_tool(save, {"timeout": 0.05})
+        released.set()
+
+    [sent] = calls
+    assert sent["file"]["name"] == "a.txt"

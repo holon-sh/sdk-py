@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+import time
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import partial
-from types import SimpleNamespace
 from typing import (
     Any,
     Generic,
@@ -14,17 +22,20 @@ from typing import (
     TypeAlias,
     TypedDict,
     TypeVar,
+    overload,
 )
 
+import anyio
 import httpx2
-import jsonschema
-from jsonschema.protocols import Validator
 from mcp import Client
 from mcp.client import Transport
 from mcp.client.extension import ClientExtension
 from mcp.client.session import ClientRequestContext
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    HEADER_MISMATCH,
     LATEST_PROTOCOL_VERSION,
     CallToolRequest,
     CallToolRequestParams,
@@ -37,13 +48,27 @@ from mcp.types import (
     Implementation,
     InputRequiredResult,
     InputResponses,
+    ListToolsResult,
+    PaginatedRequestParams,
     RequestParamsMeta,
     Result,
     TextContent,
+    Tool,
 )
 from pydantic import TypeAdapter
 
-from holon._schema import exact
+import holon.context as _holon_context
+from holon._generated import (
+    Arguments,
+    Caller,
+    Generated,
+    Method,
+    Output,
+    definition,
+    definitions,
+    named,
+    validate,
+)
 from holon._tasks import (
     DETAILED,
     STARTED,
@@ -59,8 +84,7 @@ from holon._tasks import (
     UpdateParams,
     WorkingTask,
 )
-from holon.context import _acting, _request
-from holon.ext.events import AppEvents
+from holon.context import _request
 from holon.ext.files._client import (
     FILES,
     OutcomeUnknownError,
@@ -71,23 +95,23 @@ from holon.ext.files._client import (
 from holon.ext.files._wire import CALL_RESULT, UploadRequiredResult
 
 __all__ = [
-    "Apps",
+    "App",
     "Binding",
     "CallOptions",
     "CancelledTask",
-    "CompleteResult",
     "CompletedTask",
     "CreateTaskResult",
     "DetailedTask",
     "FailedTask",
     "InputRequiredTask",
+    "Own",
     "ToolCall",
     "ToolCallError",
     "ToolResult",
     "WorkingTask",
 ]
 
-Output = TypeVar("Output")
+Tools = TypeVar("Tools", bound=Generated)
 Reply = TypeVar("Reply", bound=Result)
 
 
@@ -129,7 +153,7 @@ ToolResult: TypeAlias = CompleteResult[Output] | ErrorResult | InputRequiredResu
 
 
 class CallOptions(TypedDict, total=False):
-    """Options for one call, passed positionally before the tool's arguments."""
+    """Options for one call: ``using(options)``, or passed positionally before the tool's arguments."""
 
     timeout: float | None
     input_responses: InputResponses | None
@@ -139,14 +163,18 @@ class CallOptions(TypedDict, total=False):
 
 
 class ToolCall(dict[str, object]):
-    """A tool call as data, ``{"app", "name", "arguments"}``, from ``apps.<app>.tools.<tool>.prepare``.
+    """A tool call as data, ``{"app", "name", "arguments"}``, from ``apps.<app>.prepare``.
 
-    It never runs here: pass it in another tool call's arguments, and the app that receives it runs it.
+    It never runs here: pass it in another tool call's arguments, and the receiving app runs it
+    through ``App.call_tool`` or ``App.start_task``.
     """
 
 
-class ToolCallError(RuntimeError):
+class ToolCallError(ToolError, RuntimeError):
     """Raised by ``tools.<name>`` when a tool fails or needs input.
+
+    Subclasses ``mcp.server.mcpserver.exceptions.ToolError`` so uncaught peer errors inside
+    an ``MCPServer`` tool surface their detail to callers instead of a generic failure.
 
     Attributes:
         result: The error or input-required result.
@@ -174,10 +202,83 @@ class ToolCallError(RuntimeError):
         super().__init__(f"{app}.{tool}: {message}")
 
 
+@dataclass(frozen=True)
+class _UserIdentity:
+    subject: str
+    actor: str | None = None
+
+
+@dataclass(frozen=True)
+class _AppIdentity:
+    pass
+
+
+_Identity: TypeAlias = _UserIdentity | _AppIdentity
+
+
+class _HolonAuth(httpx2.Auth):
+    def __init__(self, override: _Identity | None, token: str | None) -> None:
+        self._override = override
+        self._token = token
+        self._request = None if override is not None else _request.get()
+
+    def auth_flow(
+        self, request: httpx2.Request
+    ) -> Generator[httpx2.Request, httpx2.Response, None]:
+        if self._token:
+            request.headers["Authorization"] = f"Bearer {self._token}"
+        if isinstance(self._override, _UserIdentity):
+            request.headers["X-Holon-Subject"] = self._override.subject
+            if self._override.actor is not None:
+                request.headers["X-Holon-Actor"] = self._override.actor
+        elif not isinstance(self._override, _AppIdentity):
+            current = self._request
+            if current is None:
+                if _holon_context._serving_on_platform > 0:
+                    raise RuntimeError(
+                        "Cannot call an environment-bound dependency outside an active request without act_as(...) or as_app()."
+                    )
+            elif current.ended:
+                if current.token and current.authenticated:
+                    raise RuntimeError(
+                        "Cannot call an environment-bound dependency after its request has ended without act_as(...) or as_app()."
+                    )
+            elif current.token:
+                if current.expires_at is not None and time.time() >= current.expires_at:
+                    raise RuntimeError(
+                        "The active request's caller context has expired; long-running work must call dependencies with act_as(...) or as_app()."
+                    )
+                request.headers["X-Holon-Context"] = current.token
+        yield request
+
+
 async def _declare_elicitation(
     context: ClientRequestContext, params: ElicitRequestParams
 ) -> ElicitResult:
     return ElicitResult(action="decline")
+
+
+async def _find_tool(client: Client, name: str, timeout: float | None) -> Tool | None:
+    cursor: str | None = None
+    seen: set[str] = set()
+    with anyio.fail_after(timeout):
+        for _ in range(1000):
+            params = (
+                PaginatedRequestParams(cursor=cursor) if cursor is not None else None
+            )
+            page = await client.session.list_tools(params=params)
+            for item in page.tools:
+                if item.name == name:
+                    return item
+            if page.next_cursor is None:
+                return None
+            if page.next_cursor in seen:
+                raise RuntimeError(
+                    f"tools/list pagination repeated cursor {page.next_cursor!r}"
+                )
+            seen.add(page.next_cursor)
+            cursor = page.next_cursor
+        raise RuntimeError("tools/list pagination exceeded page limit")
 
 
 async def _send(
@@ -191,6 +292,7 @@ async def _send(
     elicit = options.get("elicit")
     responses, state = options.get("input_responses"), options.get("request_state")
     answered = 0
+    refreshed = False
     while True:
         try:
             result = await client.session.send_request(
@@ -207,6 +309,15 @@ async def _send(
                 request_read_timeout_seconds=options.get("timeout"),
             )
         except Exception as error:
+            if (
+                isinstance(error, MCPError)
+                and error.error.code == HEADER_MISMATCH
+                and not refreshed
+                and not transfers.uploaded
+            ):
+                refreshed = True
+                await _find_tool(client, name, options.get("timeout"))
+                continue
             if transfers.uploaded:
                 raise OutcomeUnknownError(
                     f"{transfers.label}: the outcome is unknown; the call failed after its files were sent"
@@ -217,83 +328,234 @@ async def _send(
             continue
         if not (elicit and answered < 10 and isinstance(result, InputRequiredResult)):
             return result
+        requests = result.input_requests or {}
+        if not requests or any(
+            not isinstance(req, ElicitRequest) for req in requests.values()
+        ):
+            return result
         answered += 1
         responses = {
-            key: await elicit(request.params)
-            for key, request in (result.input_requests or {}).items()
-            if isinstance(request, ElicitRequest)
+            key: await elicit(req.params)
+            for key, req in requests.items()
+            if isinstance(req, ElicitRequest)
         }
+        if result.request_state is None:
+            await transfers.finish_deferred(client, timeout=options.get("timeout"))
         state = result.request_state
 
 
-class _App:
+class Own(Generic[Tools]):
+    """The application's own tools, as ``apps.<own>``. They can only be prepared.
+
+    Args:
+        name: The application's own name.
+        tools: The generated class of its tools. Refer to a tool as ``apps.<own>.Tools.<tool>``.
+    """
+
+    def __init__(self, name: str, tools: type[Tools]) -> None:
+        self.Tools = tools
+        self._name = name
+
+    def prepare(
+        self,
+        tool: Method[Tools, Arguments, object],
+        /,
+        *args: Arguments.args,
+        **kwargs: Arguments.kwargs,
+    ) -> ToolCall:
+        """Return the call as a :class:`ToolCall` instead of running it."""
+        name, arguments = named(self.Tools, tool, *args, **kwargs)
+        return ToolCall(app=self._name, name=name, arguments=arguments)
+
+
+class _DynamicTools:
+    def __init__(self, caller: Caller) -> None:
+        pass
+
+
+class App(Own[Tools], Generic[Tools]):
+    """A dependency, as ``apps.<name>``.
+
+    ``tools.<tool>`` returns structured output or raises :class:`ToolCallError`, and ``call_tool``
+    returns the full result. Environment-bound apps inherit the caller of the active request and
+    expose ``act_as(...)`` and ``as_app()`` views to override identity per call. Construct without
+    ``tools`` to execute dynamic :class:`ToolCall` payloads against a peer known only at runtime.
+
+    Args:
+        identity: The application's name and version.
+        name: The dependency's name.
+        tools: The generated class of its tools, or ``None`` for dynamic :class:`ToolCall` dispatch.
+        bindings: Connection settings by name. When given, only these dependencies are available.
+    """
+
+    @overload
     def __init__(
         self,
+        identity: Mapping[str, str],
         name: str,
-        identity: dict[str, Any],
-        contract: dict[str, Any] | None,
-        binding: Binding | None,
-    ) -> None:
-        self._name = name
-        self._identity = identity
-        self._binding = binding
-        self._validators: dict[str, Validator] = {}
-        self._definitions: dict[str, dict[str, Any]] = (
-            {}
-            if contract is None
-            else {tool["name"]: tool for tool in contract["tools"]}
-        )
-        self.tools = SimpleNamespace(
-            **{
-                name: _Tool(self, tool)
-                for name, tool in self._definitions.items()
-                if not name.startswith("_")
-            }
-        )
-        self.ext = SimpleNamespace(events=AppEvents(self, contract))
-
-    async def call_tool(
+        tools: type[Tools],
+        bindings: Mapping[str, Binding] | None = None,
+        *,
+        _override: _Identity | None = None,
+    ) -> None: ...
+    @overload
+    def __init__(
+        self: App[_DynamicTools],
+        identity: Mapping[str, str],
+        name: str,
+        tools: None = None,
+        bindings: Mapping[str, Binding] | None = None,
+        *,
+        _override: _Identity | None = None,
+    ) -> None: ...
+    def __init__(
         self,
+        identity: Mapping[str, str],
         name: str,
-        options: CallOptions | None = None,
-        /,
-        **arguments: object,
-    ) -> CallToolResult | InputRequiredResult:
-        """Call a tool and return its full MCP result.
+        tools: type[Tools] | None = None,
+        bindings: Mapping[str, Binding] | None = None,
+        *,
+        _override: _Identity | None = None,
+    ) -> None:
+        resolved: type[Any] = _DynamicTools if tools is None else tools
+        super().__init__(name, resolved)
+        self.tools: Tools = self.using({})
+        self._identity = identity
+        self._bindings = bindings
+        self._override = _override
+
+    def act_as(self, subject: str, *, actor: str | None = None) -> App[Tools]:
+        """Return a view of this app calling on behalf of ``subject`` (RFC 8693).
 
         Args:
-            name: Tool name.
-            options: Timeout, input responses, request state, metadata, and ``elicit``.
-            **arguments: Tool input. Pass a ``holon.ext.files.File`` where the tool takes a file.
-
-        Returns:
-            The complete result, or an input-required result for questions left unanswered.
-
-        Raises:
-            ValueError: The output does not match the contract, or the dependency is undeclared.
-            RuntimeError: The dependency has no endpoint.
-            holon.ext.files.FileTransferError: A file was not sent; the tool did not run.
-            holon.ext.files.OutcomeUnknownError: The call failed after its files were sent.
+            subject: The person's ``principal.subject``.
+            actor: The app acting for ``subject``, when it is not this app. Empty strings are omitted.
         """
-        return await self._call(name, options, arguments, [FILES], CALL_RESULT)
+        trimmed = subject.strip()
+        if not trimmed:
+            raise ValueError("act_as requires a non-empty subject")
+        return self._calling_as(_UserIdentity(trimmed, (actor or "").strip() or None))
 
-    async def start_task(
+    def as_app(self) -> App[Tools]:
+        """Return a view of this app calling as this application itself, with no user principal."""
+        return self._calling_as(_AppIdentity())
+
+    def _calling_as(self, override: _Identity) -> App[Tools]:
+        if self._bindings is not None:
+            raise TypeError(
+                "act_as and as_app are only available on environment-bound apps"
+            )
+        return App(self._identity, self._name, self.Tools, _override=override)
+
+    def using(self, options: CallOptions) -> Tools:
+        """Return the tools, called with ``options``."""
+        return self.Tools(_Calls(self, options))
+
+    def _resolve_call(
         self,
-        name: str,
+        tool: ToolCall | Method[Tools, Arguments, object],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        if isinstance(tool, Mapping):
+            if args or kwargs:
+                raise TypeError(
+                    "ToolCall carries its own arguments; pass options only."
+                )
+            app = tool.get("app")
+            if app != self._name:
+                raise ValueError(f"ToolCall targets app {app!r}, not {self._name!r}.")
+            name = tool.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError("ToolCall requires a non-empty string 'name'.")
+            arguments = tool.get("arguments")
+            if not isinstance(arguments, Mapping | None):
+                raise TypeError("ToolCall 'arguments' must be a mapping.")
+            return name, {} if arguments is None else dict(arguments)
+        return named(self.Tools, tool, *args, **kwargs)
+
+    @overload
+    async def call_tool(
+        self,
+        tool: ToolCall,
         options: CallOptions | None = None,
         /,
-        **arguments: object,
-    ) -> CallToolResult | InputRequiredResult | CreateTaskResult:
-        return await self._call(name, options, arguments, [FILES, TASKS], STARTED)
+    ) -> ToolResult[object]: ...
+    @overload
+    async def call_tool(
+        self,
+        tool: Method[Tools, Arguments, CallToolResult],
+        options: CallOptions | None = None,
+        /,
+        *args: Arguments.args,
+        **kwargs: Arguments.kwargs,
+    ) -> ToolResult[object]: ...
+    @overload
+    async def call_tool(
+        self,
+        tool: Method[Tools, Arguments, Output],
+        options: CallOptions | None = None,
+        /,
+        *args: Arguments.args,
+        **kwargs: Arguments.kwargs,
+    ) -> ToolResult[Output]: ...
+    async def call_tool(
+        self,
+        tool: ToolCall | Method[Tools, Arguments, object],
+        options: CallOptions | None = None,
+        /,
+        *args: Arguments.args,
+        **kwargs: Arguments.kwargs,
+    ) -> object:
+        """Call a tool or execute a prepared :class:`ToolCall` and return its full MCP result."""
+        name, arguments = self._resolve_call(tool, args, kwargs)
+        return await self._complete(name, options or {}, arguments)
+
+    @overload
+    async def start_task(
+        self,
+        tool: ToolCall,
+        options: CallOptions | None = None,
+        /,
+    ) -> ToolResult[object] | CreateTaskResult: ...
+    @overload
+    async def start_task(
+        self,
+        tool: Method[Tools, Arguments, CallToolResult],
+        options: CallOptions | None = None,
+        /,
+        *args: Arguments.args,
+        **kwargs: Arguments.kwargs,
+    ) -> ToolResult[object] | CreateTaskResult: ...
+    @overload
+    async def start_task(
+        self,
+        tool: Method[Tools, Arguments, Output],
+        options: CallOptions | None = None,
+        /,
+        *args: Arguments.args,
+        **kwargs: Arguments.kwargs,
+    ) -> ToolResult[Output] | CreateTaskResult: ...
+    async def start_task(
+        self,
+        tool: ToolCall | Method[Tools, Arguments, object],
+        options: CallOptions | None = None,
+        /,
+        *args: Arguments.args,
+        **kwargs: Arguments.kwargs,
+    ) -> object:
+        name, arguments = self._resolve_call(tool, args, kwargs)
+        started: CallToolResult | InputRequiredResult | CreateTaskResult
+        started = await self._call(
+            name, options or {}, arguments, [FILES, TASKS], STARTED
+        )
+        return started
 
     async def get_task(
         self, task_id: str, *, timeout: float | None = None
     ) -> DetailedTask:
         request = TaskRequest(method="tasks/get", params=TaskParams(task_id=task_id))
-        transfers = Transfers(
-            f"{self._name}.{task_id}",
-            self._binding.get("file_origins") if self._binding else None,
-        )
+        transfers = Transfers(f"{self._name}.{task_id}")
         task = await self._task(request, DETAILED, timeout, transfers)
         if isinstance(task, CompletedTask):
             remember(task.result, transfers)
@@ -314,36 +576,53 @@ class _App:
         request = TaskRequest(method="tasks/cancel", params=TaskParams(task_id=task_id))
         await self._task(request, EmptyResult, timeout)
 
+    async def _complete(
+        self, name: str, options: CallOptions, arguments: dict[str, Any]
+    ) -> CallToolResult | InputRequiredResult:
+        return await self._call(name, options, arguments, [FILES], CALL_RESULT)
+
     async def _call(
         self,
         name: str,
-        options: CallOptions | None,
+        options: CallOptions,
         arguments: dict[str, Any],
         extensions: Sequence[ClientExtension],
         decode: TypeAdapter[UploadRequiredResult | Reply],
     ) -> Reply:
-        options = options or {}
-        definition = self._definitions.get(name, {})
-        transfers = Transfers(
-            f"{self._name}.{name}",
-            self._binding.get("file_origins") if self._binding else None,
-        )
+        transfers = Transfers(f"{self._name}.{name}")
         async with self._session(
             options.get("timeout"), transfers=transfers, extensions=extensions
         ) as client:
+            if listed := definitions(self.Tools):
+                client.session._absorb_tool_listing(
+                    ListToolsResult(
+                        tools=[
+                            Tool.model_validate(
+                                {"inputSchema": {"type": "object"}, **tool}
+                            )
+                            for tool in listed
+                        ]
+                    ),
+                    complete=True,
+                )
             if holds_file(arguments):
-                schema = definition.get("inputSchema")
-                arguments = await transfers.prepare(client, name, schema, arguments)
+                tool_def = definition(self.Tools, name)
+                if tool_def is not None:
+                    schema: Mapping[str, Any] = tool_def["inputSchema"]
+                else:
+                    matched = await _find_tool(client, name, options.get("timeout"))
+                    if matched is None:
+                        raise ValueError(f"Unknown tool {self._name}.{name}.")
+                    schema = matched.input_schema
+                arguments = await transfers.prepare(
+                    client, schema, arguments, timeout=options.get("timeout")
+                )
             result = await _send(client, name, arguments, options, transfers, decode)
         if isinstance(result, CallToolResult):
             remember(result, transfers)
-            if not result.is_error and "outputSchema" in definition:
-                self._validate(
-                    name,
-                    definition["outputSchema"],
-                    result.structured_content,
-                    f"structured output from {self._name}.{name}",
-                )
+            if not result.is_error:
+                label = f"structured output from {self._name}.{name}"
+                validate(self.Tools, name, result.structured_content, label)
         return result
 
     async def _task(
@@ -360,59 +639,46 @@ class _App:
                 request, decode, request_read_timeout_seconds=timeout
             )
 
-    def _connection(
-        self, timeout: float | None
-    ) -> tuple[str, Callable[[], httpx2.AsyncClient]]:
+    def _binding(self, timeout: float | None) -> Binding:
         http_client = partial(
             httpx2.AsyncClient,
             trust_env=False,
+            max_redirects=0,
             timeout=httpx2.Timeout(timeout, read=None),
         )
-        if self._binding is not None:
-            return self._binding["endpoint"], self._binding.get(
-                "http_client", http_client
-            )
-        if self._name not in self._identity["requires"]:
-            raise ValueError(
-                f"Dependency {self._name} is not declared by this application."
-            )
+        if self._bindings is not None:
+            if self._name not in self._bindings:
+                raise RuntimeError(f"Dependency {self._name} has no binding.")
+            return {"http_client": http_client, **self._bindings[self._name]}
         prefix = self._name.upper().replace("-", "_") + "_MCP_"
         endpoint = os.environ.get(prefix + "URL")
         if not endpoint:
             raise RuntimeError(
                 f"Dependency {self._name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
             )
-        token = os.environ.get(prefix + "TOKEN")
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        request = _request.get()
-        if acting := _acting.get():
-            headers["X-Holon-Subject"] = acting.subject
-            if acting.actor is not None:
-                headers["X-Holon-Actor"] = acting.actor
-        elif request is not None and not request.ended and request.token:
-            headers["X-Holon-Context"] = request.token
-        return endpoint, partial(http_client, headers=headers)
+        token = os.environ.get(prefix + "TOKEN") or None
+        auth = _HolonAuth(self._override, token)
+        return {
+            "endpoint": endpoint,
+            "http_client": partial(http_client, auth=auth),
+        }
 
-    # Raises an error from the block as itself, not in the session's ExceptionGroup.
     @asynccontextmanager
     async def _session(
         self,
         timeout: float | None,
-        wrap: Callable[[Transport], Transport] | None = None,
         transfers: Transfers | None = None,
         extensions: Sequence[ClientExtension] = (FILES,),
     ) -> AsyncIterator[Client]:
-        endpoint, http_client = self._connection(timeout)
+        binding = self._binding(timeout)
         failure: Exception | None = None
         try:
-            async with http_client() as http:
+            async with binding["http_client"]() as http:
                 if transfers is not None:
-                    transfers.bind(endpoint, http_client, http)
+                    transfers.bind(binding, http)
                 transport: Transport = streamable_http_client(
-                    endpoint, http_client=http, max_sse_event_size=None
+                    binding["endpoint"], http_client=http, max_sse_event_size=None
                 )
-                if wrap is not None:
-                    transport = wrap(transport)
                 async with Client(
                     transport,
                     client_info=Implementation(
@@ -426,102 +692,22 @@ class _App:
                         yield client
                     except Exception as error:  # noqa: BLE001
                         failure = error
-        except Exception:
+        except Exception as error:
             if failure is None:
+                if isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+                    raise error.exceptions[0] from None
                 raise
         if failure is not None:
             raise failure
 
-    def _validate(
-        self, name: str, schema: dict[str, Any], value: Any, label: str
-    ) -> None:
-        validator = self._validators.get(name)
-        if validator is None:
-            validator = self._validators[name] = exact(
-                schema, jsonschema.FormatChecker()
-            )
-        if (
-            error := jsonschema.exceptions.best_match(validator.iter_errors(value))
-        ) is not None:
-            raise ValueError(f"Invalid {label}: {error.message}") from error
 
+@dataclass(frozen=True)
+class _Calls:
+    app: App[Any]
+    options: CallOptions
 
-class _Preparable:
-    def __init__(self, app: str, name: str) -> None:
-        self._app = app
-        self._name = name
-
-    def prepare(self, /, **arguments: object) -> ToolCall:
-        return ToolCall(app=self._app, name=self._name, arguments=arguments)
-
-
-class _Tool(_Preparable):
-    def __init__(self, client: _App, definition: dict[str, Any]) -> None:
-        super().__init__(client._name, definition["name"])
-        self._client = client
-        self._structured = "outputSchema" in definition
-
-    async def __call__(
-        self, options: CallOptions | None = None, /, **arguments: object
-    ) -> object:
-        result = await self._client.call_tool(self._name, options, **arguments)
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+        result = await self.app._complete(name, self.options, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
-            raise ToolCallError(self._app, self._name, result)
-        return result.structured_content if self._structured else result
-
-
-class _PreparableTools:
-    def __init__(self, app: str) -> None:
-        self._app = app
-
-    def __getattr__(self, name: str) -> _Preparable:
-        if name.startswith("_"):
-            raise AttributeError(name)
-        return _Preparable(self._app, name)
-
-
-class Apps:
-    """An application's dependencies, as generated clients use them.
-
-    Applications use ``apps`` or ``create_apps`` from ``holon.apps``. Each dependency is ``apps.<name>``
-    or ``apps[name]``: its ``tools.<name>`` return structured output or raise :class:`ToolCallError`,
-    and its ``call_tool`` returns the full result. ``tools.<name>.prepare`` returns the call as a
-    :class:`ToolCall` instead of running it.
-
-    Args:
-        identity: Application name, version, and ``requires``.
-        contracts: Dependency contracts by name.
-        bindings: Connection settings by name. When given, only these dependencies are available.
-        own: The application's own name, in neither ``requires`` nor ``contracts``. Each of its
-            tools, ``apps.<own>.tools.<name>`` for any name, can only be prepared.
-
-    Raises:
-        ValueError: A binding names an unknown dependency.
-    """
-
-    def __init__(
-        self,
-        identity: dict[str, Any],
-        contracts: dict[str, Any],
-        bindings: Mapping[str, Binding] | None = None,
-        *,
-        own: str | None = None,
-    ) -> None:
-        available = dict.fromkeys(identity["requires"]) | contracts
-        self._apps: dict[str, _App | SimpleNamespace] = {}
-        if own is not None:
-            self._apps[own] = SimpleNamespace(tools=_PreparableTools(own))
-        for name in available if bindings is None else bindings:
-            if name not in available:
-                raise ValueError(f"Unknown app binding: {name}")
-            self._apps[name] = _App(
-                name, identity, available[name], bindings[name] if bindings else None
-            )
-
-    def __getitem__(self, name: str) -> _App | SimpleNamespace:
-        return self._apps[name]
-
-    def __getattr__(self, name: str) -> _App | SimpleNamespace:
-        if name.startswith("_") or name not in self._apps:
-            raise AttributeError(name)
-        return self._apps[name]
+            raise ToolCallError(self.app._name, name, result)
+        return result

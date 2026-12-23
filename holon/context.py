@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+import copy
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 
@@ -61,35 +60,45 @@ class Principal:
 class Caller:
     """The app a request comes from. A lifecycle hook's job calls as its app."""
 
-    app: str  # as named in holon.yaml
+    app: str
     session: str
 
 
 @dataclass(frozen=True)
 class RequestContext:
-    principal: Principal | None  # None when anonymous
-    caller: Caller | None  # None when a person calls the app directly
+    principal: Principal | None
+    caller: Caller | None
 
 
 def get_context() -> RequestContext:
     """Who the current MCP request comes from: the person and the calling app."""
     admitted = get_access_token()
     extra = (admitted.claims or {}) if admitted else {}
-    # None for a person's direct call, and for an older runtime's raw mesh identity.
     caller: Caller | None = None
     match extra.get("caller"):
         case {"app": str(app), "session": str(session)}:
             caller = Caller(app, session)
-    if admitted is None or admitted.subject is None or "iss" not in extra:
+    iss = extra.get("iss")
+    if admitted is None or not admitted.subject or not isinstance(iss, str) or not iss:
         return RequestContext(principal=None, caller=caller)
+    raw_claims = extra.get("claims")
+    raw_actor = extra.get("act")
+    claims: IdentityClaims = (
+        cast(IdentityClaims, copy.deepcopy(raw_claims))
+        if isinstance(raw_claims, dict)
+        else {}
+    )
+    actor: dict[str, Any] | None = (
+        copy.deepcopy(raw_actor) if isinstance(raw_actor, dict) else None
+    )
     return RequestContext(
         Principal(
-            issuer=extra["iss"],
+            issuer=iss,
             subject=admitted.subject,
             client_id=admitted.client_id,
-            scopes=admitted.scopes,
-            claims=extra.get("claims", {}),
-            actor=extra.get("act"),
+            scopes=list(admitted.scopes),
+            claims=claims,
+            actor=actor,
         ),
         caller,
     )
@@ -100,37 +109,10 @@ class _Request:
     """The MCP request being served. Tasks it spawns share it, and see when it ends."""
 
     token: str
+    authenticated: bool = False
+    expires_at: float | None = None
     ended: bool = False
 
 
 _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None)
-
-
-@dataclass(frozen=True)
-class _Acting:
-    subject: str
-    actor: str | None
-
-
-_acting: ContextVar[_Acting | None] = ContextVar("holon_acting", default=None)
-
-
-@contextmanager
-def act_as(subject: str, *, actor: str | None = None) -> Iterator[None]:
-    """Call other apps as ``subject`` in this block.
-
-    https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-    https://www.rfc-editor.org/rfc/rfc8693.html#section-4.1
-    https://www.rfc-editor.org/rfc/rfc8693.html#section-4.4
-
-    Args:
-        subject: The person's ``principal.subject``.
-        actor: The app acting for ``subject``, when it is not this app.
-    """
-    if not subject:
-        raise ValueError("act_as needs the subject of a person")
-    acting = _acting.set(_Acting(subject, actor))
-    try:
-        yield
-    finally:
-        _acting.reset(acting)
+_serving_on_platform: int = 0

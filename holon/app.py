@@ -220,12 +220,30 @@ def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any
 
     run = awaited if _is_async(function) else ran
 
-    @functools.wraps(function)
+    kept = (*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
+
+    @functools.wraps(function, assigned=kept)
     def called(*args: Any, **kwargs: Any) -> Any:
         _check_call(effect, f"{name}, which is declared {effect}")
         return run(*args, **kwargs)
 
     return called
+
+
+def _loaded_with(function: Callable[..., Any]) -> Any:
+    return getattr(inspect.unwrap(function), "__globals__", None)
+
+
+def _has_decorator_above(function: Callable[..., Any]) -> bool:
+    # https://docs.python.org/3/reference/datamodel.html#codeobject.co_firstlineno
+    caller = inspect.currentframe()
+    while caller and caller.f_globals is globals():
+        caller = caller.f_back
+    code = getattr(inspect.unwrap(function), "__code__", None)
+    if not caller or not code or caller.f_code.co_filename != code.co_filename:
+        return False
+    last = max(line for *_, line in code.co_lines() if line)
+    return bool(code.co_firstlineno < caller.f_lineno <= last)
 
 
 class _Fn:
@@ -239,12 +257,19 @@ class _Fn:
         options: _Options,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         if confirm is not False and not callable(confirm):
-            raise TypeError(f"{effect}: confirm must be a callable or False.")
+            raise TypeError(
+                f"{effect}: confirm must be a callable, which returns the question "
+                "to ask first, or False."
+            )
 
         def decorate(function: Callable[..., Any]) -> Callable[..., Any]:
             name = function.__name__
             if hasattr(function, "__holon__"):
                 raise TypeError(f"{name} is already declared.")
+            if _has_decorator_above(function):
+                raise TypeError(
+                    f"{name}: put app.fn outermost, above every other decorator."
+                )
 
             @functools.wraps(function)
             def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
@@ -311,9 +336,10 @@ class _Fn:
     ) -> Callable[[_F], _F]: ...
     def destructive(
         self,
+        function: Callable[..., Any] | None = None,
         /,
         *,
-        confirm: Callable[..., Any] | Literal[False],
+        confirm: Any = None,
         **options: Unpack[_WriteOptions],
     ) -> Any:
         """Declare a function that can destroy something. ``confirm=False`` runs it without asking."""
@@ -572,10 +598,11 @@ def _build(
     if (reason := find_invalid_x_mcp_header(schema)) is not None:
         raise TypeError(f"invalid x-mcp-header: {reason}")
     if confirm:
-        if any(marker.fn is not get_context for marker, _ in resolved.values()):
+        if resolved:
             raise TypeError(
-                "a function with confirm takes no Resolve(...) of its own; "
-                "call what it needs in confirm and pass it on with ask(question, value)."
+                "a function with confirm takes no Context or Resolve(...); "
+                "holon.context.get_context() says who called, and Confirmed.value "
+                "holds what confirm passes to ask(question, value)."
             )
         resolved[proven[0]] = (_confirmation(name, confirm, wire), False)
     if wire:
@@ -653,18 +680,18 @@ class _Server(MCPServer[Any]):
             raise ToolError(f"Invalid arguments: {wrong}") from cause
 
 
-def _server_json(beside: Path) -> Mapping[str, Any]:
-    directories = [beside, beside.parent] if beside.name == "src" else [beside]
-    for path in [directory / "server.json" for directory in directories]:
-        if path.is_file():
-            try:
-                declared = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as error:
-                raise ValueError(f"{path} is not valid JSON: {error}") from error
-            if not isinstance(declared, Mapping):
-                raise TypeError(f"{path} must contain a JSON object.")
-            return declared
-    return {}
+def _server_json(directory: Path) -> Mapping[str, Any]:
+    paths = [each / "server.json" for each in (directory, *directory.parents)]
+    path = next(filter(Path.is_file, paths), None)
+    if path is None:
+        return {}
+    try:
+        declared = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path} is not valid JSON: {error}") from error
+    if not isinstance(declared, Mapping):
+        raise TypeError(f"{path} must contain a JSON object.")
+    return declared
 
 
 class App:
@@ -672,8 +699,8 @@ class App:
 
     ``page`` is the directory of the app's built page, which functions declared with ``page=True``
     show. ``lifespan`` runs around the time the app is served. Omitted ``name``, ``version``,
-    ``description``, ``title``, and ``website_url`` fall back to ``server.json`` beside the caller,
-    or one directory up from ``src/``.
+    ``description``, ``title``, and ``website_url`` come from the nearest ``server.json``, in the
+    caller's directory or one above it.
     """
 
     def __init__(
@@ -733,7 +760,7 @@ class App:
         ``app.fn.write`` for one that changes something, and ``app.fn.destructive`` for one that can
         destroy something. Each is the outermost decorator, and takes ``title``, ``page`` and ``meta``;
         the last two also take ``idempotent``. A function in another module is offered once that module
-        is imported. It may take a ``Context`` first, which says who called.
+        is imported. One without ``confirm`` may take a ``Context`` first, which says who called.
 
         While a function runs, calling a function or another app's tool of a stronger effect is refused.
         A tool without MCP annotations is not noticed, nor is a function that changes data itself, through
@@ -760,7 +787,10 @@ class App:
             raise TypeError(f"{name}: {error}") from error
         if "server" in self.__dict__:
             raise TypeError(f"{name}: declare functions before using app.server.")
-        if name in self._tools:
+        if (other := self._tools.get(name)) and (
+            other.fn.__module__ != function.__module__
+            or _loaded_with(other.fn) is _loaded_with(function)
+        ):
             raise TypeError(f"{name}: another function of this app has that name.")
         if options.get("page") and self.page is None:
             raise TypeError(f"{name} sets page=True, but its App has no page=...")
@@ -773,14 +803,6 @@ class App:
 
         Declare functions before using it.
         """
-        for name, tool in self._tools.items():
-            bound = getattr(sys.modules.get(tool.fn.__module__), name, None)
-            if getattr(bound, "__holon__", None) is tool and (
-                bound.__wrapped__ is not tool.fn.__wrapped__  # type: ignore[union-attr]
-            ):
-                raise TypeError(
-                    f"{name}: put app.fn outermost, above every other decorator."
-                )
         extensions: list[Apps] = []
         if (page := self.page) is not None:
             built, flat = page / "mcp" / "index.html", page / "index.html"

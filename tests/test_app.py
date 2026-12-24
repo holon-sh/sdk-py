@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import functools
+import importlib
 import json
 import re
 import tempfile
@@ -100,12 +101,18 @@ class Rounded(BaseModel):
 
 class Square(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    kind: Literal["square"] = "square"
     side: int
 
     @computed_field
     @property
     def area(self) -> int:
         return self.side**2
+
+
+class Circle(BaseModel):
+    kind: Literal["circle"] = "circle"
+    radius: int
 
 
 def offering(**options):
@@ -300,9 +307,11 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         return stock
 
     @app.fn.read
-    def given(item: Item, order: Order, square: Square) -> str:
+    def given(
+        order: Order, shape: Annotated[Square | Circle, Field(discriminator="kind")]
+    ) -> str:
         """Say what was sent."""
-        return f"{item.model_fields_set} {order['order_id']} {square.area}"
+        return f"{order['order_id']} {shape}"
 
     @app.fn.read
     async def shadowing(fn: str, schema: str) -> Text:
@@ -343,14 +352,16 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
             [read] = (await client.read_resource("about://me")).contents
         assert read.text == "ada"
         assert await ada.call(echo, stock, item=Item(name="lamp")) == stock
-        sent = Item(name="lamp"), {"order_id": "1"}, Square(side=3)
-        assert await ada.call(given, *sent) == "{'name'} 1 9"
+        shape = Circle(radius=3)
+        assert await ada.call(given, {"order_id": "1"}, shape) == f"1 {shape}"
         assert await ada.call(shadowing, fn="a", schema="b") == {"value": "ab"}
         assert await ada.call(tenant, tenant="acme") == "acme"
         assert await ada.call(find, "A1") == {"value": "found A1"}
         assert await ada.call(nothing) is None
         with pytest.raises(ToolCallError, match="valid string"):
             await ada.call(find, 1)
+        with pytest.raises(TypeError, match="this app's fn"):
+            await ada.call(returning(None)[1])
         for client, seen in [
             (ada, "ada mail"),
             (ada.as_({"subject": "eve"}), "eve mail"),
@@ -413,6 +424,14 @@ def größe() -> str:
 def spread(*it: str) -> str:
     """Spread."""
     return ""
+
+
+def guarded(fn):
+    @print
+    @fn.read
+    def find() -> str:
+        """Find."""
+        return ""
 
 
 User = TypeAliasType("User", Annotated[str, Resolve(lambda: "ada")])
@@ -485,7 +504,7 @@ def bad_header(
         (lambda fn: fn.write(confirm=lambda ctx: ask("?"))(giving()), "one Confirmed"),
         (
             lambda fn: fn.write(confirm=lambda ctx: ask("?"))(loading),
-            "call what it needs in confirm",
+            "takes no Context",
         ),
         (lambda fn: fn.write(confirm=lambda it: ask("?"))(proven), "first positional"),
         (
@@ -496,7 +515,8 @@ def bad_header(
             lambda fn: fn.write(confirm=lambda ctx, *it: ask("?"))(proven),
             "the function's",
         ),
-        (lambda fn: fn.destructive(confirm=None), "a callable or False"),
+        (lambda fn: fn.destructive(giving()), "confirm must be"),
+        (guarded, "outermost"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
     ],
@@ -525,7 +545,7 @@ ORDERS = {
 def test_an_app_reads_its_metadata_from_server_json(tmp_path):
     def metadata(files, given="", entry="server.py"):
         root = Path(tempfile.mkdtemp(dir=tmp_path))
-        (root / entry).parent.mkdir(exist_ok=True)
+        (root / entry).parent.mkdir(parents=True, exist_ok=True)
         (root / entry).write_text(f"from holon.app import App\napp = App({given})\n")
         for name, content in files.items():
             text = content if isinstance(content, str) else json.dumps(content)
@@ -543,7 +563,7 @@ def test_an_app_reads_its_metadata_from_server_json(tmp_path):
     own = {"name": "com.example/own", "version": "9", "description": "Own"}
     for files, given, entry, expected in [
         ({"server.json": ORDERS}, "", "server.py", ORDERS),
-        ({"server.json": ORDERS}, "", "src/server.py", ORDERS),
+        ({"server.json": ORDERS}, "", "src/orders/core.py", ORDERS),
         (
             {"server.json": ORDERS, "src/server.json": own},
             "",
@@ -565,7 +585,7 @@ def test_an_app_reads_its_metadata_from_server_json(tmp_path):
     ]:
         assert metadata(files, given, entry) == expected
     for files, given, entry, refusal in [
-        ({"server.json": ORDERS}, "", "app/server.py", "name, version, description"),
+        ({}, "", "server.py", "name, version, description"),
         ({"server.json": {**ORDERS, "version": ""}}, "", "server.py", "empty version,"),
         ({"server.json": ORDERS}, "version=' '", "server.py", "empty version,"),
         ({"server.json": "{"}, "", "server.py", "not valid JSON"),
@@ -581,9 +601,11 @@ def test_an_app_that_would_miss_a_function_is_refused(tmp_path, monkeypatch):
     entry.parent.mkdir()
     app = "from holon.app import App\napp = App('a', version='1', description='A')\n"
     find = "@app.fn.read\ndef find() -> str:\n    'Find.'\n    return ''\n"
-    entry.write_text(f"from functools import cache\n{app}@cache\n{find}")
-    with pytest.raises(TypeError, match="find: put app.fn outermost"):
-        load(str(entry))
+    (tmp_path / "core.py").write_text(app)
+    (tmp_path / "failing.py").write_text(f"from core import app\n{find}1 / 0\n")
+    for _ in range(2):
+        with pytest.raises(ZeroDivisionError):
+            importlib.import_module("failing")
     (tmp_path / "finding.py").write_text(f"from src.entry import app\n{find}")
     entry.write_text(f"{app}import finding\n")
     with pytest.raises(TypeError, match="loaded as both _holon_entry and src.entry"):
@@ -787,11 +809,9 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
         ctx.principal.actor["changed"] = True
         return ask(question, 7)
 
-    def delete(
-        confirmed: Confirmed[int], ctx: Context, names: list[str], id: str = "r1"
-    ) -> Text:
+    def delete(confirmed: Confirmed[int], names: list[str], id: str = "r1") -> Text:
         """Delete."""
-        assert ctx.principal.actor == get_context().principal.actor == ACTOR
+        assert get_context().principal.actor == ACTOR
         ran.append("delete")
         return {"value": f"{names} {id} {confirmed.value}"}
 

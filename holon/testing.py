@@ -14,7 +14,7 @@ import base64
 import dataclasses
 import inspect
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from functools import partial
 from types import EllipsisType
@@ -120,6 +120,7 @@ class Connected:
     """A test client connected to a Holon app as one identity."""
 
     _app: ASGIApp
+    _offered: Mapping[str, Tool]
     _principal: Who | None = None
     _caller: Caller | None = None
     _elicit: Elicit | None = None
@@ -183,8 +184,8 @@ class Connected:
     ) -> Any:
         """Call a declared function over MCP HTTP and hydrate its typed return value."""
         tool: Tool | None = getattr(fn, "__holon__", None)
-        if tool is None:
-            raise TypeError(f"{fn!r} is not a function that app.fn returned.")
+        if tool is None or self._offered.get(tool.name) is not tool:
+            raise TypeError(f"{fn!r} is not a function that this app's fn returned.")
         sent = [
             param
             for param in inspect.signature(tool.fn).parameters.values()
@@ -204,7 +205,6 @@ class Connected:
                 mode="json",
                 include=set(given),
                 by_alias=True,
-                exclude_unset=True,
                 round_trip=True,
                 warnings=False,
             )
@@ -291,14 +291,14 @@ async def connect(
     caller: Caller | None = None,
 ) -> AsyncIterator[Connected]:
     """Serve ``app`` over Holon's ASGI stack and yield a connected test client."""
-    server = app.server if isinstance(app, App) else app
+    server, offered = (app.server, app._tools) if isinstance(app, App) else (app, {})
     asgi = _asgi(ServeApp(server), platform=True)
     failure: BaseException | None = None
     _holon_context._serving_on_platform += 1
     try:
         async with server.session_manager.run():
             try:
-                yield Connected(asgi, principal, caller)
+                yield Connected(asgi, offered, principal, caller)
             except BaseException as error:  # noqa: BLE001
                 failure = error
     finally:

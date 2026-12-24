@@ -82,9 +82,7 @@ class ReceivedFile:
 
     def __new__(cls, value: object) -> ReceivedFile:
         file_id = value.get("id") if isinstance(value, dict) else None
-        found = (
-            (_received.get() or {}).get(file_id) if isinstance(file_id, str) else None
-        )
+        found = _received.get({}).get(file_id) if isinstance(file_id, str) else None
         if found is None:
             raise ValueError("not a file argument of this call")
         return found
@@ -185,9 +183,7 @@ def _verified(
     return made
 
 
-_received: contextvars.ContextVar[dict[str, ReceivedFile] | None] = (
-    contextvars.ContextVar("holon_files_received", default=None)
-)
+_received = contextvars.ContextVar[dict[str, ReceivedFile]]("holon_files_received")
 
 
 class FileServer:
@@ -312,9 +308,9 @@ class FileServer:
             received, owed = _inspect(found, self._max_inline_bytes)
         except _Refused as refusal:
             return _error(str(refusal))
-        if record is None and not owed:
-            return await self._run(ctx, call_next, received)
         if record is None:
+            if not owed:
+                return await self._run(ctx, call_next, received)
             if "upload" not in (settings or {}):
                 required = ClientCapabilities(extensions={EXTENSION: {"upload": {}}})
                 data = MissingRequiredClientCapabilityErrorData(

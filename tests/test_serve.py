@@ -412,6 +412,17 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
     async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
         assert (await http.get("/")).status_code == 404
 
+    flat = tmp_path / "flat"
+    (flat / "web").mkdir(parents=True)
+    (flat / "index.html").write_text("<h1>Flat</h1>")
+    (flat / "web/index.html").write_text("<h1>Subpage</h1>")
+    (flat / "web/asset.js").write_text("flat")
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), flat)))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+        assert (await http.get("/")).text == "<h1>Flat</h1>"
+        assert (await http.get("/web/")).text == "<h1>Subpage</h1>"
+        assert (await http.get("/web/asset.js")).text == "flat"
+
 
 def test_load_supports_absolute_paths(tmp_path):
     script = tmp_path / "abs_server.py"

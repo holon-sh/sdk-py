@@ -279,7 +279,11 @@ def _page(directory: Path | None, scope: Scope) -> Response:
         try:
             root = directory.resolve()
             web = (root / "web").resolve()
-            if web.is_relative_to(root) and web.is_dir():
+            split = (
+                not (root / "index.html").is_file()
+                or (root / "mcp" / "index.html").is_file()
+            )
+            if split and web.is_relative_to(root) and (web / "index.html").is_file():
                 directory = web
         except OSError:
             pass

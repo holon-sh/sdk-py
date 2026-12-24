@@ -532,16 +532,19 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        read = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
-        sent = json.dumps(arguments_to_validate)
-        try:
-            arguments = read(sent)
-        except ValidationError:
-            whole = json.loads(sent, parse_float=_number)
+        check = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
+
+        def read(given: dict[str, Any]) -> BaseModel:
+            sent = json.dumps(given)
             try:
-                arguments = read(json.dumps(whole))
+                return check(sent)
             except ValidationError:
-                arguments = read(json.dumps(self.pre_parse_json(whole)))
+                return check(json.dumps(json.loads(sent, parse_float=_number)))
+
+        try:
+            arguments = read(arguments_to_validate)
+        except ValidationError:
+            arguments = read(self.pre_parse_json(arguments_to_validate))
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 

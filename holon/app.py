@@ -58,6 +58,7 @@ import types
 import typing
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 from typing import (
@@ -520,8 +521,8 @@ def _hides_resolve(hint: Any, within: tuple[Any, ...] = ()) -> bool:
 
 def _number(text: str) -> float:
     # https://json-schema.org/draft/2020-12/json-schema-core#section-4.2.3
-    number = float(text)
-    return int(number) if number.is_integer() else number
+    number = Decimal(text)
+    return int(number) if number == number.to_integral_value() else float(text)
 
 
 class _Function(FuncMetadata):
@@ -531,16 +532,16 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        def read(sent: dict[str, Any]) -> BaseModel:
-            whole = json.loads(json.dumps(sent), parse_float=_number)
-            return self.arg_model.model_validate_json(
-                json.dumps(whole), strict=True, extra="forbid"
-            )
-
+        read = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
+        sent = json.dumps(arguments_to_validate)
         try:
-            arguments = read(arguments_to_validate)
+            arguments = read(sent)
         except ValidationError:
-            arguments = read(self.pre_parse_json(arguments_to_validate))
+            whole = json.loads(sent, parse_float=_number)
+            try:
+                arguments = read(json.dumps(whole))
+            except ValidationError:
+                arguments = read(json.dumps(self.pre_parse_json(whole)))
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 

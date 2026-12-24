@@ -4,8 +4,9 @@ import pytest
 from generated import generated
 from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
+from mcp.types import ElicitResult
 
-from holon.client import App, Own, ToolCall
+from holon.client import App, Own, ToolCall, ToolCallError
 from holon.ext.files import EXTENSION, File, file_input_schema
 
 IDENTITY = {"name": "planner", "version": "1"}
@@ -59,7 +60,7 @@ async def test_a_prepared_call_travels_as_data_and_the_app_that_receives_it_runs
 
 @asynchronous
 async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs():
-    calls, released = [], asyncio.Event()
+    calls = []
 
     def page(name, properties, **more):
         schema = {"type": "object", "properties": properties}
@@ -76,7 +77,7 @@ async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs
         return page("health", {}, nextCursor="again")
 
     async def stalled(cursor):
-        await released.wait()
+        await asyncio.Event().wait()
 
     listing = paged
 
@@ -101,7 +102,49 @@ async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs
         listing = stalled
         with pytest.raises(TimeoutError):
             await files.call_tool(save, {"timeout": 0.05})
-        released.set()
 
     [sent] = calls
     assert sent["file"]["name"] == "a.txt"
+
+
+@asynchronous
+async def test_elicit_answers_in_place_and_a_server_that_keeps_asking_raises():
+    question = "Allow checkout to use refund?"
+    form = {
+        "mode": "form",
+        "message": question,
+        "requestedSchema": {"type": "object", "properties": {}},
+    }
+    asks = {"choice": {"method": "elicitation/create", "params": form}}
+
+    async def refund(ctx, call_next):
+        answer = (ctx.params.get("inputResponses") or {}).get("choice", {})
+        if answer.get("action") == "accept":
+            return {
+                "resultType": "complete",
+                "content": [],
+                "structuredContent": answer["content"],
+            }
+        return {"resultType": "input_required", "content": [], "inputRequests": asks}
+
+    asked = []
+
+    async def accept(params):
+        asked.append(params.message)
+        return ElicitResult(action="accept", content={"approved": True})
+
+    async def decline(params):
+        return ElicitResult(action="decline")
+
+    app = answering(refund)
+    schema = {"type": "object"}
+    listed = {"name": "refund", "inputSchema": schema, "outputSchema": schema}
+    orders = App(IDENTITY, "orders", generated(listed), {"orders": asgi_binding(app)})
+
+    async with app.router.lifespan_context(app):
+        approved = await orders.using({"elicit": accept}).refund()
+        assert approved == {"approved": True}
+        assert asked == [question]
+        with pytest.raises(ToolCallError) as refused:
+            await orders.using({"elicit": decline}).refund()
+        assert refused.value.result.input_requests

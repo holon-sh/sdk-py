@@ -472,7 +472,7 @@ def bad_header(
         (lambda: taking(dict[str, Caller]), "Holon identity"),
         (lambda: taking(Confirmed[str] | None), "only confirm gives"),
         (lambda: returning(UUID), "^give: .* not serializable"),
-        (lambda: returning(Iterable[str]), "an iterator runs after"),
+        (lambda: returning(Iterable[str]), "read too late"),
         (lambda: returning(list), r"returns.result\[\]: says nothing"),
         (lambda: returning(Untyped), "returns.anything: says nothing"),
         (lambda: returning(dict[str, datetime]), "AwareDatetime"),

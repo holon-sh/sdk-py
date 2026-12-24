@@ -450,7 +450,7 @@ async def _accept_without_content(
 
 class _Schema(StrictJsonSchema):
     def generator_schema(self, schema: core_schema.GeneratorSchema) -> JsonSchemaValue:
-        raise TypeError("an iterator runs after the function has returned; use a list.")
+        raise TypeError("an iterator is read too late to be checked; use a list.")
 
     def datetime_schema(self, schema: core_schema.DatetimeSchema) -> JsonSchemaValue:
         if schema.get("tz_constraint") in (None, "naive"):

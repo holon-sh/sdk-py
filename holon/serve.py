@@ -67,7 +67,8 @@ class App:
 def load(entry: str) -> App:
     """Import an app's module, such as ``server.py``, ``src/server.py``, or an absolute path.
 
-    The module defines ``server``, an ``MCPServer``, and may define ``frontend``, the directory of its page.
+    The module defines ``server``, an ``MCPServer``, or ``app``, a ``holon.app.App``, and may define
+    ``frontend``, the directory of its page. Without one, an ``App`` serves its ``page``.
     """
     path = Path(entry)
     if path.is_absolute():
@@ -88,8 +89,11 @@ def load(entry: str) -> App:
         module = importlib.import_module(name)
     server = getattr(module, "server", None)
     if not isinstance(server, MCPServer):
-        raise TypeError(f"{entry} must define server, an MCPServer")
-    frontend = os.fspath(getattr(module, "frontend", ""))
+        server = getattr(module, "app", None)
+        if not isinstance(server, MCPServer) or not hasattr(server, "__holon_app__"):
+            raise TypeError(f"{entry} must define server, an MCPServer, or app, an App")
+    page = getattr(server, "page", None)
+    frontend = os.fspath(getattr(module, "frontend", page) or "")
     return App(server, Path(frontend).absolute() if frontend else None)
 
 
@@ -132,7 +136,7 @@ async def serve(app: App) -> None:
     await Server(config).serve()
 
 
-def _asgi(app: App) -> ASGIApp:
+def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
     server = app.server
     served = server.streamable_http_app(
         stateless_http=True,
@@ -141,7 +145,8 @@ def _asgi(app: App) -> ASGIApp:
         ),
     )
     mcp = server.session_manager.handle_request
-    platform = os.environ.get("HOLON_PLATFORM") == "1"
+    if platform is None:
+        platform = os.environ.get("HOLON_PLATFORM") == "1"
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":

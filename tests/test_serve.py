@@ -6,6 +6,7 @@ import subprocess
 import sys
 from functools import cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from threading import Thread
 from typing import Annotated, ClassVar
 
@@ -415,6 +416,24 @@ def test_load_supports_absolute_paths(tmp_path):
     )
     loaded = load(str(script))
     assert loaded.server.name == "abs"
+
+
+def test_load_serves_an_app_and_the_page_it_names(tmp_path):
+    entry = tmp_path / "orders.py"
+    source = (
+        "from holon.app import App\n"
+        "from pathlib import Path\n"
+        "server = 'not an MCPServer'\n"
+        "app = App('orders', version='1', description='Orders', page=Path('dist'))\n"
+    )
+    for added, frontend in [("", "dist"), ("frontend = 'custom'\n", "custom")]:
+        entry.write_text(source + added)
+        loaded = load(str(entry))
+        assert loaded.server.name == "orders"
+        assert loaded.frontend == Path(frontend).absolute()
+    entry.write_text("from mcp.server import MCPServer\napp = MCPServer('plain')\n")
+    with pytest.raises(TypeError, match="must define server"):
+        load(str(entry))
 
 
 class _Collector(BaseHTTPRequestHandler):

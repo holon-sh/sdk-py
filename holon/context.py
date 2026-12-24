@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, TypedDict, cast
+from typing import Any, Literal, NoReturn, TypeAlias, cast
 
 from mcp.server.auth.middleware.auth_context import get_access_token
+from typing_extensions import TypedDict
+
+_logger = logging.getLogger(__name__)
 
 _SESSION_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _APP_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?")
@@ -169,3 +173,42 @@ class _Request:
 
 _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None)
 _serving_on_platform: int = 0
+
+
+_Effect: TypeAlias = Literal["read", "write", "destructive"]
+_RANK: dict[_Effect, int] = {"read": 0, "write": 1, "destructive": 2}
+
+
+def _refuse(refusal: str) -> NoReturn:
+    _logger.error(refusal)
+    raise RuntimeError(refusal)
+
+
+def _live(call: _Running | None) -> _Running | None:
+    while call and call.ended:
+        call = call.within
+    return call
+
+
+def _check_call(effect: _Effect, called: str) -> None:
+    caller = _live(_running.get())
+    if caller and _RANK[effect] > _RANK[caller.effect]:
+        _refuse(f"{caller.name} is declared {caller.effect} and called {called}")
+
+
+@dataclass
+class _Running:
+    name: str
+    effect: _Effect
+    ended: bool = False
+
+    def __enter__(self) -> None:
+        self.within = _live(_running.get())
+        _running.set(self)
+
+    def __exit__(self, *_: object) -> None:
+        self.ended = True
+        self.within = _live(self.within)
+
+
+_running: ContextVar[_Running | None] = ContextVar("holon_running", default=None)

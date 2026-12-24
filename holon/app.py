@@ -518,6 +518,12 @@ def _hides_resolve(hint: Any, within: tuple[Any, ...] = ()) -> bool:
     )
 
 
+def _number(text: str) -> float:
+    # https://json-schema.org/draft/2020-12/json-schema-core#section-4.2.3
+    number = float(text)
+    return int(number) if number.is_integer() else number
+
+
 class _Function(FuncMetadata):
     names: list[str]
     returns: TypeAdapter[Any]
@@ -525,11 +531,16 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        read = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
+        def read(sent: dict[str, Any]) -> BaseModel:
+            whole = json.loads(json.dumps(sent), parse_float=_number)
+            return self.arg_model.model_validate_json(
+                json.dumps(whole), strict=True, extra="forbid"
+            )
+
         try:
-            arguments = read(json.dumps(arguments_to_validate))
+            arguments = read(arguments_to_validate)
         except ValidationError:
-            arguments = read(json.dumps(self.pre_parse_json(arguments_to_validate)))
+            arguments = read(self.pre_parse_json(arguments_to_validate))
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 

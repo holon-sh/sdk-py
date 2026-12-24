@@ -235,6 +235,11 @@ class Connected:
             headers=_headers(self._principal, self._caller),
         )
 
+    @property
+    def binding(self) -> Binding:
+        """Connection settings that reach this app as this identity, for a client's ``bindings``."""
+        return {"endpoint": _ENDPOINT, "http_client": self._http}
+
     @asynccontextmanager
     async def client(self) -> AsyncIterator[Client]:
         """Connect the MCP SDK's own client as this identity, to read resources and get prompts."""

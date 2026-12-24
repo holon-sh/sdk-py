@@ -610,17 +610,14 @@ class App(Own[Tools], Generic[Tools]):
         async with self._session(
             options.get("timeout"), f"{self._name}.{name}", extensions
         ) as (client, transfers):
-            if listed := definitions(self.Tools):
+            listed = [
+                Tool.model_validate({"inputSchema": {"type": "object"}, **tool})
+                for tool in definitions(self.Tools)
+                if tool["name"] == name
+            ]
+            if listed:
                 client.session._absorb_tool_listing(
-                    ListToolsResult(
-                        tools=[
-                            Tool.model_validate(
-                                {"inputSchema": {"type": "object"}, **tool}
-                            )
-                            for tool in listed
-                        ]
-                    ),
-                    complete=True,
+                    ListToolsResult(tools=listed), complete=True
                 )
             if holds_file(arguments):
                 tool_def = definition(self.Tools, name)

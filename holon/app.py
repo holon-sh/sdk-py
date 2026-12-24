@@ -622,7 +622,13 @@ def _build(
         result.pop("title")
     _stated(result, "returns")
 
-    ours: dict[str, Any] = {"sh.holon/fn": {"effect": effect, "confirm": bool(confirm)}}
+    ours: dict[str, Any] = {
+        "sh.holon/fn": {
+            "effect": effect,
+            "output": "value" if wrapped else "object",
+            "confirm": bool(confirm),
+        }
+    }
     if ours.keys() & (own := meta or {}).keys():
         raise TypeError("meta cannot set 'sh.holon/fn'.")
     if page:

@@ -166,7 +166,8 @@ def _is_address_literal(domain: str) -> bool:
     inner = domain[1:-1]
     try:
         if inner[:5].lower() == "ipv6:":
-            ipaddress.IPv6Address(inner[5:])
+            if ipaddress.IPv6Address(inner[5:]).scope_id is not None:
+                return False
         else:
             ipaddress.IPv4Address(inner)
     except ValueError:

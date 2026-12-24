@@ -823,6 +823,7 @@ async def test_function_inputs_enforce_the_emitted_json_schema():
             {"email": "@example.com"},
             {"email": "user@bad..example.com"},
             {"email": "user@[999.0.0.1]"},
+            {"email": "user@[IPv6:fe80::1%eth0]"},
             {"kg": 4.355},
             {"by_id": {"12345678123456781234567812345678": "ok"}},
             {"tagged": {"bad": 1}},

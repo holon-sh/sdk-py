@@ -8,7 +8,6 @@ version = "0.0.1"
 description = "Typed MCP clients and the caller of an MCP request"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.4,<3",
@@ -29,7 +28,7 @@ Repository = "https://github.com/holon-sh/sdk-py"
 only-include = ["holon"]
 
 [tool.hatch.build.targets.sdist]
-include = ["holon", "tests", "scripts", "pyproject.toml"]
+include = ["holon", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

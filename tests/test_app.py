@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
+import httpx2
 import pytest
 from generated import generated
 from helpers import asynchronous, served
@@ -892,12 +893,36 @@ async def test_a_test_answers_a_confirmation():
 
 @asynchronous
 async def test_the_page_is_served_once_it_is_built(tmp_path):
-    async with Client(offering(page=tmp_path)) as client:
+    flat = tmp_path / "flat"
+    async with Client(offering(page=flat)) as client:
         with pytest.raises(MCPError, match="The app's page has not been built."):
             await client.read_resource("ui://page")
-        (tmp_path / "index.html").write_text("<h1>Orders</h1>")
+        flat.mkdir()
+        (flat / "index.html").write_text("<h1>Orders</h1>")
         [page] = (await client.read_resource("ui://page")).contents
         assert (page.text, page.mime_type) == ("<h1>Orders</h1>", APP_MIME_TYPE)
+
+    dist = tmp_path / "dist"
+    app = offering(page=dist)
+    transport = httpx2.ASGITransport(app=_asgi(Served(app, app.page)))
+    async with (
+        Client(app) as client,
+        httpx2.AsyncClient(transport=transport, base_url="http://app") as http,
+    ):
+        with pytest.raises(MCPError, match="The app's page has not been built."):
+            await client.read_resource("ui://page")
+        assert (await http.get("/")).status_code == 404
+        (dist / "mcp").mkdir(parents=True)
+        (dist / "web").mkdir()
+        (dist / "mcp/index.html").write_text("<h1>MCP</h1>")
+        (dist / "web/index.html").write_text("<h1>Web</h1>")
+        (dist / "web/app.js").write_text("console.log('web')")
+        [page] = (await client.read_resource("ui://page")).contents
+        assert (page.text, page.mime_type) == ("<h1>MCP</h1>", APP_MIME_TYPE)
+        home = await http.get("/")
+        asset = await http.get("/app.js")
+        assert (home.status_code, home.text) == (200, "<h1>Web</h1>")
+        assert (asset.status_code, asset.text) == (200, "console.log('web')")
 
 
 @asynchronous

@@ -372,35 +372,75 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
     (web / ".private.html").write_text("Hidden")
     (tmp_path / "secret.html").write_text("Outside")
     (web / "escape.html").symlink_to(tmp_path / "secret.html")
-    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), web)))
+    markdown = {"accept": "text/markdown, text/html;q=0.9"}
+    for directory in (web, tmp_path):
+        transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), directory)))
+        async with httpx2.AsyncClient(
+            transport=transport, base_url="http://app"
+        ) as http:
+            home = await http.get("/")
+            assert (home.status_code, home.text) == (200, "<h1>Home</h1>")
+            assert home.headers["vary"] == "Accept"
+            assert (
+                home.headers["link"]
+                == '<./index.md>; rel="alternate"; type="text/markdown"'
+            )
+            assert home.headers["x-content-type-options"] == "nosniff"
+
+            home_md = await http.get("/", headers=markdown)
+            assert (home_md.status_code, home_md.text) == (200, "# Home\n")
+            assert home_md.headers["content-type"].startswith("text/markdown")
+            assert home_md.headers["vary"] == "Accept"
+
+            css = await http.get("/style.css", headers=markdown)
+            assert (css.status_code, css.text) == (200, "p {}")
+            assert (await http.head("/style.css")).status_code == 200
+
+            missing_md = await http.get("/docs/missing", headers=markdown)
+            assert missing_md.status_code == 404
+            assert missing_md.headers["content-type"].startswith("text/markdown")
+            assert "[../index.md](../index.md)" in missing_md.text
+
+            for path in ["/.private.html", "/escape.html", "/secret.html"]:
+                assert (await http.get(path)).status_code == 404, path
+            assert (await http.post("/")).status_code == 404
+
+    escaped = tmp_path / "escaped"
+    escaped.mkdir()
+    (escaped / "web").symlink_to(web)
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), escaped)))
     async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
-        markdown = {"accept": "text/markdown, text/html;q=0.9"}
-        home = await http.get("/")
-        assert (home.status_code, home.text) == (200, "<h1>Home</h1>")
-        assert home.headers["vary"] == "Accept"
-        assert (
-            home.headers["link"]
-            == '<./index.md>; rel="alternate"; type="text/markdown"'
-        )
-        assert home.headers["x-content-type-options"] == "nosniff"
+        assert (await http.get("/")).status_code == 404
 
-        home_md = await http.get("/", headers=markdown)
-        assert (home_md.status_code, home_md.text) == (200, "# Home\n")
-        assert home_md.headers["content-type"].startswith("text/markdown")
-        assert home_md.headers["vary"] == "Accept"
+    flat = tmp_path / "flat"
+    (flat / "web").mkdir(parents=True)
+    (flat / "index.html").write_text("<h1>Flat</h1>")
+    (flat / "web/index.html").write_text("<h1>Subpage</h1>")
+    (flat / "web/asset.js").write_text("flat")
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), flat)))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+        assert (await http.get("/")).text == "<h1>Flat</h1>"
+        assert (await http.get("/web/")).text == "<h1>Subpage</h1>"
+        assert (await http.get("/web/asset.js")).text == "flat"
 
-        css = await http.get("/style.css", headers=markdown)
-        assert (css.status_code, css.text) == (200, "p {}")
-        assert (await http.head("/style.css")).status_code == 200
+    indexless_split = tmp_path / "indexless_split"
+    (indexless_split / "mcp").mkdir(parents=True)
+    (indexless_split / "web").mkdir()
+    (indexless_split / "mcp/index.html").write_text("<h1>MCP</h1>")
+    (indexless_split / "web/guide.html").write_text("<p>Guide</p>")
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), indexless_split)))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+        guide = await http.get("/guide.html")
+        assert (guide.status_code, guide.text) == (200, "<p>Guide</p>")
 
-        missing_md = await http.get("/docs/missing", headers=markdown)
-        assert missing_md.status_code == 404
-        assert missing_md.headers["content-type"].startswith("text/markdown")
-        assert "[../index.md](../index.md)" in missing_md.text
-
-        for path in ["/.private.html", "/escape.html"]:
-            assert (await http.get(path)).status_code == 404, path
-        assert (await http.post("/")).status_code == 404
+    indexless_flat = tmp_path / "indexless_flat"
+    (indexless_flat / "web").mkdir(parents=True)
+    (indexless_flat / "guide.html").write_text("<p>Flat</p>")
+    (indexless_flat / "web/logo.svg").write_text("<svg/>")
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), indexless_flat)))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+        assert (await http.get("/guide.html")).text == "<p>Flat</p>"
+        assert (await http.get("/web/logo.svg")).text == "<svg/>"
 
 
 def test_load_supports_absolute_paths(tmp_path):

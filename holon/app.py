@@ -145,6 +145,7 @@ __all__ = [
 
 _PAGE_URI = "ui://page"
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+_APP_FILE = Path(__file__).resolve()
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -717,21 +718,118 @@ def _build(name: str, declared: _Declared) -> Tool:
     )
 
 
+def _caller_directory() -> Path | None:
+    frame = inspect.currentframe()
+    try:
+        while frame is not None:
+            filename = frame.f_code.co_filename
+            if filename == __file__:
+                frame = frame.f_back
+                continue
+            if not filename or (filename.startswith("<") and filename.endswith(">")):
+                return None
+            try:
+                if Path(filename).resolve() == _APP_FILE:
+                    frame = frame.f_back
+                    continue
+            except OSError:
+                pass
+            return Path(os.path.abspath(filename)).parent
+    finally:
+        del frame
+    return None
+
+
+def _server_defaults() -> Mapping[str, Any]:
+    directory = _caller_directory()
+    if directory is None:
+        return {}
+    candidates = [directory / "server.json"]
+    if directory.name == "src":
+        candidates.append(directory.parent / "server.json")
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, IsADirectoryError):
+            continue
+        except OSError:
+            return {}
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{path} is not valid JSON: {error}") from error
+        if not isinstance(data, Mapping):
+            raise TypeError(f"{path} must contain a JSON object.")
+        return data
+    return {}
+
+
+def _non_empty_text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _resolve_metadata(
+    name: str | None,
+    version: str | None,
+    description: str | None,
+    title: str | None,
+    website_url: str | None,
+) -> tuple[str, str, str, str | None, str | None]:
+    if None in (name, version, description, title, website_url):
+        defaults = _server_defaults()
+        name = _non_empty_text(defaults.get("name")) if name is None else name
+        version = (
+            _non_empty_text(defaults.get("version")) if version is None else version
+        )
+        description = (
+            _non_empty_text(defaults.get("description"))
+            if description is None
+            else description
+        )
+        title = _non_empty_text(defaults.get("title")) if title is None else title
+        website_url = (
+            _non_empty_text(defaults.get("websiteUrl"))
+            if website_url is None
+            else website_url
+        )
+    valid_name = _non_empty_text(name)
+    valid_version = _non_empty_text(version)
+    valid_description = _non_empty_text(description)
+    if valid_name is None or valid_version is None or valid_description is None:
+        missing = [
+            field
+            for field, value in (
+                ("name", valid_name),
+                ("version", valid_version),
+                ("description", valid_description),
+            )
+            if value is None
+        ]
+        fields = ", ".join(missing)
+        pronoun = "it" if len(missing) == 1 else "them"
+        raise TypeError(
+            f"App requires non-empty {fields}; "
+            f"pass {pronoun} to App(...) or declare {pronoun} in server.json."
+        )
+    return valid_name, valid_version, valid_description, title, website_url
+
+
 class App(MCPServer[Any]):
     """An MCP server offering the ``functions`` declared with ``fn``.
 
     ``page`` is the directory of the app's built page, which functions declared with ``page=True``
-    show.
+    show. Omitted ``name``, ``version``, ``description``, ``title``, and ``website_url`` fall back
+    to ``server.json`` beside the caller, or one directory up from ``src/``.
     """
 
     __holon_app__: ClassVar[Literal[True]] = True
 
     def __init__(
         self,
-        name: str,
+        name: str | None = None,
         *,
-        version: str,
-        description: str,
+        version: str | None = None,
+        description: str | None = None,
         functions: Sequence[Callable[..., Any]] = (),
         page: Path | None = None,
         title: str | None = None,
@@ -740,6 +838,9 @@ class App(MCPServer[Any]):
         icons: list[Icon] | None = None,
         lifespan: "Callable[[App], AbstractAsyncContextManager[Any]] | None" = None,
     ) -> None:
+        name, version, description, title, website_url = _resolve_metadata(
+            name, version, description, title, website_url
+        )
         self.page = page
         tools: dict[str, Tool] = {}
         for given in functions:

@@ -74,6 +74,11 @@ class Card:
     cvc: Annotated[str, Field(exclude=True)]
 
 
+@dataclass
+class Wallet:
+    cards: list[Card]
+
+
 class Either(RootModel[int | str]):
     pass
 
@@ -240,6 +245,9 @@ async def test_a_result_carries_only_what_the_return_type_declares():
         validate(content, tool.output_schema)
         shown = content.get("result", content)
         assert result.content[0].text == json.dumps(shown)
+    app, _ = returning(Wallet, Wallet([{"number": "4242", "secret": "SECRET"}]))
+    async with connect(app) as client:
+        assert (await client.call_tool("give")).is_error
 
 
 @asynchronous
@@ -464,6 +472,11 @@ def loading(
     return it
 
 
+def defaulted(it: str = Field("", max_length=9)) -> str:
+    """Take text that a Python call would not get the default of."""
+    return it
+
+
 def bad_header(
     it: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Bad Name"})],
 ) -> str:
@@ -481,6 +494,7 @@ def bad_header(
         (lambda fn: fn.read(untyped), "write the type of it, return"),
         (lambda fn: fn.read(größe), "invalid characters"),
         (lambda fn: fn.read(spread), "arguments by name"),
+        (lambda fn: fn.read(defaulted), "Annotated"),
         (lambda fn: fn.read(colliding), "no two share"),
         (lambda _: taking(Annotated[str, Field(validation_alias="x")]), "no two share"),
         (lambda _: taking(User | None), "callers would send the value"),
@@ -663,6 +677,11 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
         """Look, once a decorator has written."""
 
     @app.fn.read
+    def lazily() -> list[None]:
+        """Return before its work is done."""
+        return (each() for each in [reprice])
+
+    @app.fn.read
     def hide() -> None:
         """Hide a refusal."""
         with contextlib.suppress(RuntimeError):
@@ -707,6 +726,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     rows = [
         (peek, f"peek {price_changed}"),
         (hide, f"hide {price_changed}"),
+        (lazily, "lazily returns an iterator; return a list instead"),
         (declared(app.fn.write, "outer", peek), f"peek {price_changed}"),
         (wait, f"wait {price_changed}"),
         (remove, f"remove's confirm {price_changed}"),

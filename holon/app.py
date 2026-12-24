@@ -55,7 +55,14 @@ import json
 import os
 import sys
 import typing
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
 from functools import cached_property, partial
@@ -114,6 +121,7 @@ from mcp.types import (
     ToolAnnotations,
 )
 from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
+from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 
@@ -210,13 +218,18 @@ def _is_async(function: Callable[..., Any]) -> bool:
 def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any]:
     name = function.__name__
 
+    def finished(result: Any) -> Any:
+        if isinstance(result, (Iterator, AsyncIterator)):
+            _refuse(f"{name} returns an iterator; return a list instead")
+        return result
+
     async def awaited(*args: Any, **kwargs: Any) -> Any:
         with _Running(name, effect):
-            return await function(*args, **kwargs)
+            return finished(await function(*args, **kwargs))
 
     def ran(*args: Any, **kwargs: Any) -> Any:
         with _Running(name, effect):
-            return function(*args, **kwargs)
+            return finished(function(*args, **kwargs))
 
     run = awaited if _is_async(function) else ran
 
@@ -528,7 +541,9 @@ class _Function(FuncMetadata):
             from_attributes=True,
             by_name=True,
         )
-        sent = self.returns.dump_python(returned, mode="json", by_alias=True)
+        sent = self.returns.dump_python(
+            returned, mode="json", by_alias=True, warnings="error"
+        )
         [shown] = sent.values() if self.wrap_output else [sent]
         if not isinstance(shown, str):
             shown = json.dumps(shown, ensure_ascii=False, allow_nan=False)
@@ -557,6 +572,11 @@ def _build(
     hints = typing.get_type_hints(function, include_extras=True)
     if any(param.kind not in _BY_NAME for param in parameters.values()):
         raise TypeError("callers pass arguments by name; write each parameter out.")
+    if any(isinstance(param.default, FieldInfo) for param in parameters.values()):
+        raise TypeError(
+            "write Annotated[T, Field(...)] = default, so that a call from Python "
+            "gets the default too."
+        )
     if untyped := [each for each in (*parameters, "return") if each not in hints]:
         raise TypeError(
             f"write the type of {', '.join(untyped)}, so callers know what to send and expect."

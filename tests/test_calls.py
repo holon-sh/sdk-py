@@ -125,7 +125,12 @@ async def test_elicit_answers_in_place_and_a_server_that_keeps_asking_raises():
                 "content": [],
                 "structuredContent": answer["content"],
             }
-        return {"resultType": "input_required", "content": [], "inputRequests": asks}
+        return {
+            "resultType": "input_required",
+            "content": [],
+            "inputRequests": asks,
+            "requestState": "asked",
+        }
 
     asked = []
 
@@ -148,3 +153,7 @@ async def test_elicit_answers_in_place_and_a_server_that_keeps_asking_raises():
         with pytest.raises(ToolCallError) as refused:
             await orders.using({"elicit": decline}).refund()
         assert refused.value.result.input_requests
+        # Without a handler, the caller gets the question and the state to continue with.
+        with pytest.raises(ToolCallError) as unanswered:
+            await orders.tools.refund()
+        assert unanswered.value.result.request_state == "asked"

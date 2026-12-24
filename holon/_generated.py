@@ -11,7 +11,12 @@ from functools import cache
 from types import coroutine
 from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar
 
-from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+from jsonschema import (
+    Draft3Validator,
+    Draft202012Validator,
+    FormatChecker,
+    ValidationError,
+)
 from jsonschema.exceptions import best_match
 from jsonschema.protocols import Validator
 from jsonschema.validators import extend, validator_for
@@ -71,10 +76,7 @@ _RE_TIME = re.compile(
     re.ASCII,
 )
 
-_FORMATS = FormatChecker(Draft202012Validator.FORMAT_CHECKER.checkers)
 
-
-@_FORMATS.checks("time")
 def _is_time(value: object) -> bool:
     if not isinstance(value, str):
         return True
@@ -88,6 +90,14 @@ def _is_time(value: object) -> bool:
         and int(second) <= 59
         and (off_h is None or (int(off_h) <= 23 and int(off_m) <= 59))
     )
+
+
+@cache
+def _format_checker(stock: type[Validator]) -> FormatChecker:
+    checker = FormatChecker(stock.FORMAT_CHECKER.checkers)
+    if stock is not Draft3Validator:
+        checker.checks("time")(_is_time)
+    return checker
 
 
 def _multiple_of(
@@ -121,7 +131,7 @@ def _validator(listed: type[Generated], name: str) -> Validator | None:
     return exact(
         {key: value for key, value in schema.items() if key != "$schema"},
         registry=Registry(),
-        format_checker=_FORMATS,
+        format_checker=_format_checker(stock),
     )
 
 

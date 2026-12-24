@@ -41,7 +41,7 @@ from mcp.types import (
     InputRequiredResult,
     InputResponses,
 )
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from starlette.types import ASGIApp
 
 import holon.context as _holon_context
@@ -198,17 +198,19 @@ class Connected:
             for param, field in zip(sent, model.model_fields, strict=True)
             if param.name in bound
         }
-        arguments = (
-            model.model_construct(**bound)
-            .model_copy(update=given)
-            .model_dump(
-                mode="json",
-                include=set(given),
-                by_alias=True,
-                round_trip=True,
-                warnings=False,
-            )
+        send = partial(
+            model.model_construct(**bound).model_copy(update=given).model_dump,
+            mode="json",
+            include=set(given),
+            by_alias=True,
+            round_trip=True,
+            warnings=False,
         )
+        arguments = send(exclude_unset=True)
+        try:
+            model.model_validate(arguments)
+        except ValidationError:
+            arguments = send()
         result = await self.call_tool(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)

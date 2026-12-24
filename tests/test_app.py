@@ -312,6 +312,7 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
     @app.fn.read
     def echo(stock: Stock, item: Item | None = None) -> Stock:
         """Echo."""
+        assert item is None or item.model_fields_set == {"name"}
         return stock
 
     @app.fn.read

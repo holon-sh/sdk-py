@@ -150,8 +150,6 @@ def serve(tmp_path, tools=TOOLS, *, middleware=None):
         arguments = params.arguments or {}
         if params.name == "export":
             return await files.reply(ctx, CSV, name="report.csv", text="Exported.")
-        if arguments.get("note") == "ask" and params.request_state != "asked":
-            return asking("asked")
         for value in entries(arguments):
             received = ReceivedFile(value)
             if params.name == "save":
@@ -173,8 +171,6 @@ def serve(tmp_path, tools=TOOLS, *, middleware=None):
 
 def recording(app, seen):
     async def asgi(scope, receive, send):
-        if scope["type"] != "http":
-            return await app(scope, receive, send)
         entry = {
             "method": scope["method"],
             "path": scope["path"],
@@ -224,26 +220,12 @@ async def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
         assert inline["params"]["arguments"]["file"]["data"] == "dGlueQ=="
         seen.clear()
 
-        await files.using({"elicit": answer}).save(
-            file=File(tmp_path / "notes.txt"), note="ask"
-        )
-        _, upload_retry, _ = tool_calls(seen)
+        await files.tools.save(file=File(tmp_path / "notes.txt"))
         [put] = [e for e in seen if e["method"] == "PUT"]
         assert put["body"] == b"x" * 100
         # A path target goes through the binding's client, without its credentials.
         credentials = {"authorization", "cookie", "content-type", "x-holon-context"}
         assert not credentials & put["headers"].keys()
-
-        # The retry that answered the upload request is spent.
-        [replay] = [
-            e
-            for e in seen
-            if e["path"] == "/mcp" and json.loads(e["body"]) == upload_retry
-        ]
-        headers = {k: v for k, v in replay["headers"].items() if k != "content-length"}
-        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as raw:
-            response = await raw.post(ENDPOINT, content=replay["body"], headers=headers)
-        assert response.json()["error"]["code"] == INVALID_PARAMS
 
     assert (tmp_path / "saved/a.txt").read_bytes() == b"tiny"
     assert (tmp_path / "saved/notes.txt").read_bytes() == b"x" * 100
@@ -276,9 +258,11 @@ async def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path
     app.mount("/mcp/files", storage.app)
 
     async with app.router.lifespan_context(app):
-        await client(app, []).using({"elicit": answer}).save(file=File(b"x" * 100))
+        caller = client(app, []).using({"elicit": answer})
+        await caller.save(file=File(b"tiny"))
+        await caller.save(file=File(b"x" * 100))
 
-    assert read == [b"x" * 100]
+    assert read == [b"tiny", b"x" * 100]
 
 
 def sink(attempts, served=None):
@@ -499,13 +483,20 @@ async def test_the_server_checks_metadata_bytes_and_state_before_the_tool_runs(
         arguments = {"file": text_file()}
         requested = (await call(arguments))["result"]
         [target] = requested["uploads"]
-        await http.put(f"{ENDPOINT}{target['path']}", content=good[:9])
+        address = f"{ENDPOINT}{target['path']}"
+        await http.put(address, content=good[:9])
         state = requested["requestState"]
         result = await call(arguments, requestState=state)
         assert result["result"]["isError"] is True and ran == []
         changed = await call({**arguments, "note": "x"}, requestState=state)
         forged = await call(arguments, requestState="files.forged")
         assert changed["error"]["code"] == forged["error"]["code"] == INVALID_PARAMS
+
+        # The retry that answers the upload request spends its state.
+        await http.put(address, content=good)
+        await call(arguments, requestState=state)
+        replayed = await call(arguments, requestState=state)
+        assert replayed["error"]["code"] == INVALID_PARAMS and ran == ["save"]
 
         exported = (await call({}, name="export", declare=False))["result"]
         [_, resource] = exported["content"]
@@ -635,7 +626,7 @@ SHAPES = {
     "picture_or_text": {"anyOf": [PICTURE, TEXT]},
     "text_or_signed_image": {
         "anyOf": [
-            {"allOf": [TEXT, {"not": {"required": ["digest"]}}]},
+            TEXT,
             file_input_schema(accept=["image/*"], digest=True),
         ]
     },
@@ -675,6 +666,7 @@ async def test_a_file_is_found_and_checked_wherever_the_schema_allows_one(tmp_pa
             ("picture", jpeg, False),
             ("picture", png, True),
             ("picture_or_text", text, True),
+            ("picture_or_text", png, True),
             ("map", {"north": {"title": "North"}}, True),
             ("tuple", [text], True),
             ("draft_7_tuple", [text], True),
@@ -685,7 +677,7 @@ async def test_a_file_is_found_and_checked_wherever_the_schema_allows_one(tmp_pa
             refused = result.get("isError", False)
             assert (refused, ran) == (not accepted, [name] * accepted), (name, value)
 
-        # The client hashes a file only when each alternative that takes it needs a digest.
+        # The client hashes a file only when an alternative that takes it needs a digest.
         for name, value, hashed in [
             ("text_or_signed_image", File(b"hi", name="note.txt"), False),
             ("text_or_signed_image", File(b"hi", name="photo.png"), True),
@@ -718,7 +710,7 @@ async def test_a_file_call_waits_for_an_approval_that_discovery_needs(tmp_path):
         await (
             client(app, seen)
             .using({"elicit": approve})
-            .save(file=File(b"hello", name="a.txt"), note="ask")
+            .save(file=File(b"hello", name="a.txt"))
         )
 
     assert (tmp_path / "saved/a.txt").read_bytes() == b"hello"

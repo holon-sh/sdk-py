@@ -193,7 +193,11 @@ def _live(call: _Running | None) -> _Running | None:
 def _check_call(effect: _Effect, called: str) -> None:
     caller = _live(_running.get())
     if caller and _RANK[effect] > _RANK[caller.effect]:
-        _refuse(f"{caller.name} is declared {caller.effect} and called {called}")
+        declared = "read" if caller.effect == "read" else "destructive=False"
+        does = "is not read-only" if effect == "write" else "may be destructive"
+        _refuse(
+            f"{caller.name} is declared {declared} and called {called}, which {does}"
+        )
 
 
 @dataclass

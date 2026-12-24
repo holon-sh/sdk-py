@@ -80,12 +80,8 @@ from typing import (
 from uuid import uuid4
 
 import anyio.to_thread
-from jsonschema import Draft202012Validator, FormatChecker
-from jsonschema.exceptions import best_match
-from jsonschema.protocols import Validator
-from jsonschema.validators import create
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
-from mcp.server.apps import APP_MIME_TYPE, Apps
+from mcp.server.apps import Apps
 from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Elicit, Resolve
 from mcp.server.mcpserver.exceptions import (
@@ -453,6 +449,9 @@ async def _accept_without_content(
 
 
 class _Schema(StrictJsonSchema):
+    def generator_schema(self, schema: core_schema.GeneratorSchema) -> JsonSchemaValue:
+        raise TypeError("an iterator runs after the function has returned; use a list.")
+
     def datetime_schema(self, schema: core_schema.DatetimeSchema) -> JsonSchemaValue:
         if schema.get("tz_constraint") in (None, "naive"):
             raise TypeError(
@@ -519,79 +518,32 @@ def _hides_resolve(hint: Any, within: tuple[Any, ...] = ()) -> bool:
     )
 
 
-def _is_object(schema: Mapping[str, Any], defs: Mapping[str, Any]) -> bool:
-    if "$ref" in schema:
-        return _is_object(defs[schema["$ref"].removeprefix("#/$defs/")], defs)
-    branches = schema.get("anyOf") or schema.get("oneOf") or ()
-    return schema.get("type") == "object" or (
-        bool(branches) and all(_is_object(branch, defs) for branch in branches)
-    )
-
-
-_FORMATS = FormatChecker(("date",))
-_KEYWORDS = "$ref properties additionalProperties items prefixItems anyOf oneOf type const enum required format"
-_Listed: type[Validator] = create(
-    meta_schema=Draft202012Validator.META_SCHEMA,
-    validators={
-        keyword: Draft202012Validator.VALIDATORS[keyword]
-        for keyword in _KEYWORDS.split()
-    },
-)
-
-
-@_FORMATS.checks("date-time")
-def _names_a_day(text: object) -> bool:
-    # https://docs.pydantic.dev/latest/api/standard_library_types/#datetime-types
-    return "-" in str(text)[1:]
-
-
 class _Function(FuncMetadata):
-    listed: Validator
     names: list[str]
-    returns: TypeAdapter[Any] | None = None
+    returns: TypeAdapter[Any]
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        error = best_match(self.listed.iter_errors(arguments_to_validate))
-        arguments = self.arg_model.model_validate_json(
-            json.dumps(arguments_to_validate, allow_nan=False),
-            strict=error is not None,
-            extra="forbid",
-        )
-        if error:
-            raise ValidationError.from_exception_data(
-                self.arg_model.__name__,
-                [
-                    {
-                        "type": "value_error",
-                        "loc": tuple(error.absolute_path),
-                        "input": None,
-                        "ctx": {
-                            "error": f"the schema's {error.validator} does not allow this"
-                        },
-                    }
-                ],
-                hide_input=True,
-            )
+        sent = json.dumps(self.pre_parse_json(arguments_to_validate))
+        arguments = self.arg_model.model_validate_json(sent, extra="forbid")
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 
     def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
         if isinstance(result, InputRequiredResult):
             return result
-        if self.returns is None:
-            return CallToolResult(content=[])
-        sent = self.returns.dump_python(
-            self.returns.validate_python(result, from_attributes=True, by_name=True),
-            mode="json",
-            by_alias=True,
+        returned = self.returns.validate_python(
+            {"result": result} if self.wrap_output else result,
+            from_attributes=True,
+            by_name=True,
         )
-        if self.output_schema is None:
-            return CallToolResult(content=[TextContent(type="text", text=sent)])
-        text = json.dumps(sent, allow_nan=False)
+        sent = self.returns.dump_python(returned, mode="json", by_alias=True)
+        [shown] = sent.values() if self.wrap_output else [sent]
+        if not isinstance(shown, str):
+            shown = json.dumps(shown, ensure_ascii=False, allow_nan=False)
         return CallToolResult(
-            content=[TextContent(type="text", text=text)], structured_content=sent
+            content=[TextContent(type="text", text=shown)], structured_content=sent
         )
 
 
@@ -639,11 +591,12 @@ def _build(name: str, declared: _Declared) -> Tool:
             "inside a type alias or another type, callers would send the value."
         )
 
-    arguments = func_metadata(
+    metadata = func_metadata(
         function,
         skip_names=[param for param in parameters if param not in wire],
-        structured_output=False,
-    ).arg_model
+        structured_output=True,
+    )
+    arguments = metadata.arg_model
     schema = arguments.model_json_schema(schema_generator=_Arguments)
     if len(schema["properties"]) != len(wire) or any(
         not field.alias == field.validation_alias == field.serialization_alias
@@ -664,25 +617,18 @@ def _build(name: str, declared: _Declared) -> Tool:
         resolved[proven[0]] = (_confirmation(name, declared.confirm, wire), False)
     if wire:
         _stated(schema, "arguments")
-    Draft202012Validator.check_schema(schema, format_checker=FormatChecker(()))
     schema.pop("title")
 
-    returns: TypeAdapter[Any] = TypeAdapter(hints["return"])
+    shape: Any = metadata.output_model if metadata.wrap_output else hints["return"]
+    returns: TypeAdapter[Any] = TypeAdapter(shape)
     result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-    written = "text" if returns.core_schema["type"] in ("str", "literal") else "object"
-    kind = {"null": "void", "string": written}.get(result.get("type", ""), "object")
-    if kind == "object":
-        if not _is_object(result, result.get("$defs", {})):
-            raise TypeError(
-                "a function returns an object, text (str or string literals), or nothing; "
-                "for a value that may be missing, use an optional field or raise ToolError."
-            )
-        _stated(result, "result")
+    if metadata.wrap_output:
+        result.pop("title")
+    _stated(result, "returns")
 
     meta: dict[str, Any] = {
         "sh.holon/fn": {
             "effect": declared.effect,
-            "output": kind,
             "confirm": bool(declared.confirm),
         }
     }
@@ -698,10 +644,10 @@ def _build(name: str, declared: _Declared) -> Tool:
         parameters=schema,
         fn_metadata=_Function(
             arg_model=arguments,
-            listed=_Listed(schema, format_checker=_FORMATS),
             names=wire,
-            output_schema={"type": "object", **result} if kind == "object" else None,
-            returns=None if kind == "void" else returns,
+            output_schema=result,
+            wrap_output=metadata.wrap_output,
+            returns=returns,
         ),
         is_async=_is_async(function),
         context_kwarg=context,
@@ -868,9 +814,7 @@ class App(MCPServer[Any]):
 
             extensions.append(Apps())
             extensions[0].add_resource(
-                FunctionResource.from_function(
-                    read_page, uri=_PAGE_URI, name="Page", mime_type=APP_MIME_TYPE
-                )
+                FunctionResource(uri=_PAGE_URI, name="Page", fn=read_page)
             )
         super().__init__(
             name=name,

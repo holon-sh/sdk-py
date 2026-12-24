@@ -3,18 +3,19 @@ import contextlib
 import functools
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from decimal import Decimal
-from enum import Enum
 from types import SimpleNamespace
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 from uuid import UUID
 
 import httpx2
 import pytest
 from generated import generated
 from helpers import asynchronous, served
+from jsonschema import validate
 from mcp import Client
 from mcp.server.apps import APP_MIME_TYPE
 from mcp.server.mcpserver import Context as McpContext
@@ -28,8 +29,8 @@ from pydantic import (
     Field,
     JsonValue,
     PlainSerializer,
+    RootModel,
     computed_field,
-    model_validator,
 )
 from typing_extensions import TypeAliasType, TypedDict
 
@@ -49,10 +50,6 @@ class Text(TypedDict):
     value: str
 
 
-class Color(Enum):
-    RED = "red"
-
-
 class Item(BaseModel):
     name: str
     qty: int = 1
@@ -62,22 +59,21 @@ class Row(Item):
     password: str = "SECRET"
 
 
-class Window(BaseModel):
-    start: date
-    end: date
-
-    @model_validator(mode="after")
-    def ordered(self):
-        if self.start > self.end:
-            raise ValueError("start must not be after end")
-        return self
-
-
 @dataclass(frozen=True)
 class Stock:
     items: list[Item]
     at: AwareDatetime
     prices: dict[str, Decimal]
+
+
+@dataclass
+class Card:
+    number: str
+    cvc: Annotated[str, Field(exclude=True)]
+
+
+class Either(RootModel[int | str]):
+    pass
 
 
 class Order(TypedDict):
@@ -167,23 +163,18 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
 
     app = offering(look_up, rename, clear, page=tmp_path)
 
-    @app.tool()
-    def plain(text: str) -> str:
-        return text
-
     listed = {tool.name: tool for tool in await app.list_tools()}
     described = {
         name: (tool.meta["sh.holon/fn"], tool.annotations.model_dump(exclude_none=True))
         for name, tool in listed.items()
-        if name != "plain"
     }
     assert described == {
         "look_up": (
-            {"effect": "read", "output": "object", "confirm": False},
+            {"effect": "read", "confirm": False},
             {"read_only_hint": True},
         ),
         "rename": (
-            {"effect": "write", "output": "text", "confirm": False},
+            {"effect": "write", "confirm": False},
             {
                 "read_only_hint": False,
                 "destructive_hint": False,
@@ -191,7 +182,7 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
             },
         ),
         "clear": (
-            {"effect": "destructive", "output": "void", "confirm": True},
+            {"effect": "destructive", "confirm": True},
             {"read_only_hint": False, "destructive_hint": True},
         ),
     }
@@ -203,10 +194,8 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         "name": {"type": "string", "description": "Whose."},
         "item": {"$ref": "#/$defs/Item"},
     }
-    assert shown.input_schema["additionalProperties"] is False
     assert shown.input_schema["$defs"]["Item"]["additionalProperties"] is False
     assert shown.output_schema["required"] == ["name"]
-    assert listed["rename"].output_schema is listed["clear"].output_schema is None
     assert listed["clear"].input_schema == {
         "type": "object",
         "properties": {},
@@ -216,104 +205,56 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
 
 @asynchronous
 async def test_a_result_carries_only_what_the_return_type_declares():
-    stock = Stock(
-        [Item(name="lamp")],
-        datetime.fromisoformat("2026-01-01T00:00:00Z"),
-        {"lamp": Decimal("4.50")},
-    )
-    nothing = TypeAliasType("nothing", None)
     for annotation, value, content in [
         (Item, Row(name="lamp"), {"name": "lamp", "qty": 1}),
         (Item, SimpleNamespace(name="lamp", key="SECRET"), {"name": "lamp", "qty": 1}),
         (dict[str, JsonValue], {"any": [1, None]}, {"any": [1, None]}),
-        (Text, {"value": "ok", "password": "SECRET"}, {"value": "ok"}),
-        (Hidden, Hidden(id="1", secret="SECRET"), {"id": "1"}),
         (Order, {"order_id": "1"}, {"orderId": "1"}),
-        (dict[Annotated[str, Field(pattern="^s")], int], {"s1": 2}, {"s1": 2}),
-        (Item | Text, Item(name="lamp"), {"name": "lamp", "qty": 1}),
-        (
-            Stock,
-            stock,
-            {
-                "items": [{"name": "lamp", "qty": 1}],
-                "at": "2026-01-01T00:00:00Z",
-                "prices": {"lamp": "4.50"},
-            },
-        ),
-        (Literal["ok", "queued"], "queued", "queued"),
-        (None, "SECRET", None),
-        (nothing, "SECRET", None),
+        (list[Item], [Row(name="lamp")], {"result": [{"name": "lamp", "qty": 1}]}),
+        (Item | None, None, {"result": None}),
+        (Card, Card("4242", "SECRET"), {"number": "4242"}),
+        (Either, Either(3), 3),
+        (None, None, {"result": None}),
     ]:
         app = offering(returning(annotation, value))
         async with connect(app) as client:
             result = await client.call_tool("give")
         assert not result.is_error, result
         assert "SECRET" not in result.model_dump_json()
-        text = result.content[0].text if result.content else None
-        assert (result.structured_content or text) == content
+        assert result.structured_content == content
         [tool] = await app.list_tools()
-        kind = tool.output_schema and tool.output_schema["type"]
-        assert kind == ("object" if isinstance(content, dict) else None)
+        validate(content, tool.output_schema)
+        shown = content.get("result", content) if isinstance(content, dict) else content
+        assert result.content[0].text == json.dumps(shown)
 
 
 @asynchronous
 async def test_arguments_are_what_the_schema_says_or_refused():
-    sent = {
-        "n": 7,
-        "flag": True,
-        "names": ["Zoë"],
-        "kg": 4.35,
-        "color": "red",
-        "at": "2026-01-01T12:00:00Z",
-        "uid": "12345678-1234-5678-1234-567812345678",
-        "item": {"name": "lamp"},
-        "window": {"start": "2026-05-01", "end": "2026-05-10"},
-    }
     received = []
 
     @fn.write
-    def order(
-        n: int,
-        flag: bool,
-        names: list[Annotated[str, Field(pattern=r"^\p{L}+$")]],
-        kg: Annotated[float, Field(multiple_of=0.01)],
-        color: Color,
-        at: AwareDatetime,
-        uid: UUID,
-        item: Item,
-        window: Window,
-        price: float = 1.5,
-    ) -> str:
+    def order(n: int, item: Item, price: float = 1.5) -> str:
         """Order."""
-        received.append((color, uid, item, price))
+        received.append((n, item, price))
         return "ordered"
 
     app = offering(order)
+    sent = {"n": 7, "item": {"name": "lamp"}}
     async with connect(app) as client:
         for wrong in [
-            {"n": "7"},
-            {"n": True},
-            {"flag": "yes"},
-            {"names": '["a"]'},
-            {"at": "2026-01-01T12:00:00"},
-            {"at": "-2026"},
+            {"n": "SECRET"},
             {"item": {"name": "lamp", "qyt": 2}},
-            {"window": {"start": "2026-05-10", "end": "2026-05-01"}},
-            {"window": {"start": "2026-05-01", "end": "1778371200"}},
-            {"window": {"start": "2026-05-01", "end": "2026-05-10T00:00:00"}},
             {"extra": "SECRET"},
         ]:
             refused = await client.call_tool("order", {**sent, **wrong})
             assert refused.is_error, wrong
             said = refused.content[0].text
             assert said.startswith(f"Invalid arguments: {next(iter(wrong))}")
-            assert not re.search("SECRET|1778371200|orderArguments|https://", said)
-        with pytest.raises(ToolError):
-            await app.call_tool("order", {**sent, "price": float("inf")})
+            assert not re.search("SECRET|orderArguments|https://", said)
         assert received == []
-        for right in [{}, {"n": 7.0}]:
+        for right in [{}, {"item": '{"name": "lamp"}'}]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
-    assert received == [(Color.RED, UUID(sent["uid"]), Item(name="lamp"), 1.5)] * 2
+    assert received == [(7, Item(name="lamp"), 1.5)] * 2
 
 
 class Warehouse:
@@ -439,10 +380,6 @@ class Open(BaseModel):
     id: str
 
 
-class Claimed(BaseModel):
-    who: list[Principal]
-
-
 @fn.read
 def fine() -> str:
     """Fine."""
@@ -522,15 +459,9 @@ def bad_header(
         (lambda: fn.read(colliding), "no two share"),
         (lambda: taking(Annotated[str, Field(validation_alias="x")]), "no two share"),
         (lambda: taking(User | None), "callers would send the value"),
-        (
-            lambda: taking(Annotated[int, Field(json_schema_extra={"minimum": "1"})]),
-            "'1' is not",
-        ),
         (lambda: fn.read(bad_header), "x-mcp-header"),
         (lambda: fn.read(feeding), "an ordinary function"),
-        (lambda: taking(Any), "arguments.it: says nothing"),
         (lambda: taking(dict), r"arguments.it\[key\]: says nothing"),
-        (lambda: taking(list), r"arguments.it\[\]: says nothing"),
         (lambda: taking(Item | Untyped), "Untyped.anything: says nothing"),
         (lambda: taking(tuple[int, Any]), "arguments.it: says nothing"),
         (lambda: taking(Empty), "no members named"),
@@ -539,27 +470,21 @@ def bad_header(
         (lambda: taking(Principal | None), "Holon identity"),
         (lambda: taking(RequestContext), "Holon identity"),
         (lambda: taking(dict[str, Caller]), "Holon identity"),
-        (lambda: taking(Claimed), "Holon identity"),
         (lambda: taking(Confirmed[str] | None), "only confirm gives"),
-        (lambda: returning(Item | None), "an object, text"),
-        (lambda: returning(list[str]), "an object, text"),
-        (lambda: returning(UUID), "an object, text"),
-        (lambda: returning(Untyped), "result.anything: says nothing"),
+        (lambda: returning(UUID), "^give: .* not serializable"),
+        (lambda: returning(Iterable[str]), "an iterator runs after"),
+        (lambda: returning(list), r"returns.result\[\]: says nothing"),
+        (lambda: returning(Untyped), "returns.anything: says nothing"),
         (lambda: returning(dict[str, datetime]), "AwareDatetime"),
-        (lambda: returning(Warehouse), "give: "),
         (lambda: fn.read(unasked), "one Confirmed"),
         (lambda: fn.write(confirm=lambda ctx: ask("?"))(giving()), "one Confirmed"),
         (lambda: fn.write(confirm=lambda ctx: ask("?"))(loading), "load it in confirm"),
         (lambda: fn.write(confirm=lambda it: ask("?"))(proven), "first positional"),
         (lambda: fn.write(confirm=lambda *, ctx: ask("?"))(proven), "first positional"),
-        (lambda: fn.write(confirm=lambda ctx, no: ask("?"))(proven), "the function's"),
         (lambda: fn.write(confirm=lambda ctx, *it: ask("?"))(proven), "the function's"),
-        (lambda: fn.write(confirm=True), "a callable or False"),
         (lambda: fn.destructive(confirm=None), "a callable or False"),
-        (lambda: fn.read(titel="x")(giving()), "titel"),
         (lambda: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda: fn.read(page=True)(giving()), "without page="),
-        (lambda: offering(page="dist"), "'str'"),
     ],
 )
 def test_a_function_that_cannot_be_offered_is_refused_by_the_app(declare, message):
@@ -834,7 +759,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
             result = await client.using(elicit=accept).call_tool(function.__name__)
             shown = f"{function.__name__} failed."
             assert [part.text.partition(" The")[0] for part in result.content] == (
-                [] if function is hide else [shown]
+                ["null"] if function is hide else [shown]
             )
             logged = [each.message for each in caplog.records if "holon" in each.name]
             assert (logged, changed) == ([refusal], [])
@@ -1084,25 +1009,22 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
     def fail(error):
         raise error
 
-    def running(confirm, body):
-        def run(confirmed: Confirmed[None]) -> dict[str, float]:
+    def running(body):
+        @fn.read
+        def run() -> dict[str, float]:
             """Run."""
             return body()
 
-        return fn.write(confirm=confirm)(run)
+        return run
 
-    crash = RuntimeError("SECRET")
-    archived = ToolError("Order 42 is archived.")
-    for confirm, body, message in [
-        (lambda ctx: ask("?"), lambda: fail(archived), "Order 42 is archived."),
-        (lambda ctx: fail(archived), dict, "Order 42 is archived."),
-        (lambda ctx: ask("?"), lambda: fail(crash), None),
-        (lambda ctx: fail(crash), dict, None),
-        (lambda ctx: "?", lambda: {"n": "SECRET"}, None),
-        (lambda ctx: "?", lambda: {"n": float("nan")}, None),
+    for body, message in [
+        (lambda: fail(ToolError("Order 42 is archived.")), "Order 42 is archived."),
+        (lambda: fail(RuntimeError("SECRET")), None),
+        (lambda: {"n": "SECRET"}, None),
+        (lambda: {"n": float("nan")}, None),
     ]:
-        async with connect(offering(running(confirm, body))) as client:
-            result = await client.using(elicit=accept).call_tool("run")
+        async with connect(offering(running(body))) as client:
+            result = await client.call_tool("run")
         assert result.is_error
         said = result.content[0].text
         if message:

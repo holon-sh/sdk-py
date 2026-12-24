@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import functools
+import json
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -36,7 +37,7 @@ from holon.app import App, Confirmed, Context, ToolError, ask, fn
 from holon.client import App as Dependency
 from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App as Served
-from holon.serve import _asgi
+from holon.serve import _asgi, load
 from holon.testing import ToolCallError, accept, connect, decline
 
 ACTOR = {"sub": "bot"}
@@ -571,6 +572,159 @@ def test_an_app_lists_a_name_once_and_asks_something():
         offering(returning(str), returning(str))
     with pytest.raises(ValueError, match="non-empty"):
         ask("  ")
+
+
+def test_an_app_reads_its_metadata_from_server_json(tmp_path):
+    manifest = {
+        "name": "com.example/orders",
+        "version": "1.2.3",
+        "description": "Customer orders",
+        "title": "Orders",
+        "websiteUrl": "https://orders.example",
+    }
+    direct = tmp_path / "direct"
+    direct.mkdir()
+    (direct / "server.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (direct / "server.py").write_text(
+        "from holon.app import App, fn\n"
+        "@fn.read\n"
+        "def ping() -> str:\n"
+        "    '''Ping.'''\n"
+        "    return 'pong'\n"
+        "app = App(functions=[ping])\n",
+        encoding="utf-8",
+    )
+    loaded = load(str(direct / "server.py")).server
+    assert (
+        loaded.name,
+        loaded.version,
+        loaded.description,
+        loaded.title,
+        loaded.website_url,
+    ) == (
+        "com.example/orders",
+        "1.2.3",
+        "Customer orders",
+        "Orders",
+        "https://orders.example",
+    )
+
+    nested = tmp_path / "nested"
+    (nested / "src").mkdir(parents=True)
+    (nested / "other").mkdir()
+    (nested / "server.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (nested / "src/server.py").write_text(
+        "from holon.app import App\napp = App()\n", encoding="utf-8"
+    )
+    from_src = load(str(nested / "src/server.py")).server
+    assert (from_src.name, from_src.version, from_src.website_url) == (
+        "com.example/orders",
+        "1.2.3",
+        "https://orders.example",
+    )
+
+    (nested / "src/server.json").write_text(
+        json.dumps(
+            {
+                "name": "com.example/src-orders",
+                "version": "9.0.0",
+                "description": "From src",
+            }
+        ),
+        encoding="utf-8",
+    )
+    from_src_local = load(str(nested / "src/server.py")).server
+    assert (
+        from_src_local.name,
+        from_src_local.version,
+        from_src_local.description,
+        from_src_local.title,
+        from_src_local.website_url,
+    ) == ("com.example/src-orders", "9.0.0", "From src", None, None)
+
+    (nested / "other/server.py").write_text(
+        "from holon.app import App\napp = App()\n", encoding="utf-8"
+    )
+    with pytest.raises(
+        TypeError, match=r"name, version, description.*App\(\.\.\.\).*server\.json"
+    ):
+        load(str(nested / "other/server.py"))
+
+    override = tmp_path / "override"
+    override.mkdir()
+    (override / "server.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (override / "server.py").write_text(
+        "from holon.app import App\n"
+        "app = App('com.example/custom', version='2.0.0', title='Custom')\n",
+        encoding="utf-8",
+    )
+    overridden = load(str(override / "server.py")).server
+    assert (
+        overridden.name,
+        overridden.version,
+        overridden.description,
+        overridden.title,
+        overridden.website_url,
+    ) == (
+        "com.example/custom",
+        "2.0.0",
+        "Customer orders",
+        "Custom",
+        "https://orders.example",
+    )
+
+    with pytest.raises(
+        TypeError, match=r"name, version, description.*App\(\.\.\.\).*server\.json"
+    ):
+        App()
+    with pytest.raises(
+        TypeError, match=r"^App requires non-empty version, description;"
+    ):
+        App("com.example/only-name")
+    with pytest.raises(TypeError, match=r"^App requires non-empty version;"):
+        App("com.example/orders", version="  ", description="Orders")
+
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "server.json").write_text(
+        json.dumps(
+            {
+                "name": "com.example/orders",
+                "version": "",
+                "description": "Orders",
+                "title": "   ",
+                "websiteUrl": 123,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (partial / "server.py").write_text(
+        "from holon.app import App\napp = App()\n", encoding="utf-8"
+    )
+    with pytest.raises(TypeError, match=r"^App requires non-empty version;"):
+        load(str(partial / "server.py"))
+    (partial / "server.py").write_text(
+        "from holon.app import App\napp = App(version='0.1.0')\n", encoding="utf-8"
+    )
+    cleaned = load(str(partial / "server.py")).server
+    assert (cleaned.name, cleaned.version, cleaned.title, cleaned.website_url) == (
+        "com.example/orders",
+        "0.1.0",
+        None,
+        None,
+    )
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "server.py").write_text(
+        "from holon.app import App\napp = App()\n", encoding="utf-8"
+    )
+    (broken / "server.json").write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        load(str(broken / "server.py"))
+    (broken / "server.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(TypeError, match="must contain a JSON object"):
+        load(str(broken / "server.py"))
 
 
 def declared(declare, name, body):

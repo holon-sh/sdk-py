@@ -214,6 +214,7 @@ async def lifespan(app: App) -> AsyncIterator[str]:
 
 
 App("com.example/stock", version="1", description="Stock", lifespan=lifespan)
+App(functions=[price_of])
 
 
 async def misuse() -> None:

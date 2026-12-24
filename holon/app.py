@@ -1,6 +1,6 @@
 """Typed Holon apps on top of the MCP SDK's ``MCPServer``.
 
-Declare functions with ``fn``, list them on an ``App``, and test them with ``holon.testing``::
+Declare functions with ``app.fn``, and test them with ``holon.testing``::
 
     import asyncio
     from typing import Annotated
@@ -8,8 +8,10 @@ Declare functions with ``fn``, list them on an ``App``, and test them with ``hol
     from pydantic import Field
     from typing_extensions import TypedDict
 
-    from holon.app import App, Confirmed, Context, Prompt, ask, fn
+    from holon.app import App, Confirmed, Context, Prompt, ToolError, ask
     from holon.testing import connect
+
+    app = App("com.example/orders", version="0.1.0", description="Customer orders")
 
     PRICES = {"tea": 450}
     Item = Annotated[str, Field(description="An item on sale.")]
@@ -17,26 +19,23 @@ Declare functions with ``fn``, list them on an ``App``, and test them with ``hol
     class Price(TypedDict):
         cents: int
 
-    @fn.read
+    @app.fn.read
     def price_of(item: Item) -> Price:
         \"\"\"Look up what an item costs.\"\"\"
+        if item not in PRICES:
+            raise ToolError(f"{item} is not on sale.")
         return {"cents": PRICES[item]}
 
     def confirm_remove(ctx: Context, item: str) -> Prompt[int]:
-        return ask(f"Stop selling {item}?", PRICES[item])
+        if ctx.principal is None:
+            raise ToolError("Sign in to change what is on sale.")
+        return ask(f"Stop selling {item}?", price_of(item)["cents"])
 
-    @fn.destructive(confirm=confirm_remove)
+    @app.fn.destructive(confirm=confirm_remove)
     def remove(confirmed: Confirmed[int], item: Item) -> Price:
         \"\"\"Stop selling an item, and say what it cost.\"\"\"
         del PRICES[item]
         return {"cents": confirmed.value}
-
-    app = App(
-        "com.example/orders",
-        version="0.1.0",
-        description="Customer orders",
-        functions=[price_of, remove],
-    )
 
     async def sell_and_remove() -> None:
         async with connect(app, principal={"subject": "ada"}) as ada:
@@ -54,16 +53,15 @@ import functools
 import inspect
 import json
 import os
-import types
+import sys
 import typing
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import (
     Annotated,
     Any,
-    ClassVar,
     Concatenate,
     Generic,
     Literal,
@@ -136,12 +134,10 @@ __all__ = [
     "Prompt",
     "ToolError",
     "ask",
-    "fn",
 ]
 
 _PAGE_URI = "ui://page"
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-_APP_FILE = Path(__file__).resolve()
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -204,36 +200,6 @@ class _WriteOptions(_Options, total=False):
     idempotent: bool | None
 
 
-@dataclasses.dataclass(frozen=True)
-class _Declared:
-    effect: _Effect
-    function: Callable[..., Any]
-    made: Callable[..., Any]
-    confirm: Callable[..., Any] | Literal[False]
-    title: str | None = None
-    page: bool = False
-    meta: Mapping[str, Any] | None = None
-    idempotent: bool | None = None
-
-
-def _declared(given: Any) -> _Declared:
-    declared: _Declared | None = getattr(given, "__holon__", None)
-    label = getattr(given, "__name__", repr(given))
-    if declared is None:
-        raise TypeError(
-            f"{label} must be decorated with @fn.read, @fn.write, or @fn.destructive."
-        )
-    if declared.made is given:
-        return declared
-    if declared.made is getattr(given, "__func__", None):
-        bound = types.MethodType(declared.function, given.__self__)
-        return dataclasses.replace(declared, function=bound)
-    raise TypeError(
-        f"{label} was wrapped after being declared {declared.effect}; "
-        f"put @fn.{declared.effect} outermost."
-    )
-
-
 def _is_async(function: Callable[..., Any]) -> bool:
     return inspect.iscoroutinefunction(
         inspect.unwrap(function, stop=inspect.iscoroutinefunction)
@@ -261,39 +227,35 @@ def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any
     return called
 
 
-def _declare(
-    effect: _Effect,
-    confirm: Callable[..., Any] | Literal[False],
-    options: _Options,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    if confirm is not False and not callable(confirm):
-        raise TypeError(f"{effect}: confirm must be a callable or False.")
-
-    def decorate(function: Callable[..., Any]) -> Callable[..., Any]:
-        if hasattr(function, "__holon__"):
-            raise TypeError(
-                f"{function.__name__} is already declared; "
-                "a function may only be declared once."
-            )
-
-        @functools.wraps(function)
-        def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
-            _refuse(
-                f"{function.__name__} asks its caller first, "
-                "so it runs only as a tool call"
-            )
-
-        guarded = _guarded(effect, function)
-        made: Callable[..., Any] = refuse if confirm else guarded
-        made.__holon__ = _Declared(  # type: ignore[attr-defined]
-            effect, guarded, made, confirm, **options
-        )
-        return made
-
-    return decorate
-
-
 class _Fn:
+    def __init__(self, offer: Callable[..., Tool]) -> None:
+        self._offer = offer
+
+    def _declare(
+        self,
+        effect: _Effect,
+        confirm: Callable[..., Any] | Literal[False],
+        options: _Options,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        if confirm is not False and not callable(confirm):
+            raise TypeError(f"{effect}: confirm must be a callable or False.")
+
+        def decorate(function: Callable[..., Any]) -> Callable[..., Any]:
+            name = function.__name__
+            if hasattr(function, "__holon__"):
+                raise TypeError(f"{name} is already declared.")
+
+            @functools.wraps(function)
+            def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
+                _refuse(f"{name} asks its caller first, so it runs only as a tool call")
+
+            guarded = _guarded(effect, function)
+            made: Callable[..., Any] = refuse if confirm else guarded
+            made.__holon__ = self._offer(effect, guarded, confirm, **options)  # type: ignore[attr-defined]
+            return made
+
+        return decorate
+
     @overload
     def read(self, function: _F, /) -> _F: ...
     @overload
@@ -305,7 +267,7 @@ class _Fn:
         **options: Unpack[_Options],
     ) -> Any:
         """Declare a function that changes nothing."""
-        decorate = _declare("read", False, options)
+        decorate = self._declare("read", False, options)
         return decorate if function is None else decorate(function)
 
     @overload
@@ -331,7 +293,7 @@ class _Fn:
         **options: Unpack[_WriteOptions],
     ) -> Any:
         """Declare a function that changes something, and asks first if it has ``confirm``."""
-        decorate = _declare("write", confirm, options)
+        decorate = self._declare("write", confirm, options)
         return decorate if function is None else decorate(function)
 
     @overload
@@ -354,23 +316,7 @@ class _Fn:
         **options: Unpack[_WriteOptions],
     ) -> Any:
         """Declare a function that can destroy something. ``confirm=False`` runs it without asking."""
-        return _declare("destructive", confirm, options)
-
-
-fn = _Fn()
-"""Declares the functions an app offers: ``@fn.read``, ``@fn.write`` and ``@fn.destructive``.
-
-While a function runs, calling a function or another app's tool of a stronger effect is refused. A
-tool without MCP annotations is not noticed, nor is a function that changes data itself, through an
-ordinary function or a resolver, or in a thread it starts: only its author can keep that promise.
-
-``confirm`` takes the ``Context``, then the function's own arguments by the same names and in
-the same order, and returns the question, or ``ask(question, value)`` to hand the function a value.
-Nothing else of the function runs until the caller accepts.
-``confirm`` runs as a read function, and may run again once the caller accepts: the function receives
-the latest value, so name in the question whatever must not change in between. A function with
-``confirm`` runs only as a tool call; code it shares goes in an ordinary function.
-"""
+        return self._declare("destructive", confirm, options)
 
 
 def _who(_: Any) -> str:
@@ -401,7 +347,7 @@ def _confirmation(
     ):
         raise TypeError(
             "confirm takes the context as its first positional parameter, "
-            f"then any of the function's arguments by name: {wire}."
+            f"then the function's own arguments by the same names: {wire}."
         )
 
     async def prompt(**arguments: Any) -> Any:
@@ -547,16 +493,16 @@ class _Function(FuncMetadata):
         )
 
 
-def _tool(declared: _Declared) -> Tool:
-    name: str = declared.function.__name__
-    try:
-        return _build(name, declared)
-    except Exception as error:
-        raise TypeError(f"{name}: {error}") from error
-
-
-def _build(name: str, declared: _Declared) -> Tool:
-    function = declared.function
+def _build(
+    effect: _Effect,
+    function: Callable[..., Any],
+    confirm: Callable[..., Any] | Literal[False],
+    title: str | None = None,
+    page: bool = False,
+    meta: Mapping[str, Any] | None = None,
+    idempotent: bool | None = None,
+) -> Tool:
+    name: str = function.__name__
     # https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
     if not (checked := validate_tool_name(name)).is_valid:
         raise TypeError(" ".join(checked.warnings))
@@ -576,7 +522,7 @@ def _build(name: str, declared: _Declared) -> Tool:
         for param in parameters
         if (get_origin(hints[param]) or hints[param]) is Confirmed
     ]
-    if len(proven) != bool(declared.confirm):
+    if len(proven) != bool(confirm):
         raise TypeError(
             "a function takes one Confirmed[...] parameter if it sets confirm, and none otherwise."
         )
@@ -608,13 +554,13 @@ def _build(name: str, declared: _Declared) -> Tool:
         )
     if (reason := find_invalid_x_mcp_header(schema)) is not None:
         raise TypeError(f"invalid x-mcp-header: {reason}")
-    if declared.confirm:
+    if confirm:
         if any(marker.fn is not get_context for marker, _ in resolved.values()):
             raise TypeError(
                 "a function with confirm takes no Resolve(...) of its own; "
-                "load it in confirm and pass it on with ask(question, value)."
+                "call what it needs in confirm and pass it on with ask(question, value)."
             )
-        resolved[proven[0]] = (_confirmation(name, declared.confirm, wire), False)
+        resolved[proven[0]] = (_confirmation(name, confirm, wire), False)
     if wire:
         _stated(schema, "arguments")
     schema.pop("title")
@@ -626,20 +572,15 @@ def _build(name: str, declared: _Declared) -> Tool:
         result.pop("title")
     _stated(result, "returns")
 
-    meta: dict[str, Any] = {
-        "sh.holon/fn": {
-            "effect": declared.effect,
-            "confirm": bool(declared.confirm),
-        }
-    }
-    if meta.keys() & (own := declared.meta or {}).keys():
+    ours: dict[str, Any] = {"sh.holon/fn": {"effect": effect, "confirm": bool(confirm)}}
+    if ours.keys() & (own := meta or {}).keys():
         raise TypeError("meta cannot set 'sh.holon/fn'.")
-    if declared.page:
-        meta["ui"] = {**own.get("ui", {}), "resourceUri": _PAGE_URI}
+    if page:
+        ours["ui"] = {**own.get("ui", {}), "resourceUri": _PAGE_URI}
     return Tool(
         fn=function,
         name=name,
-        title=declared.title,
+        title=title,
         description=description,
         parameters=schema,
         fn_metadata=_Function(
@@ -654,184 +595,16 @@ def _build(name: str, declared: _Declared) -> Tool:
         resolved_params=resolved,
         resolver_plans=build_resolver_plans(resolved, set(wire)),
         annotations=ToolAnnotations(
-            read_only_hint=declared.effect == "read",
-            destructive_hint=(
-                None if declared.effect == "read" else declared.effect == "destructive"
-            ),
-            idempotent_hint=declared.idempotent,
+            read_only_hint=effect == "read",
+            destructive_hint=None if effect == "read" else effect == "destructive",
+            idempotent_hint=idempotent,
         ),
-        meta={**own, **meta},
+        meta={**own, **ours},
     )
 
 
-def _caller_directory() -> Path | None:
-    frame = inspect.currentframe()
-    try:
-        while frame is not None:
-            filename = frame.f_code.co_filename
-            if filename == __file__:
-                frame = frame.f_back
-                continue
-            if not filename or (filename.startswith("<") and filename.endswith(">")):
-                return None
-            try:
-                if Path(filename).resolve() == _APP_FILE:
-                    frame = frame.f_back
-                    continue
-            except OSError:
-                pass
-            return Path(os.path.abspath(filename)).parent
-    finally:
-        del frame
-    return None
-
-
-def _server_defaults() -> Mapping[str, Any]:
-    directory = _caller_directory()
-    if directory is None:
-        return {}
-    candidates = [directory / "server.json"]
-    if directory.name == "src":
-        candidates.append(directory.parent / "server.json")
-    for path in candidates:
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (FileNotFoundError, IsADirectoryError):
-            continue
-        except OSError:
-            return {}
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"{path} is not valid JSON: {error}") from error
-        if not isinstance(data, Mapping):
-            raise TypeError(f"{path} must contain a JSON object.")
-        return data
-    return {}
-
-
-def _non_empty_text(value: Any) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
-
-
-def _resolve_metadata(
-    name: str | None,
-    version: str | None,
-    description: str | None,
-    title: str | None,
-    website_url: str | None,
-) -> tuple[str, str, str, str | None, str | None]:
-    if None in (name, version, description, title, website_url):
-        defaults = _server_defaults()
-        name = _non_empty_text(defaults.get("name")) if name is None else name
-        version = (
-            _non_empty_text(defaults.get("version")) if version is None else version
-        )
-        description = (
-            _non_empty_text(defaults.get("description"))
-            if description is None
-            else description
-        )
-        title = _non_empty_text(defaults.get("title")) if title is None else title
-        website_url = (
-            _non_empty_text(defaults.get("websiteUrl"))
-            if website_url is None
-            else website_url
-        )
-    valid_name = _non_empty_text(name)
-    valid_version = _non_empty_text(version)
-    valid_description = _non_empty_text(description)
-    if valid_name is None or valid_version is None or valid_description is None:
-        missing = [
-            field
-            for field, value in (
-                ("name", valid_name),
-                ("version", valid_version),
-                ("description", valid_description),
-            )
-            if value is None
-        ]
-        fields = ", ".join(missing)
-        pronoun = "it" if len(missing) == 1 else "them"
-        raise TypeError(
-            f"App requires non-empty {fields}; "
-            f"pass {pronoun} to App(...) or declare {pronoun} in server.json."
-        )
-    return valid_name, valid_version, valid_description, title, website_url
-
-
-class App(MCPServer[Any]):
-    """An MCP server offering the ``functions`` declared with ``fn``.
-
-    ``page`` is the directory of the app's built page, which functions declared with ``page=True``
-    show. Omitted ``name``, ``version``, ``description``, ``title``, and ``website_url`` fall back
-    to ``server.json`` beside the caller, or one directory up from ``src/``.
-    """
-
-    __holon_app__: ClassVar[Literal[True]] = True
-
-    def __init__(
-        self,
-        name: str | None = None,
-        *,
-        version: str | None = None,
-        description: str | None = None,
-        functions: Sequence[Callable[..., Any]] = (),
-        page: Path | None = None,
-        title: str | None = None,
-        instructions: str | None = None,
-        website_url: str | None = None,
-        icons: list[Icon] | None = None,
-        lifespan: "Callable[[App], AbstractAsyncContextManager[Any]] | None" = None,
-    ) -> None:
-        name, version, description, title, website_url = _resolve_metadata(
-            name, version, description, title, website_url
-        )
-        self.page = page
-        tools: dict[str, Tool] = {}
-        for given in functions:
-            declared = _declared(given)
-            tool = _tool(declared)
-            if declared.page and page is None:
-                raise TypeError(
-                    f"{tool.name} sets page=True, but this App was created without page=..."
-                )
-            if tools.setdefault(tool.name, tool) is not tool:
-                raise TypeError(
-                    f"{tool.name} is listed twice on this app; tool names must be unique."
-                )
-        extensions: list[Apps] = []
-        if page is not None:
-            mcp_index = page / "mcp" / "index.html"
-            flat_index = page / "index.html"
-
-            def read_page() -> str:
-                try:
-                    index = mcp_index if mcp_index.is_file() else flat_index
-                    return index.read_text(encoding="utf-8")
-                except OSError:
-                    raise ResourceError("The app's page has not been built.") from None
-
-            extensions.append(Apps())
-            extensions[0].add_resource(
-                FunctionResource(uri=_PAGE_URI, name="Page", fn=read_page)
-            )
-        super().__init__(
-            name=name,
-            version=version,
-            description=description,
-            title=title,
-            instructions=instructions,
-            website_url=website_url,
-            icons=icons,
-            tools=list(tools.values()),
-            lifespan=None if lifespan is None else lambda _: lifespan(self),
-            extensions=extensions,
-            middleware=[_accept_without_content],
-            request_state_security=RequestStateSecurity(
-                keys=[os.urandom(32)], bind_principal=_who
-            ),
-        )
+class _Server(MCPServer[Any]):
+    page: Path | None = None
 
     async def call_tool(
         self,
@@ -858,3 +631,160 @@ class App(MCPServer[Any]):
                 for each in cause.errors()
             )
             raise ToolError(f"Invalid arguments: {wrong}") from cause
+
+
+def _server_json(beside: Path) -> Mapping[str, Any]:
+    directories = [beside, beside.parent] if beside.name == "src" else [beside]
+    for path in [directory / "server.json" for directory in directories]:
+        if path.is_file():
+            try:
+                declared = json.loads(path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{path} is not valid JSON: {error}") from error
+            if not isinstance(declared, Mapping):
+                raise TypeError(f"{path} must contain a JSON object.")
+            return declared
+    return {}
+
+
+class App:
+    """An app offering the functions declared with its ``fn``.
+
+    ``page`` is the directory of the app's built page, which functions declared with ``page=True``
+    show. ``lifespan`` runs around the time the app is served. Omitted ``name``, ``version``,
+    ``description``, ``title``, and ``website_url`` fall back to ``server.json`` beside the caller,
+    or one directory up from ``src/``.
+    """
+
+    def __init__(
+        self,
+        name: str | None = None,
+        *,
+        version: str | None = None,
+        description: str | None = None,
+        page: Path | None = None,
+        title: str | None = None,
+        instructions: str | None = None,
+        website_url: str | None = None,
+        icons: list[Icon] | None = None,
+        lifespan: "Callable[[App], AbstractAsyncContextManager[Any]] | None" = None,
+    ) -> None:
+        metadata = {
+            "name": name,
+            "version": version,
+            "description": description,
+            "title": title,
+            "website_url": website_url,
+        }
+        frame = inspect.currentframe()
+        caller = frame.f_back.f_globals if frame and frame.f_back else {}
+        file: str = caller.get("__file__", "")
+        for module, loaded in list(sys.modules.items()):
+            names = getattr(loaded, "__dict__", caller)
+            if names is not caller and names.get("__file__") == file:
+                raise TypeError(
+                    f"{file} is loaded as both {module} and {caller['__name__']}, which "
+                    "makes two apps; make the App in a module of its own."
+                )
+        if None in metadata.values():
+            declared = _server_json(Path(file).absolute().parent)
+            declared = {**declared, "website_url": declared.get("websiteUrl")}
+            for key, given in metadata.items():
+                if given is None and isinstance(value := declared.get(key), str):
+                    metadata[key] = value.strip() or None
+        required = ("name", "version", "description")
+        if missing := [key for key in required if not (metadata[key] or "").strip()]:
+            raise TypeError(
+                f"App requires non-empty {', '.join(missing)}, "
+                "from App(...) or server.json."
+            )
+        self._options: dict[str, Any] = {
+            **metadata,
+            "instructions": instructions,
+            "icons": icons,
+        }
+        self._lifespan = lifespan
+        self._tools: dict[str, Tool] = {}
+        self.page = page
+
+    @cached_property
+    def fn(self) -> _Fn:
+        """Declares the functions this app offers: ``app.fn.read`` for one that changes nothing,
+        ``app.fn.write`` for one that changes something, and ``app.fn.destructive`` for one that can
+        destroy something. Each is the outermost decorator, and takes ``title``, ``page`` and ``meta``;
+        the last two also take ``idempotent``. A function in another module is offered once that module
+        is imported. It may take a ``Context`` first, which says who called.
+
+        While a function runs, calling a function or another app's tool of a stronger effect is refused.
+        A tool without MCP annotations is not noticed, nor is a function that changes data itself, through
+        an ordinary function or a resolver, or in a thread it starts: only its author can keep that promise.
+
+        A write or destructive function with ``confirm`` asks its caller first, and one that is destructive
+        says ``confirm=False`` to run without asking. ``confirm`` takes the ``Context``, then the function's
+        own arguments by the same names, in the same order and with the same defaults, and returns the
+        question, or ``ask(question, value)`` to hand the function a value. Nothing else of the function
+        runs until the caller accepts. ``confirm`` runs as a read function, and may run again once the
+        caller accepts: the function receives the latest value, so name in the question whatever must not
+        change in between. A function with ``confirm`` runs only as a tool call; code it shares goes in an
+        ordinary function.
+        """
+        return _Fn(self._offer)
+
+    def _offer(
+        self, effect: _Effect, function: Callable[..., Any], *args: Any, **options: Any
+    ) -> Tool:
+        name: str = function.__name__
+        try:
+            tool = _build(effect, function, *args, **options)
+        except Exception as error:
+            raise TypeError(f"{name}: {error}") from error
+        if "server" in self.__dict__:
+            raise TypeError(f"{name}: declare functions before using app.server.")
+        if name in self._tools:
+            raise TypeError(f"{name}: another function of this app has that name.")
+        if options.get("page") and self.page is None:
+            raise TypeError(f"{name} sets page=True, but its App has no page=...")
+        self._tools[name] = tool
+        return tool
+
+    @cached_property
+    def server(self) -> MCPServer[Any]:
+        """The app's ``MCPServer``, for tools, resources and prompts of the MCP SDK's own.
+
+        Declare functions before using it.
+        """
+        for name, tool in self._tools.items():
+            bound = getattr(sys.modules.get(tool.fn.__module__), name, None)
+            if getattr(bound, "__holon__", None) is tool and (
+                bound.__wrapped__ is not tool.fn.__wrapped__  # type: ignore[union-attr]
+            ):
+                raise TypeError(
+                    f"{name}: put app.fn outermost, above every other decorator."
+                )
+        extensions: list[Apps] = []
+        if (page := self.page) is not None:
+            built, flat = page / "mcp" / "index.html", page / "index.html"
+
+            def read_page() -> str:
+                try:
+                    return (built if built.is_file() else flat).read_text("utf-8")
+                except OSError:
+                    raise ResourceError("The app's page has not been built.") from None
+
+            extensions.append(Apps())
+            extensions[0].add_resource(
+                FunctionResource(uri=_PAGE_URI, name="Page", fn=read_page)
+            )
+        lifespan = self._lifespan
+        server = _Server(
+            **self._options,
+            tools=list(self._tools.values()),
+            lifespan=None if lifespan is None else lambda _: lifespan(self),
+            extensions=extensions,
+            middleware=[_accept_without_content],
+            request_state_security=RequestStateSecurity(
+                keys=[os.urandom(32)], bind_principal=_who
+            ),
+        )
+        server.page = page
+        return server

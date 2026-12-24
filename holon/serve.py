@@ -10,7 +10,6 @@ import mimetypes
 import os
 import posixpath
 import re
-import secrets
 import socket
 import sys
 from dataclasses import dataclass
@@ -72,7 +71,7 @@ def load(entry: str) -> App:
     """
     path = Path(entry)
     if path.is_absolute():
-        name = f"_holon_entry_{secrets.token_hex(8)}"
+        name = path.stem
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load {entry}")
@@ -89,9 +88,9 @@ def load(entry: str) -> App:
         module = importlib.import_module(name)
     server = getattr(module, "server", None)
     if not isinstance(server, MCPServer):
-        server = getattr(module, "app", None)
-        if not isinstance(server, MCPServer) or not hasattr(server, "__holon_app__"):
-            raise TypeError(f"{entry} must define server, an MCPServer, or app, an App")
+        server = getattr(getattr(module, "app", None), "server", None)
+    if not isinstance(server, MCPServer):
+        raise TypeError(f"{entry} must define server, an MCPServer, or app, an App")
     page = getattr(server, "page", None)
     frontend = os.fspath(getattr(module, "frontend", page) or "")
     return App(server, Path(frontend).absolute() if frontend else None)

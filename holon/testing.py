@@ -15,7 +15,7 @@ import dataclasses
 import inspect
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 from types import EllipsisType
 from typing import (
@@ -41,7 +41,7 @@ from mcp.types import (
     InputRequiredResult,
     InputResponses,
 )
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 from starlette.types import ASGIApp
 
 import holon.context as _holon_context
@@ -206,11 +206,10 @@ class Connected:
             round_trip=True,
             warnings=False,
         )
-        arguments = send(exclude_unset=True)
-        try:
-            model.model_validate(arguments)
-        except ValidationError:
-            arguments = send()
+        arguments = send()
+        with suppress(Exception):
+            model.model_validate(explicit := send(exclude_unset=True))
+            arguments = explicit
         result = await self.call_tool(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)

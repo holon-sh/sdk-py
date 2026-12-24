@@ -388,7 +388,7 @@ class App(Own[Tools], Generic[Tools]):
         tools: The generated class of its tools, or ``None`` for dynamic :class:`ToolCall` dispatch.
         bindings: Connection settings by name. When given, only these dependencies are available.
         annotations: The tools' MCP annotations by tool name. A function declared with
-            ``holon.app.fn`` cannot call a tool annotated with a stronger effect than its own.
+            ``app.fn`` cannot call a tool annotated with a stronger effect than its own.
     """
 
     @overload

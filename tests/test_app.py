@@ -1,12 +1,15 @@
 import asyncio
 import contextlib
 import functools
+import importlib
 import json
 import re
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
@@ -33,7 +36,7 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon.app import App, Confirmed, Context, ToolError, ask, fn
+from holon.app import App, Confirmed, Context, ToolError, ask
 from holon.client import App as Dependency
 from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App as Served
@@ -71,6 +74,11 @@ class Card:
     cvc: Annotated[str, Field(exclude=True)]
 
 
+@dataclass
+class Wallet:
+    cards: list[Card]
+
+
 class Either(RootModel[int | str]):
     pass
 
@@ -98,6 +106,7 @@ class Rounded(BaseModel):
 
 class Square(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    kind: Literal["square"] = "square"
     side: int
 
     @computed_field
@@ -106,12 +115,16 @@ class Square(BaseModel):
         return self.side**2
 
 
-def offering(*functions, **options):
+class Circle(BaseModel):
+    kind: Literal["circle"] = "circle"
+    radius: int
+
+
+def offering(**options):
     return App(
         "com.example/orders",
         version="0.1.0",
         description="Orders",
-        functions=functions,
         **options,
     )
 
@@ -125,8 +138,15 @@ def giving(annotation=str, value=None):
     return give
 
 
+def late():
+    app = offering()
+    assert app.server
+    app.fn.read(giving())
+
+
 def returning(annotation, value=None):
-    return fn.read(giving(annotation, value))
+    app = offering()
+    return app, app.fn.read(giving(annotation, value))
 
 
 def taking(annotation):
@@ -135,12 +155,14 @@ def taking(annotation):
         return "taken"
 
     take.__annotations__ = {"it": annotation, "return": str}
-    return fn.read(take)
+    return offering().fn.read(take)
 
 
 @asynchronous
 async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
-    @fn.read(
+    app = offering(page=tmp_path)
+
+    @app.fn.read(
         page=True,
         title="Look up",
         meta={"x-team": "sales", "ui": {"visibility": ["app"]}},
@@ -151,18 +173,16 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         """Look an item up."""
         return item
 
-    @fn.write(idempotent=True)
+    @app.fn.write(idempotent=True)
     def rename(name: str) -> str:
         """Rename."""
         return name
 
-    @fn.destructive(confirm=lambda ctx: ask("Clear?"))
+    @app.fn.destructive(confirm=lambda ctx: ask("Clear?"))
     def clear(confirmed: Confirmed[None]) -> None:
         """Clear."""
 
-    app = offering(look_up, rename, clear, page=tmp_path)
-
-    listed = {tool.name: tool for tool in await app.list_tools()}
+    listed = {tool.name: tool for tool in await app.server.list_tools()}
     described = {
         name: (tool.meta["sh.holon/fn"], tool.annotations.model_dump(exclude_none=True))
         for name, tool in listed.items()
@@ -215,29 +235,32 @@ async def test_a_result_carries_only_what_the_return_type_declares():
         (Either, Either(3), {"result": 3}),
         (None, None, {"result": None}),
     ]:
-        app = offering(returning(annotation, value))
+        app, _ = returning(annotation, value)
         async with connect(app) as client:
             result = await client.call_tool("give")
         assert not result.is_error, result
         assert "SECRET" not in result.model_dump_json()
         assert result.structured_content == content
-        [tool] = await app.list_tools()
+        [tool] = await app.server.list_tools()
         validate(content, tool.output_schema)
         shown = content.get("result", content)
         assert result.content[0].text == json.dumps(shown)
+    app, _ = returning(Wallet, Wallet([{"number": "4242", "secret": "SECRET"}]))
+    async with connect(app) as client:
+        assert (await client.call_tool("give")).is_error
 
 
 @asynchronous
 async def test_arguments_are_what_the_schema_says_or_refused():
     received = []
+    app = offering()
 
-    @fn.write
+    @app.fn.write
     def order(n: int, item: Item, wrap: Literal["none", "null"] = "none") -> str:
         """Order."""
         received.append((n, item, wrap))
         return "ordered"
 
-    app = offering(order)
     sent = {"n": 7, "item": {"name": "lamp"}}
     async with connect(app) as client:
         for wrong in [
@@ -267,7 +290,6 @@ async def test_arguments_are_what_the_schema_says_or_refused():
 
 
 class Warehouse:
-    @fn.read
     def find(self, sku: str) -> Text:
         """Find a product."""
         return {"value": f"found {sku}"}
@@ -275,22 +297,37 @@ class Warehouse:
 
 @asynchronous
 async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
-    @fn.read
+    opened = []
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: App):
+        opened.append(app)
+        yield
+        opened.append("closed")
+
+    app = offering(lifespan=lifespan)
+    find = app.fn.read(Warehouse().find)
+    nothing = app.fn.read(giving(None))
+
+    @app.fn.read
     def echo(stock: Stock, item: Item | None = None) -> Stock:
         """Echo."""
+        assert item is None or item.model_fields_set == {"name"}
         return stock
 
-    @fn.read
-    def given(item: Item, order: Order, square: Square) -> str:
+    @app.fn.read
+    def given(
+        order: Order, shape: Annotated[Square | Circle, Field(discriminator="kind")]
+    ) -> str:
         """Say what was sent."""
-        return f"{item.model_fields_set} {order['order_id']} {square.area}"
+        return f"{order['order_id']} {shape}"
 
-    @fn.read
+    @app.fn.read
     async def shadowing(fn: str, schema: str) -> Text:
         """Take arguments named like the SDK's own."""
         return {"value": fn + schema}
 
-    @fn.read
+    @app.fn.read
     def tenant(
         ctx: McpContext[Any, Any],
         tenant: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Tenant"})],
@@ -301,7 +338,7 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
     def calling(ctx: Context) -> str | None:
         return ctx.caller.app if ctx.caller else None
 
-    @fn.read
+    @app.fn.read
     def who(
         ctx: Context, caller: Annotated[str | None, Resolve(calling)] = None
     ) -> Text:
@@ -314,19 +351,8 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         datetime.fromisoformat("2026-01-01T00:00:00Z"),
         {"lamp": Decimal("4.50")},
     )
-    opened = []
 
-    @contextlib.asynccontextmanager
-    async def lifespan(app: App):
-        opened.append(app)
-        yield
-        opened.append("closed")
-
-    find = Warehouse().find
-    functions = [echo, given, shadowing, tenant, who, find, returning(None)]
-    app = offering(*functions, lifespan=lifespan)
-
-    @app.resource("about://me")
+    @app.server.resource("about://me")
     def about() -> str:
         return get_context().principal.subject
 
@@ -335,14 +361,16 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
             [read] = (await client.read_resource("about://me")).contents
         assert read.text == "ada"
         assert await ada.call(echo, stock, item=Item(name="lamp")) == stock
-        sent = Item(name="lamp"), {"order_id": "1"}, Square(side=3)
-        assert await ada.call(given, *sent) == "{'name'} 1 9"
+        shape = Circle(radius=3)
+        assert await ada.call(given, {"order_id": "1"}, shape) == f"1 {shape}"
         assert await ada.call(shadowing, fn="a", schema="b") == {"value": "ab"}
         assert await ada.call(tenant, tenant="acme") == "acme"
         assert await ada.call(find, "A1") == {"value": "found A1"}
-        assert await ada.call(returning(None)) is None
+        assert await ada.call(nothing) is None
         with pytest.raises(ToolCallError, match="valid string"):
             await ada.call(find, 1)
+        with pytest.raises(TypeError, match="this app's fn"):
+            await ada.call(returning(None)[1])
         for client, seen in [
             (ada, "ada mail"),
             (ada.as_({"subject": "eve"}), "eve mail"),
@@ -362,16 +390,16 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
 
 @asynchronous
 async def test_a_test_is_told_when_a_result_does_not_read_back():
-    numbered = returning(Numbered, Numbered(id=7))
-    async with connect(offering(numbered)) as client:
+    app, numbered = returning(Numbered, Numbered(id=7))
+    async with connect(app) as client:
         assert await client.call(numbered) == Numbered(id=7)
     for value in [
         Hidden(id="1", secret="s"),
         Renamed(note="late"),
         Rounded(cents=1299),
     ]:
-        give = returning(type(value), value)
-        async with connect(offering(give)) as client:
+        app, give = returning(type(value), value)
+        async with connect(app) as client:
             with pytest.raises(TypeError, match="give sent .* does not read back"):
                 await client.call(give)
 
@@ -387,17 +415,6 @@ class Empty(TypedDict):
 class Open(BaseModel):
     model_config = ConfigDict(extra="allow")
     id: str
-
-
-@fn.read
-def fine() -> str:
-    """Fine."""
-    return "fine"
-
-
-@functools.wraps(fine)
-def wrapped():
-    return fine()
 
 
 def undocumented() -> str:
@@ -418,6 +435,14 @@ def spread(*it: str) -> str:
     return ""
 
 
+def guarded(fn):
+    @print
+    @fn.read
+    def find() -> str:
+        """Find."""
+        return ""
+
+
 User = TypeAliasType("User", Annotated[str, Resolve(lambda: "ada")])
 
 
@@ -436,7 +461,7 @@ def proven(confirmed: Confirmed[None], it: str) -> str:
     return it
 
 
-def feeding(it: Annotated[str, Resolve(fine)]) -> str:
+def feeding(it: Annotated[str, Resolve(offering().fn.read(giving()))]) -> str:
     """Take what a declared function gives."""
     return it
 
@@ -445,6 +470,11 @@ def loading(
     confirmed: Confirmed[None], it: Annotated[str, Resolve(undocumented)]
 ) -> str:
     """Load something before running."""
+    return it
+
+
+def defaulted(it: str = Field("", max_length=9)) -> str:
+    """Take text that a Python call would not get the default of."""
     return it
 
 
@@ -458,206 +488,143 @@ def bad_header(
 @pytest.mark.parametrize(
     ("declare", "message"),
     [
-        (lambda: undocumented, "must be decorated with @fn.read"),
-        (lambda: wrapped, "wrapped after being declared read"),
-        (lambda: fn.write(fine), "already declared"),
-        (lambda: fn.read(undocumented), "needs a docstring"),
-        (lambda: fn.read(untyped), "write the type of it, return"),
-        (lambda: fn.read(größe), "invalid characters"),
-        (lambda: fn.read(spread), "arguments by name"),
-        (lambda: fn.read(colliding), "no two share"),
-        (lambda: taking(Annotated[str, Field(validation_alias="x")]), "no two share"),
-        (lambda: taking(User | None), "callers would send the value"),
-        (lambda: fn.read(bad_header), "x-mcp-header"),
-        (lambda: fn.read(feeding), "an ordinary function"),
-        (lambda: taking(dict), r"arguments.it\[key\]: says nothing"),
-        (lambda: taking(Item | Untyped), "Untyped.anything: says nothing"),
-        (lambda: taking(tuple[int, Any]), "arguments.it: says nothing"),
-        (lambda: taking(Empty), "no members named"),
-        (lambda: taking(Open), "never extra ones"),
-        (lambda: taking(datetime), "AwareDatetime"),
-        (lambda: taking(Principal | None), "Holon identity"),
-        (lambda: taking(RequestContext), "Holon identity"),
-        (lambda: taking(dict[str, Caller]), "Holon identity"),
-        (lambda: taking(Confirmed[str] | None), "only confirm gives"),
-        (lambda: returning(Iterable[str]), "read too late"),
-        (lambda: returning(list), r"returns.result\[\]: says nothing"),
-        (lambda: returning(Untyped), "returns.anything: says nothing"),
-        (lambda: returning(dict[str, datetime]), "AwareDatetime"),
-        (lambda: fn.read(unasked), "one Confirmed"),
-        (lambda: fn.write(confirm=lambda ctx: ask("?"))(giving()), "one Confirmed"),
-        (lambda: fn.write(confirm=lambda ctx: ask("?"))(loading), "load it in confirm"),
-        (lambda: fn.write(confirm=lambda it: ask("?"))(proven), "first positional"),
-        (lambda: fn.write(confirm=lambda *, ctx: ask("?"))(proven), "first positional"),
-        (lambda: fn.write(confirm=lambda ctx, *it: ask("?"))(proven), "the function's"),
-        (lambda: fn.destructive(confirm=None), "a callable or False"),
-        (lambda: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
-        (lambda: fn.read(page=True)(giving()), "without page="),
+        (lambda fn: fn.write(fn.read(giving())), "already declared"),
+        (lambda fn: (fn.read(giving()), fn.read(giving())), "another function"),
+        (lambda _: late(), "before using app.server"),
+        (lambda fn: fn.read(undocumented), "needs a docstring"),
+        (lambda fn: fn.read(untyped), "write the type of it, return"),
+        (lambda fn: fn.read(größe), "invalid characters"),
+        (lambda fn: fn.read(spread), "arguments by name"),
+        (lambda fn: fn.read(defaulted), "Annotated"),
+        (lambda fn: fn.read(colliding), "no two share"),
+        (lambda _: taking(Annotated[str, Field(validation_alias="x")]), "no two share"),
+        (lambda _: taking(User | None), "callers would send the value"),
+        (lambda fn: fn.read(bad_header), "x-mcp-header"),
+        (lambda fn: fn.read(feeding), "an ordinary function"),
+        (lambda _: taking(dict), r"arguments.it\[key\]: says nothing"),
+        (lambda _: taking(Item | Untyped), "Untyped.anything: says nothing"),
+        (lambda _: taking(tuple[int, Any]), "arguments.it: says nothing"),
+        (lambda _: taking(Empty), "no members named"),
+        (lambda _: taking(Open), "never extra ones"),
+        (lambda _: taking(datetime), "AwareDatetime"),
+        (lambda _: taking(Principal | None), "Holon identity"),
+        (lambda _: taking(RequestContext), "Holon identity"),
+        (lambda _: taking(dict[str, Caller]), "Holon identity"),
+        (lambda _: taking(Confirmed[str] | None), "only confirm gives"),
+        (lambda _: returning(Iterable[str]), "read too late"),
+        (lambda _: returning(list), r"returns.result\[\]: says nothing"),
+        (lambda _: returning(Untyped), "returns.anything: says nothing"),
+        (lambda _: returning(dict[str, datetime]), "AwareDatetime"),
+        (lambda fn: fn.read(unasked), "one Confirmed"),
+        (lambda fn: fn.write(confirm=lambda ctx: ask("?"))(giving()), "one Confirmed"),
+        (
+            lambda fn: fn.write(confirm=lambda ctx: ask("?"))(loading),
+            "takes no Context",
+        ),
+        (lambda fn: fn.write(confirm=lambda it: ask("?"))(proven), "first positional"),
+        (
+            lambda fn: fn.write(confirm=lambda *, ctx: ask("?"))(proven),
+            "first positional",
+        ),
+        (
+            lambda fn: fn.write(confirm=lambda ctx, *it: ask("?"))(proven),
+            "the function's",
+        ),
+        (lambda fn: fn.destructive(giving()), "confirm must be"),
+        (guarded, "outermost"),
+        (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
+        (lambda fn: fn.read(page=True)(giving()), "has no page="),
     ],
 )
-def test_a_function_that_cannot_be_offered_is_refused_by_the_app(declare, message):
+def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
+    declare, message
+):
     with pytest.raises(TypeError, match=message):
-        offering(declare())
+        declare(offering().fn)
 
 
-def test_an_app_lists_a_name_once_and_asks_something():
-    with pytest.raises(TypeError, match="give is listed twice"):
-        offering(returning(str), returning(str))
+def test_a_question_says_something():
     with pytest.raises(ValueError, match="non-empty"):
         ask("  ")
 
 
+ORDERS = {
+    "name": "com.example/orders",
+    "version": "1.2.3",
+    "description": "Customer orders",
+    "title": "Orders",
+    "websiteUrl": "https://orders.example",
+}
+
+
 def test_an_app_reads_its_metadata_from_server_json(tmp_path):
-    manifest = {
-        "name": "com.example/orders",
-        "version": "1.2.3",
-        "description": "Customer orders",
-        "title": "Orders",
-        "websiteUrl": "https://orders.example",
-    }
-    direct = tmp_path / "direct"
-    direct.mkdir()
-    (direct / "server.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (direct / "server.py").write_text(
-        "from holon.app import App, fn\n"
-        "@fn.read\n"
-        "def ping() -> str:\n"
-        "    '''Ping.'''\n"
-        "    return 'pong'\n"
-        "app = App(functions=[ping])\n",
-        encoding="utf-8",
-    )
-    loaded = load(str(direct / "server.py")).server
-    assert (
-        loaded.name,
-        loaded.version,
-        loaded.description,
-        loaded.title,
-        loaded.website_url,
-    ) == (
-        "com.example/orders",
-        "1.2.3",
-        "Customer orders",
-        "Orders",
-        "https://orders.example",
-    )
+    def metadata(files, given="", entry="server.py"):
+        root = Path(tempfile.mkdtemp(dir=tmp_path))
+        (root / entry).parent.mkdir(parents=True, exist_ok=True)
+        (root / entry).write_text(f"from holon.app import App\napp = App({given})\n")
+        for name, content in files.items():
+            text = content if isinstance(content, str) else json.dumps(content)
+            (root / name).write_text(text)
+        server = load(str(root / entry)).server
+        return {
+            "name": server.name,
+            "version": server.version,
+            "description": server.description,
+            "title": server.title,
+            "websiteUrl": server.website_url,
+        }
 
-    nested = tmp_path / "nested"
-    (nested / "src").mkdir(parents=True)
-    (nested / "other").mkdir()
-    (nested / "server.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (nested / "src/server.py").write_text(
-        "from holon.app import App\napp = App()\n", encoding="utf-8"
-    )
-    from_src = load(str(nested / "src/server.py")).server
-    assert (from_src.name, from_src.version, from_src.website_url) == (
-        "com.example/orders",
-        "1.2.3",
-        "https://orders.example",
-    )
-
-    (nested / "src/server.json").write_text(
-        json.dumps(
-            {
-                "name": "com.example/src-orders",
-                "version": "9.0.0",
-                "description": "From src",
-            }
+    untitled = {"title": None, "websiteUrl": None}
+    own = {"name": "com.example/own", "version": "9", "description": "Own"}
+    for files, given, entry, expected in [
+        ({"server.json": ORDERS}, "", "server.py", ORDERS),
+        ({"server.json": ORDERS}, "", "src/orders/core.py", ORDERS),
+        (
+            {"server.json": ORDERS, "src/server.json": own},
+            "",
+            "src/server.py",
+            {**own, **untitled},
         ),
-        encoding="utf-8",
-    )
-    from_src_local = load(str(nested / "src/server.py")).server
-    assert (
-        from_src_local.name,
-        from_src_local.version,
-        from_src_local.description,
-        from_src_local.title,
-        from_src_local.website_url,
-    ) == ("com.example/src-orders", "9.0.0", "From src", None, None)
-
-    (nested / "other/server.py").write_text(
-        "from holon.app import App\napp = App()\n", encoding="utf-8"
-    )
-    with pytest.raises(
-        TypeError, match=r"name, version, description.*App\(\.\.\.\).*server\.json"
-    ):
-        load(str(nested / "other/server.py"))
-
-    override = tmp_path / "override"
-    override.mkdir()
-    (override / "server.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (override / "server.py").write_text(
-        "from holon.app import App\n"
-        "app = App('com.example/custom', version='2.0.0', title='Custom')\n",
-        encoding="utf-8",
-    )
-    overridden = load(str(override / "server.py")).server
-    assert (
-        overridden.name,
-        overridden.version,
-        overridden.description,
-        overridden.title,
-        overridden.website_url,
-    ) == (
-        "com.example/custom",
-        "2.0.0",
-        "Customer orders",
-        "Custom",
-        "https://orders.example",
-    )
-
-    with pytest.raises(
-        TypeError, match=r"name, version, description.*App\(\.\.\.\).*server\.json"
-    ):
-        App()
-    with pytest.raises(
-        TypeError, match=r"^App requires non-empty version, description;"
-    ):
-        App("com.example/only-name")
-    with pytest.raises(TypeError, match=r"^App requires non-empty version;"):
-        App("com.example/orders", version="  ", description="Orders")
-
-    partial = tmp_path / "partial"
-    partial.mkdir()
-    (partial / "server.json").write_text(
-        json.dumps(
-            {
-                "name": "com.example/orders",
-                "version": "",
-                "description": "Orders",
-                "title": "   ",
-                "websiteUrl": 123,
-            }
+        (
+            {"server.json": ORDERS},
+            "'com.example/own', version='9'",
+            "server.py",
+            {**ORDERS, "name": "com.example/own", "version": "9"},
         ),
-        encoding="utf-8",
-    )
-    (partial / "server.py").write_text(
-        "from holon.app import App\napp = App()\n", encoding="utf-8"
-    )
-    with pytest.raises(TypeError, match=r"^App requires non-empty version;"):
-        load(str(partial / "server.py"))
-    (partial / "server.py").write_text(
-        "from holon.app import App\napp = App(version='0.1.0')\n", encoding="utf-8"
-    )
-    cleaned = load(str(partial / "server.py")).server
-    assert (cleaned.name, cleaned.version, cleaned.title, cleaned.website_url) == (
-        "com.example/orders",
-        "0.1.0",
-        None,
-        None,
-    )
+        (
+            {"server.json": {**ORDERS, "title": " ", "websiteUrl": 123}},
+            "",
+            "server.py",
+            {**ORDERS, **untitled},
+        ),
+    ]:
+        assert metadata(files, given, entry) == expected
+    for files, given, entry, refusal in [
+        ({}, "", "server.py", "name, version, description"),
+        ({"server.json": {**ORDERS, "version": ""}}, "", "server.py", "empty version,"),
+        ({"server.json": ORDERS}, "version=' '", "server.py", "empty version,"),
+        ({"server.json": "{"}, "", "server.py", "not valid JSON"),
+        ({"server.json": "[]"}, "", "server.py", "must contain a JSON object"),
+    ]:
+        with pytest.raises((TypeError, ValueError), match=refusal):
+            metadata(files, given, entry)
 
-    broken = tmp_path / "broken"
-    broken.mkdir()
-    (broken / "server.py").write_text(
-        "from holon.app import App\napp = App()\n", encoding="utf-8"
-    )
-    (broken / "server.json").write_text("{", encoding="utf-8")
-    with pytest.raises(ValueError, match="not valid JSON"):
-        load(str(broken / "server.py"))
-    (broken / "server.json").write_text("[]", encoding="utf-8")
-    with pytest.raises(TypeError, match="must contain a JSON object"):
-        load(str(broken / "server.py"))
+
+def test_an_app_that_would_miss_a_function_is_refused(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(tmp_path)
+    entry = tmp_path / "src" / "entry.py"
+    entry.parent.mkdir()
+    app = "from holon.app import App\napp = App('a', version='1', description='A')\n"
+    find = "@app.fn.read\ndef find() -> str:\n    'Find.'\n    return ''\n"
+    (tmp_path / "core.py").write_text(app)
+    (tmp_path / "failing.py").write_text(f"from core import app\n{find}1 / 0\n")
+    for _ in range(2):
+        with pytest.raises(ZeroDivisionError):
+            importlib.import_module("failing")
+    (tmp_path / "finding.py").write_text(f"from src.entry import app\n{find}")
+    entry.write_text(f"{app}import finding\n")
+    with pytest.raises(TypeError, match="loaded as both _holon_entry and src.entry"):
+        load(str(entry))
 
 
 def declared(declare, name, body):
@@ -672,11 +639,14 @@ def declared(declare, name, body):
 @asynchronous
 async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplog):
     changed, left_behind, released = [], [], asyncio.Event()
-    destructive = fn.destructive(confirm=False)
-    reprice = declared(fn.write, "reprice", lambda: changed.append("price"))
+    app = offering()
+    destructive = app.fn.destructive(confirm=False)
+    reprice = declared(app.fn.write, "reprice", lambda: changed.append("price"))
     wipe = declared(destructive, "wipe", lambda: changed.append("everything"))
-    price_of = declared(fn.read, "price_of", list)
-    peek = declared(fn.read, "peek", lambda: [each() for each in (price_of, reprice)])
+    price_of = declared(app.fn.read, "price_of", list)
+    peek = declared(
+        app.fn.read, "peek", lambda: [each() for each in (price_of, reprice)]
+    )
 
     def in_thread(function):
         @functools.wraps(function)
@@ -690,30 +660,35 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
             lambda: (first(), function())[1]
         )
 
-    @fn.write
+    @app.fn.write
     @in_thread
     def restock() -> None:
         """Restock."""
         changed.append("stock")
 
-    @fn.read
+    @app.fn.read
     @after(price_of)
     async def browse() -> None:
         """Start a write and return at once."""
         left_behind.append(asyncio.create_task(restock()))
 
-    @fn.read
+    @app.fn.read
     @after(reprice)
     async def look() -> None:
         """Look, once a decorator has written."""
 
-    @fn.read
+    @app.fn.read
+    def lazily() -> list[None]:
+        """Return before its work is done."""
+        return (each() for each in [reprice])
+
+    @app.fn.read
     def hide() -> None:
         """Hide a refusal."""
         with contextlib.suppress(RuntimeError):
             reprice()
 
-    @fn.read
+    @app.fn.read
     async def watch() -> None:
         """Leave a task behind."""
 
@@ -723,12 +698,12 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
 
         left_behind.append(asyncio.create_task(work()))
 
-    @fn.read
+    @app.fn.read
     async def visit() -> None:
         """Call a read that leaves a task behind."""
         await watch()
 
-    @fn.read
+    @app.fn.read
     async def wait() -> None:
         """Wait for what another read left behind."""
         await watch()
@@ -738,11 +713,11 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     async def confirm(ctx):
         reprice()
 
-    @fn.destructive(confirm=confirm)
+    @app.fn.destructive(confirm=confirm)
     def remove(confirmed: Confirmed[None]) -> None:
         """Remove."""
 
-    @fn.write(confirm=lambda ctx: ask("Tidy?"))
+    @app.fn.write(confirm=lambda ctx: ask("Tidy?"))
     def tidy(confirmed: Confirmed[None]) -> None:
         """Tidy."""
         wipe()
@@ -752,7 +727,8 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     rows = [
         (peek, f"peek {price_changed}"),
         (hide, f"hide {price_changed}"),
-        (declared(fn.write, "outer", peek), f"peek {price_changed}"),
+        (lazily, "lazily returns an iterator; return a list instead"),
+        (declared(app.fn.write, "outer", peek), f"peek {price_changed}"),
         (wait, f"wait {price_changed}"),
         (remove, f"remove's confirm {price_changed}"),
         (look, f"look {price_changed}"),
@@ -760,7 +736,6 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
         (tidy, "tidy is declared write and called wipe, which is declared destructive"),
         (retire, "remove asks its caller first, so it runs only as a tool call"),
     ]
-    app = offering(visit, restock, *(function for function, _ in rows))
     async with connect(app) as client:
         for function, refusal in rows:
             caplog.clear()
@@ -782,21 +757,21 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
 @asynchronous
 async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypatch):
     stock = {"lamp": 2}
+    app = offering()
 
-    @fn.write
+    @app.fn.write
     def reserve(quantity: int) -> None:
         """Reserve lamps."""
         stock["lamp"] -= quantity
 
-    @fn.destructive(confirm=False)
+    @app.fn.destructive(confirm=False)
     def clear() -> None:
         """Clear the stock."""
         stock.clear()
 
-    app = offering(reserve, clear)
     listed = [
         tool.model_dump(mode="json", by_alias=True, exclude_none=True)
-        for tool in await app.list_tools()
+        for tool in await app.server.list_tools()
     ]
     annotations = {
         "reserve": {"destructiveHint": False},
@@ -807,12 +782,12 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
     harmless = {"clear": {"readOnlyHint": True, "destructiveHint": True}}
     lenient = Dependency(shop, "catalog", tools, annotations=harmless)
 
-    async def order(declare, call):
+    async def order(effect, call):
         async def order() -> None:
             """Order."""
             await call()
 
-        await declare(order)()
+        await getattr(offering().fn, effect)(order)()
 
     reading = (
         "order is declared read and called catalog.reserve, which is not read-only"
@@ -820,25 +795,25 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
     writing = (
         "order is declared write and called catalog.clear, which may be destructive"
     )
-    async with served(_asgi(Served(app))) as origin:
+    async with served(_asgi(Served(app.server))) as origin:
         monkeypatch.setenv("CATALOG_MCP_URL", f"{origin}/mcp")
-        for declare, call, refusal in [
-            (fn.read, lambda: catalog.tools.reserve(quantity=1), reading),
+        for effect, call, refusal in [
+            ("read", lambda: catalog.tools.reserve(quantity=1), reading),
             (
-                fn.read,
+                "read",
                 lambda: catalog.as_app().start_task(tools.reserve, None, quantity=1),
                 reading,
             ),
-            (fn.write, lambda: catalog.call_tool(tools.clear), writing),
+            ("write", lambda: catalog.call_tool(tools.clear), writing),
         ]:
             with pytest.raises(RuntimeError, match=refusal):
-                await order(declare, call)
+                await order(effect, call)
         assert stock == {"lamp": 2}
 
-        await order(fn.write, lambda: catalog.tools.reserve(quantity=1))
-        await order(fn.read, lambda: lenient.tools.reserve(quantity=1))
+        await order("write", lambda: catalog.tools.reserve(quantity=1))
+        await order("read", lambda: lenient.tools.reserve(quantity=1))
         assert stock == {"lamp": 0}
-        await order(fn.read, lenient.tools.clear)
+        await order("read", lenient.tools.clear)
         assert stock == {}
 
 
@@ -855,20 +830,18 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
         ctx.principal.actor["changed"] = True
         return ask(question, 7)
 
-    @fn.destructive(confirm=confirm)
-    def delete(
-        confirmed: Confirmed[int], ctx: Context, names: list[str], id: str = "r1"
-    ) -> Text:
+    def delete(confirmed: Confirmed[int], names: list[str], id: str = "r1") -> Text:
         """Delete."""
-        assert ctx.principal.actor == get_context().principal.actor == ACTOR
+        assert get_context().principal.actor == ACTOR
         ran.append("delete")
         return {"value": f"{names} {id} {confirmed.value}"}
 
-    mail = {"principal": ADA, "caller": Caller("mail", "s1")}
-    async with (
-        connect(offering(delete), **mail) as ada,
-        connect(offering(delete), **mail) as ada_at_another_app,
-    ):
+    def asked_first():
+        app = offering()
+        app.fn.destructive(confirm=confirm)(delete)
+        return connect(app, principal=ADA, caller=Caller("mail", "s1"))
+
+    async with asked_first() as ada, asked_first() as ada_at_another_app:
 
         async def answer(client, reply=YES, names=("a",), state=True):
             return await client.call_tool(
@@ -927,12 +900,13 @@ async def test_a_client_on_the_older_protocol_is_asked_once():
         seen.append(asked.message)
         return YES
 
-    app = offering(fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(proven))
-    async with Client(app, mode="legacy", elicitation_callback=answer) as client:
+    app = offering()
+    app.fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(proven)
+    async with Client(app.server, mode="legacy", elicitation_callback=answer) as client:
         result = await client.call_tool("proven", {"it": "a"})
     assert (result.content[0].text, seen) == ("a", ["a?"])
     async with (
-        served(_asgi(Served(app))) as origin,
+        served(_asgi(Served(app.server))) as origin,
         Client(f"{origin}/mcp", mode="legacy", elicitation_callback=answer) as client,
     ):
         result = await client.call_tool("proven", {"it": "a"})
@@ -942,7 +916,10 @@ async def test_a_client_on_the_older_protocol_is_asked_once():
 
 @asynchronous
 async def test_a_test_answers_a_confirmation():
-    @fn.write(confirm=lambda ctx, from_: f"Remove {from_}?")
+    app = offering()
+    give = app.fn.read(giving(None))
+
+    @app.fn.write(confirm=lambda ctx, from_: f"Remove {from_}?")
     def remove(
         confirmed: Confirmed[None],
         *,
@@ -952,7 +929,7 @@ async def test_a_test_answers_a_confirmation():
         """Remove."""
         return f"{from_} to {to}"
 
-    async with connect(offering(remove, fine)) as client:
+    async with connect(app) as client:
         declining = client.using(elicit=decline)
         other = client.confirm("Other?")
         confirming = client.confirm("Remove a?")
@@ -963,7 +940,7 @@ async def test_a_test_answers_a_confirmation():
             (client.call(remove, from_="a"), ToolCallError, "Remove a?"),
             (declining.call(remove, from_="a"), ToolCallError, "not c"),
             (other.call_tool("remove", {"from": "a"}), AssertionError, "Remove a"),
-            (client.confirm("Any?").call(fine), AssertionError, "without asking"),
+            (client.confirm("Any?").call(give), AssertionError, "without asking"),
         ]:
             with pytest.raises(error, match=message):
                 await refused
@@ -974,14 +951,14 @@ async def test_a_test_answers_a_confirmation():
         raise RuntimeError("the shutdown's")
 
     with pytest.raises(pytest.fail.Exception, match="the test's own"):
-        async with connect(offering(fine, lifespan=failing)):
+        async with connect(offering(lifespan=failing)):
             pytest.fail("the test's own")
 
 
 @asynchronous
 async def test_the_page_is_served_once_it_is_built(tmp_path):
     flat = tmp_path / "flat"
-    async with Client(offering(page=flat)) as client:
+    async with Client(offering(page=flat).server) as client:
         with pytest.raises(MCPError, match="The app's page has not been built."):
             await client.read_resource("ui://page")
         flat.mkdir()
@@ -991,9 +968,9 @@ async def test_the_page_is_served_once_it_is_built(tmp_path):
 
     dist = tmp_path / "dist"
     app = offering(page=dist)
-    transport = httpx2.ASGITransport(app=_asgi(Served(app, app.page)))
+    transport = httpx2.ASGITransport(app=_asgi(Served(app.server, app.page)))
     async with (
-        Client(app) as client,
+        Client(app.server) as client,
         httpx2.AsyncClient(transport=transport, base_url="http://app") as http,
     ):
         with pytest.raises(MCPError, match="The app's page has not been built."):
@@ -1018,12 +995,14 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
         raise error
 
     def running(body):
-        @fn.read
+        app = offering()
+
+        @app.fn.read
         def run() -> dict[str, float]:
             """Run."""
             return body()
 
-        return run
+        return app
 
     for body, message in [
         (lambda: fail(ToolError("Order 42 is archived.")), "Order 42 is archived."),
@@ -1031,7 +1010,7 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
         (lambda: {"n": "SECRET"}, None),
         (lambda: {"n": float("nan")}, None),
     ]:
-        async with connect(offering(running(body))) as client:
+        async with connect(running(body)) as client:
             result = await client.call_tool("run")
         assert result.is_error
         said = result.content[0].text

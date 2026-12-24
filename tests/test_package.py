@@ -189,32 +189,32 @@ from contextlib import asynccontextmanager
 
 from orders import app, confirm_remove, price_of
 
-from holon.app import App, Confirmed, fn
+from holon.app import App, Confirmed
 from holon.testing import connect
 
 
-@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+@app.fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
 def other_value(confirmed: Confirmed[str], item: str) -> str:
     return confirmed.value
 
 
-@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+@app.fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
 def other_argument(confirmed: Confirmed[int], thing: str) -> str:
     return thing
 
 
-@fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
+@app.fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
 def no_proof(item: str) -> str:
     return item
 
 
 @asynccontextmanager
 async def lifespan(app: App) -> AsyncIterator[str]:
-    yield app.name
+    yield app.server.name
 
 
 App("com.example/stock", version="1", description="Stock", lifespan=lifespan)
-App(functions=[price_of])
+App()
 
 
 async def misuse() -> None:

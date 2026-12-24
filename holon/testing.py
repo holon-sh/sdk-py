@@ -14,9 +14,8 @@ import base64
 import dataclasses
 import inspect
 import json
-import typing
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 from types import EllipsisType
 from typing import (
@@ -34,6 +33,7 @@ from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context as McpContext
+from mcp.server.mcpserver.tools import Tool
 from mcp.types import (
     CallToolResult,
     ElicitRequestParams,
@@ -45,7 +45,7 @@ from pydantic import TypeAdapter
 from starlette.types import ASGIApp
 
 import holon.context as _holon_context
-from holon.app import Confirmed, _declared, _tool
+from holon.app import App, Confirmed
 from holon.client import App as Peer
 from holon.client import Binding, CallOptions, ToolCallError
 from holon.context import (
@@ -120,6 +120,7 @@ class Connected:
     """A test client connected to a Holon app as one identity."""
 
     _app: ASGIApp
+    _offered: Mapping[str, Tool]
     _principal: Who | None = None
     _caller: Caller | None = None
     _elicit: Elicit | None = None
@@ -182,11 +183,12 @@ class Connected:
         **kwargs: Any,
     ) -> Any:
         """Call a declared function over MCP HTTP and hydrate its typed return value."""
-        declared = _declared(fn)
-        tool = _tool(declared)
+        tool: Tool | None = getattr(fn, "__holon__", None)
+        if tool is None or self._offered.get(tool.name) is not tool:
+            raise TypeError(f"{fn!r} is not a function that this app's fn returned.")
         sent = [
             param
-            for param in inspect.signature(declared.function).parameters.values()
+            for param in inspect.signature(tool.fn).parameters.values()
             if param.name not in (*tool.resolved_params, tool.context_kwarg)
         ]
         bound = inspect.Signature(sent).bind(*args, **kwargs).arguments
@@ -196,27 +198,23 @@ class Connected:
             for param, field in zip(sent, model.model_fields, strict=True)
             if param.name in bound
         }
-        arguments = (
-            model.model_construct(**bound)
-            .model_copy(update=given)
-            .model_dump(
-                mode="json",
-                include=set(given),
-                by_alias=True,
-                exclude_unset=True,
-                round_trip=True,
-                warnings=False,
-            )
+        send = partial(
+            model.model_construct(**bound).model_copy(update=given).model_dump,
+            mode="json",
+            include=set(given),
+            by_alias=True,
+            round_trip=True,
+            warnings=False,
         )
+        arguments = send()
+        with suppress(Exception):
+            model.model_validate(explicit := send(exclude_unset=True))
+            arguments = explicit
         result = await self.call_tool(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
         received = result.structured_content
-        if tool.fn_metadata.wrap_output:
-            [received] = received.values()
-        returns: TypeAdapter[Any] = TypeAdapter(
-            typing.get_type_hints(declared.function, include_extras=True)["return"]
-        )
+        returns: TypeAdapter[Any] = tool.fn_metadata.returns  # type: ignore[attr-defined]
         dump = partial(returns.dump_json, by_alias=True, round_trip=True)
         try:
             value = returns.validate_json(json.dumps(received))
@@ -229,7 +227,7 @@ class Connected:
                 f"{tool.name} sent {received}, which does not read back as the type "
                 "it returns. Check what it sent with call_tool()."
             ) from error
-        return value
+        return value.result if tool.fn_metadata.wrap_output else value
 
     def _http(self) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(
@@ -288,19 +286,20 @@ class Connected:
 
 @asynccontextmanager
 async def connect(
-    server: MCPServer[Any],
+    app: App | MCPServer[Any],
     *,
     principal: Who | None = None,
     caller: Caller | None = None,
 ) -> AsyncIterator[Connected]:
-    """Serve ``server`` over Holon's ASGI stack and yield a connected test client."""
+    """Serve ``app`` over Holon's ASGI stack and yield a connected test client."""
+    server, offered = (app.server, app._tools) if isinstance(app, App) else (app, {})
     asgi = _asgi(ServeApp(server), platform=True)
     failure: BaseException | None = None
     _holon_context._serving_on_platform += 1
     try:
         async with server.session_manager.run():
             try:
-                yield Connected(asgi, principal, caller)
+                yield Connected(asgi, offered, principal, caller)
             except BaseException as error:  # noqa: BLE001
                 failure = error
     finally:

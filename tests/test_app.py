@@ -8,8 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Annotated, Any
-from uuid import UUID
+from typing import Annotated, Any, Literal
 
 import httpx2
 import pytest
@@ -66,7 +65,7 @@ class Stock:
     prices: dict[str, Decimal]
 
 
-@dataclass
+@dataclass(slots=True)
 class Card:
     number: str
     cvc: Annotated[str, Field(exclude=True)]
@@ -213,7 +212,7 @@ async def test_a_result_carries_only_what_the_return_type_declares():
         (list[Item], [Row(name="lamp")], {"result": [{"name": "lamp", "qty": 1}]}),
         (Item | None, None, {"result": None}),
         (Card, Card("4242", "SECRET"), {"number": "4242"}),
-        (Either, Either(3), 3),
+        (Either, Either(3), {"result": 3}),
         (None, None, {"result": None}),
     ]:
         app = offering(returning(annotation, value))
@@ -224,7 +223,7 @@ async def test_a_result_carries_only_what_the_return_type_declares():
         assert result.structured_content == content
         [tool] = await app.list_tools()
         validate(content, tool.output_schema)
-        shown = content.get("result", content) if isinstance(content, dict) else content
+        shown = content.get("result", content)
         assert result.content[0].text == json.dumps(shown)
 
 
@@ -233,9 +232,9 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     received = []
 
     @fn.write
-    def order(n: int, item: Item, price: float = 1.5) -> str:
+    def order(n: int, item: Item, wrap: Literal["none", "null"] = "none") -> str:
         """Order."""
-        received.append((n, item, price))
+        received.append((n, item, wrap))
         return "ordered"
 
     app = offering(order)
@@ -243,6 +242,7 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     async with connect(app) as client:
         for wrong in [
             {"n": "SECRET"},
+            {"n": True},
             {"item": {"name": "lamp", "qyt": 2}},
             {"extra": "SECRET"},
         ]:
@@ -252,9 +252,10 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             assert said.startswith(f"Invalid arguments: {next(iter(wrong))}")
             assert not re.search("SECRET|orderArguments|https://", said)
         assert received == []
-        for right in [{}, {"item": '{"name": "lamp"}'}]:
+        for right in [{}, {"item": '{"name": "lamp"}'}, {"wrap": "null"}]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
-    assert received == [(7, Item(name="lamp"), 1.5)] * 2
+    lamp = Item(name="lamp")
+    assert received == [(7, lamp, "none"), (7, lamp, "none"), (7, lamp, "null")]
 
 
 class Warehouse:
@@ -471,7 +472,6 @@ def bad_header(
         (lambda: taking(RequestContext), "Holon identity"),
         (lambda: taking(dict[str, Caller]), "Holon identity"),
         (lambda: taking(Confirmed[str] | None), "only confirm gives"),
-        (lambda: returning(UUID), "^give: .* not serializable"),
         (lambda: returning(Iterable[str]), "read too late"),
         (lambda: returning(list), r"returns.result\[\]: says nothing"),
         (lambda: returning(Untyped), "returns.anything: says nothing"),

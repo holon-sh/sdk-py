@@ -114,7 +114,7 @@ from mcp.types import (
     TextContent,
     ToolAnnotations,
 )
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 
@@ -525,8 +525,11 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        sent = json.dumps(self.pre_parse_json(arguments_to_validate))
-        arguments = self.arg_model.model_validate_json(sent, extra="forbid")
+        read = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
+        try:
+            arguments = read(json.dumps(arguments_to_validate))
+        except ValidationError:
+            arguments = read(json.dumps(self.pre_parse_json(arguments_to_validate)))
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 
@@ -591,12 +594,11 @@ def _build(name: str, declared: _Declared) -> Tool:
             "inside a type alias or another type, callers would send the value."
         )
 
-    metadata = func_metadata(
+    arguments = func_metadata(
         function,
         skip_names=[param for param in parameters if param not in wire],
-        structured_output=True,
-    )
-    arguments = metadata.arg_model
+        structured_output=False,
+    ).arg_model
     schema = arguments.model_json_schema(schema_generator=_Arguments)
     if len(schema["properties"]) != len(wire) or any(
         not field.alias == field.validation_alias == field.serialization_alias
@@ -619,10 +621,13 @@ def _build(name: str, declared: _Declared) -> Tool:
         _stated(schema, "arguments")
     schema.pop("title")
 
-    shape: Any = metadata.output_model if metadata.wrap_output else hints["return"]
+    shape: Any = hints["return"]
     returns: TypeAdapter[Any] = TypeAdapter(shape)
     result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-    if metadata.wrap_output:
+    root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
+    if wrapped := root.get("type") != "object":
+        returns = TypeAdapter(create_model(name, result=(shape, ...)))
+        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
         result.pop("title")
     _stated(result, "returns")
 
@@ -646,7 +651,7 @@ def _build(name: str, declared: _Declared) -> Tool:
             arg_model=arguments,
             names=wire,
             output_schema=result,
-            wrap_output=metadata.wrap_output,
+            wrap_output=wrapped,
             returns=returns,
         ),
         is_async=_is_async(function),

@@ -38,6 +38,7 @@ from typing_extensions import TypeAliasType, TypedDict
 
 from holon.app import App, Confirmed, Context, ToolError, ask
 from holon.client import App as Dependency
+from holon.client import ToolCall
 from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App as Served
 from holon.serve import _asgi, load
@@ -377,6 +378,20 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
             (ada.as_(None, caller=None), "None None"),
         ]:
             assert await client.call(who) == {"value": seen}
+        shop = offering()
+        eve = ada.as_({"subject": "eve"})
+        orders = Dependency(
+            {"name": "shop", "version": "1"}, "orders", bindings={"orders": eve.binding}
+        )
+
+        @shop.fn.read
+        async def relay() -> Text:
+            """Ask another app who calls it."""
+            asked = await orders.call_tool(ToolCall(app="orders", name="who"))
+            return asked.structured_content
+
+        async with connect(shop, principal={"subject": "bob"}) as bob:
+            assert await bob.call(relay) == {"value": "eve mail"}
         monkeypatch.setenv("PEER_MCP_URL", "http://127.0.0.1:1/mcp")
         with pytest.raises(RuntimeError, match="outside an active request"):
             ping = {"name": "ping", "inputSchema": {"type": "object"}}

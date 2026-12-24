@@ -423,13 +423,24 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
         assert (await http.get("/web/")).text == "<h1>Subpage</h1>"
         assert (await http.get("/web/asset.js")).text == "flat"
 
-    indexless = tmp_path / "indexless"
-    (indexless / "web").mkdir(parents=True)
-    (indexless / "web/guide.html").write_text("<p>Guide</p>")
-    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), indexless)))
+    indexless_split = tmp_path / "indexless_split"
+    (indexless_split / "mcp").mkdir(parents=True)
+    (indexless_split / "web").mkdir()
+    (indexless_split / "mcp/index.html").write_text("<h1>MCP</h1>")
+    (indexless_split / "web/guide.html").write_text("<p>Guide</p>")
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), indexless_split)))
     async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
         guide = await http.get("/guide.html")
         assert (guide.status_code, guide.text) == (200, "<p>Guide</p>")
+
+    indexless_flat = tmp_path / "indexless_flat"
+    (indexless_flat / "web").mkdir(parents=True)
+    (indexless_flat / "guide.html").write_text("<p>Flat</p>")
+    (indexless_flat / "web/logo.svg").write_text("<svg/>")
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), indexless_flat)))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+        assert (await http.get("/guide.html")).text == "<p>Flat</p>"
+        assert (await http.get("/web/logo.svg")).text == "<svg/>"
 
 
 def test_load_supports_absolute_paths(tmp_path):

@@ -86,6 +86,10 @@ from typing import (
 from uuid import uuid4
 
 import anyio.to_thread
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError as JsonSchemaError
+from jsonschema.exceptions import best_match
+from jsonschema.protocols import Validator
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
 from mcp.server.apps import Apps
 from mcp.server.mcpserver import Context as McpContext
@@ -123,8 +127,9 @@ from mcp.types import (
 from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonRef, JsonSchemaValue
-from pydantic_core import core_schema
+from pydantic_core import InitErrorDetails, PydanticCustomError, core_schema
 
+from holon._generated import compile_schema, find_additional_properties
 from holon.context import (
     Caller,
     Principal,
@@ -592,9 +597,50 @@ def _number(text: str) -> float:
     return int(number) if number == number.to_integral_value() else float(text)
 
 
+def _error(loc: tuple[int | str, ...], message: str) -> InitErrorDetails:
+    return {
+        "type": PydanticCustomError("schema", "{message}", {"message": message}),
+        "loc": loc,
+        "input": None,
+    }
+
+
+def _schema_errors(error: JsonSchemaError) -> list[InitErrorDetails]:
+    path = tuple(error.absolute_path)
+    if error.validator == "additionalProperties" and isinstance(
+        error.instance, Mapping
+    ):
+        schema = error.schema if isinstance(error.schema, Mapping) else {}
+        if extras := find_additional_properties(error.instance, schema):
+            return [
+                _error((*path, key), "Extra inputs are not permitted") for key in extras
+            ]
+    if (
+        error.validator == "required"
+        and isinstance(error.instance, Mapping)
+        and isinstance(error.validator_value, Sequence)
+    ):
+        missing = [key for key in error.validator_value if key not in error.instance]
+        if missing:
+            return [_error((*path, key), "Field required") for key in missing]
+    if error.validator == "type":
+        expected = error.validator_value
+        if isinstance(expected, str):
+            return [_error(path, f"Input should be a valid {expected}")]
+        if isinstance(expected, Sequence):
+            return [
+                _error(path, f"Input should be one of: {', '.join(map(str, expected))}")
+            ]
+    if error.validator == "format" and isinstance(error.validator_value, str):
+        return [_error(path, f"Input should be a valid {error.validator_value}")]
+    return [_error(path, f"the schema's {error.validator} does not allow this")]
+
+
 class _Function(FuncMetadata):
     names: list[str]
     returns: TypeAdapter[Any]
+    input_validator: Validator
+    output_validator: Validator
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
@@ -602,7 +648,22 @@ class _Function(FuncMetadata):
         check = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
 
         def read(given: dict[str, Any]) -> BaseModel:
-            sent = json.dumps(given)
+            try:
+                sent = json.dumps(given, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError.from_exception_data(
+                    self.arg_model.__name__,
+                    [_error((), "Arguments must be valid JSON")],
+                    hide_input=True,
+                ) from exc
+            if schema_error := best_match(
+                self.input_validator.iter_errors(json.loads(sent, parse_float=_number))
+            ):
+                raise ValidationError.from_exception_data(
+                    self.arg_model.__name__,
+                    _schema_errors(schema_error),
+                    hide_input=True,
+                )
             try:
                 return check(sent)
             except ValidationError:
@@ -611,7 +672,10 @@ class _Function(FuncMetadata):
         try:
             arguments = read(arguments_to_validate)
         except ValidationError:
-            arguments = read(self.pre_parse_json(arguments_to_validate))
+            parsed = self.pre_parse_json(arguments_to_validate)
+            if parsed == arguments_to_validate:
+                raise
+            arguments = read(parsed)
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 
@@ -626,6 +690,10 @@ class _Function(FuncMetadata):
         sent = self.returns.dump_python(
             returned, mode="json", by_alias=True, warnings="error"
         )
+        if error := best_match(self.output_validator.iter_errors(sent)):
+            raise ValueError(
+                f"result does not match output schema: {error.message}"
+            ) from error
         [shown] = sent.values() if self.wrap_output else [sent]
         if not isinstance(shown, str):
             shown = json.dumps(shown, ensure_ascii=False, allow_nan=False)
@@ -710,6 +778,7 @@ def _build(
     if wire:
         _stated(schema, "arguments")
     schema.pop("title")
+    input_validator = compile_schema(schema, draft=Draft202012Validator)
 
     shape: Any = hints["return"]
     returns: TypeAdapter[Any] = TypeAdapter(shape)
@@ -720,6 +789,7 @@ def _build(
         result = returns.json_schema(mode="serialization", schema_generator=_Schema)
         result.pop("title")
     _stated(result, "returns")
+    output_validator = compile_schema(result, draft=Draft202012Validator)
 
     ours: dict[str, Any] = {"sh.holon/fn": {"effect": effect, "confirm": bool(confirm)}}
     if ours.keys() & (own := meta or {}).keys():
@@ -738,6 +808,8 @@ def _build(
             output_schema=result,
             wrap_output=wrapped,
             returns=returns,
+            input_validator=input_validator,
+            output_validator=output_validator,
         ),
         is_async=_is_async(function),
         context_kwarg=context,

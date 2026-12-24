@@ -9,7 +9,7 @@ import tempfile
 from collections import Counter, OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -107,7 +107,9 @@ class Numbered(BaseModel):
 
 
 class Rounded(BaseModel):
-    cents: Annotated[int, PlainSerializer(lambda cents: str(cents // 100))]
+    cents: Annotated[
+        int, PlainSerializer(lambda cents: str(cents // 100), return_type=str)
+    ]
 
 
 class Square(BaseModel):
@@ -530,6 +532,22 @@ def bad_header(
         (lambda fn: fn.read(colliding), "no two share"),
         (lambda _: taking(Annotated[str, Field(validation_alias="x")]), "no two share"),
         (lambda _: taking(User | None), "callers would send the value"),
+        (
+            lambda _: taking(Annotated[int, Field(json_schema_extra={"minimum": "1"})]),
+            "'1' is not",
+        ),
+        (
+            lambda _: taking(
+                Annotated[str, Field(json_schema_extra={"pattern": "[unclosed"})]
+            ),
+            "regex",
+        ),
+        (
+            lambda _: returning(
+                Annotated[int, Field(json_schema_extra={"minimum": "1"})]
+            ),
+            "'1' is not",
+        ),
         (lambda fn: fn.read(bad_header), "x-mcp-header"),
         (lambda fn: fn.read(feeding), "an ordinary function"),
         (lambda _: taking(dict), r"arguments.it\[key\]: says nothing"),
@@ -722,6 +740,158 @@ async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
                 plain={"any": 3},
             )
             assert out == {"result": sent_at}
+
+
+@asynchronous
+async def test_function_inputs_enforce_the_emitted_json_schema():
+    app = offering()
+
+    @app.fn.write
+    def record(
+        tags: set[str],
+        uid: UUID,
+        at: AwareDatetime,
+        day: date,
+        clock: AwareTime,
+        email: Annotated[
+            str, Field(json_schema_extra={"format": "email", "minLength": 10})
+        ],
+        kg: Annotated[float, Field(multiple_of=0.01)],
+        by_id: dict[UUID, str],
+        tagged: dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
+        custom_enum: dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
+        custom_const: dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
+        unicode_keys: Annotated[
+            dict[str, int],
+            WithJsonSchema(
+                {
+                    "type": "object",
+                    "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
+                    "unevaluatedProperties": False,
+                }
+            ),
+        ],
+        label: Annotated[str, Field(pattern=r"^\p{L}+$")],
+        big: Annotated[int, Field(le=10**18 + 100)],
+    ) -> str:
+        """Record a fully schema-validated call."""
+        return (
+            f"{sorted(tags)} {uid} {at.isoformat()} {day.isoformat()} "
+            f"{clock.isoformat()} {email} {kg} {len(by_id)} {len(tagged)} "
+            f"{len(custom_enum)} {len(custom_const)} {len(unicode_keys)} {label} {big}"
+        )
+
+    uid = "12345678-1234-5678-1234-567812345678"
+    valid = {
+        "tags": ["a", "b"],
+        "uid": uid,
+        "at": "2026-01-01T12:00:00Z",
+        "day": "2026-01-01",
+        "clock": "12:00:00Z",
+        "email": "alice@example.com",
+        "kg": 4.35,
+        "by_id": {uid: "ok"},
+        "tagged": {"k1": 1},
+        "custom_enum": {"x": 1},
+        "custom_const": {"only": 1},
+        "unicode_keys": {"É": 1},
+        "label": "André",
+        "big": 1.0000000000000001e18,
+    }
+    async with connect(app) as client:
+        for override in [
+            {"tags": ["dup", "dup"]},
+            {"tags": '["dup", "dup"]'},
+            {"uid": "12345678123456781234567812345678"},
+            {"uid": f"urn:uuid:{uid}"},
+            {"uid": "12345678-1234-5678-1234-5678-12345678"},
+            {"at": "1778371200.0e-0"},
+            {"at": "2026-01-01_12:00:00Z"},
+            {"at": "2026-01-01T12:00Z"},
+            {"at": "2026-01-01T12:00:00"},
+            {"at": "2026-02-29T12:00:00Z"},
+            {"at": "2026-01-01T25:00:00Z"},
+            {"day": "1778371200"},
+            {"day": "2026-02-30"},
+            {"clock": "12:00"},
+            {"clock": "12:00:00"},
+            {"clock": "12:00Z"},
+            {"clock": "25:00:00Z"},
+            {"email": "SECRET"},
+            {"email": "a@b.c"},
+            {"email": "aaaaaaaaa@"},
+            {"email": "@example.com"},
+            {"email": "user@bad..example.com"},
+            {"email": "user@[999.0.0.1]"},
+            {"kg": 4.355},
+            {"by_id": {"12345678123456781234567812345678": "ok"}},
+            {"tagged": {"bad": 1}},
+            {"custom_enum": {"z": 1}},
+            {"custom_const": {"other": 1}},
+            {"unicode_keys": {"123": 1}},
+            {"label": "123"},
+            {"big": 1.0000000000000002e18},
+        ]:
+            refused = await client.call_tool("record", {**valid, **override})
+            assert refused.is_error, override
+            said = refused.content[0].text
+            assert said.startswith(f"Invalid arguments: {next(iter(override))}"), said
+            assert "SECRET" not in said
+
+        for override in [
+            {},
+            {
+                "at": "2024-02-29T12:00:00.25+02:00",
+                "clock": "12:00:00.25+02:00",
+                "email": '"a b"@example.com',
+                "label": "Zoë",
+            },
+            {"email": "user@[192.0.2.1]"},
+            {"email": "user@[IPv6:2001:db8::1]"},
+        ]:
+            ok = await client.call_tool("record", {**valid, **override})
+            assert not ok.is_error, (override, ok)
+            assert ok.content[0].text.endswith(f" {10**18 + 100}")
+
+    with pytest.raises(ToolError, match="Invalid arguments"):
+        await app.server.call_tool("record", {**valid, "kg": float("inf")})
+
+
+@asynchronous
+async def test_function_outputs_failing_the_emitted_json_schema_fail_closed(caplog):
+    class PositiveCount(BaseModel):
+        count: Annotated[int, Field(ge=1)]
+
+    class MismatchedSerializer(BaseModel):
+        value: Annotated[int, PlainSerializer(lambda v: str(v))]
+
+    def mutated() -> PositiveCount:
+        item = PositiveCount(count=1)
+        item.count = -999
+        return item
+
+    cases = [
+        (PositiveCount, mutated),
+        (PositiveCount, lambda: PositiveCount.model_construct(count="SECRET")),
+        (PositiveCount, lambda: PositiveCount.model_construct(count=-5)),
+        (list[PositiveCount], lambda: [mutated()]),
+        (
+            Annotated[str, Field(json_schema_extra={"format": "email"})],
+            lambda: "SECRET",
+        ),
+        (MismatchedSerializer, lambda: MismatchedSerializer(value=7)),
+    ]
+    for annotation, make in cases:
+        app, _ = returning(annotation, make())
+        caplog.clear()
+        async with connect(app) as client:
+            result = await client.call_tool("give")
+        assert result.is_error, annotation
+        assert result.structured_content is None
+        said = result.content[0].text
+        assert re.fullmatch(r"give failed\. .* have the cause, under [-\w]{36}\.", said)
+        assert "SECRET" not in said
+        assert said in caplog.text
 
 
 def test_a_question_says_something():

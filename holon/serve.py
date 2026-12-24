@@ -283,7 +283,7 @@ def _page(directory: Path | None, scope: Scope) -> Response:
                 not (root / "index.html").is_file()
                 or (root / "mcp" / "index.html").is_file()
             )
-            if split and web.is_relative_to(root) and (web / "index.html").is_file():
+            if split and web.is_relative_to(root) and web.is_dir():
                 directory = web
         except OSError:
             pass

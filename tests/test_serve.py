@@ -423,6 +423,14 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
         assert (await http.get("/web/")).text == "<h1>Subpage</h1>"
         assert (await http.get("/web/asset.js")).text == "flat"
 
+    indexless = tmp_path / "indexless"
+    (indexless / "web").mkdir(parents=True)
+    (indexless / "web/guide.html").write_text("<p>Guide</p>")
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), indexless)))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+        guide = await http.get("/guide.html")
+        assert (guide.status_code, guide.text) == (200, "<p>Guide</p>")
+
 
 def test_load_supports_absolute_paths(tmp_path):
     script = tmp_path / "abs_server.py"

@@ -755,10 +755,12 @@ class App(MCPServer[Any]):
                 )
         extensions: list[Apps] = []
         if page is not None:
-            index = page / "index.html"
+            mcp_index = page / "mcp" / "index.html"
+            flat_index = page / "index.html"
 
             def read_page() -> str:
                 try:
+                    index = mcp_index if mcp_index.is_file() else flat_index
                     return index.read_text(encoding="utf-8")
                 except OSError:
                     raise ResourceError("The app's page has not been built.") from None

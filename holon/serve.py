@@ -275,6 +275,14 @@ def _prefers_markdown(accept: str) -> bool:
 
 
 def _page(directory: Path | None, scope: Scope) -> Response:
+    if directory is not None:
+        try:
+            root = directory.resolve()
+            web = (root / "web").resolve()
+            if web.is_relative_to(root) and web.is_dir():
+                directory = web
+        except OSError:
+            pass
     path: str = scope["path"]
     raw = quote(path)
     request = Headers(scope=scope)

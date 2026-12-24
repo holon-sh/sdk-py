@@ -1,17 +1,20 @@
 import asyncio
 import contextlib
+import enum
 import functools
 import importlib
 import json
 import re
 import tempfile
-from collections.abc import Iterable
+from collections import Counter, OrderedDict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 import httpx2
 import pytest
@@ -29,11 +32,13 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    GetCoreSchemaHandler,
     JsonValue,
     PlainSerializer,
     RootModel,
     computed_field,
 )
+from pydantic_core import core_schema
 from typing_extensions import TypeAliasType, TypedDict
 
 from holon.app import App, Confirmed, Context, ToolError, ask
@@ -118,6 +123,31 @@ class Square(BaseModel):
 class Circle(BaseModel):
     kind: Literal["circle"] = "circle"
     radius: int
+
+
+class _TimeConstraint:
+    def __init__(self, tz_constraint: Literal["aware", "naive"]) -> None:
+        self.tz_constraint = tz_constraint
+
+    def __get_pydantic_core_schema__(
+        self, source: Any, handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        schema = handler(source)
+        schema["tz_constraint"] = self.tz_constraint
+        return schema
+
+
+AwareTime = Annotated[time, _TimeConstraint("aware")]
+NaiveTime = Annotated[time, _TimeConstraint("naive")]
+
+
+class KeyColor(enum.Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class IntKey(enum.IntEnum):
+    ONE = 1
 
 
 def offering(**options):
@@ -507,6 +537,15 @@ def bad_header(
         (lambda _: taking(Empty), "no members named"),
         (lambda _: taking(Open), "never extra ones"),
         (lambda _: taking(datetime), "AwareDatetime"),
+        (lambda _: taking(time), "timezone offset"),
+        (lambda _: taking(NaiveTime), "timezone offset"),
+        (lambda _: taking(dict[int, str]), "string keys"),
+        (lambda _: taking(dict[IntKey, str]), "string keys"),
+        (lambda _: taking(dict[str | int, str]), "string keys"),
+        (lambda _: taking(dict[Any, str]), "string keys"),
+        (lambda _: taking(Mapping[int, str]), "string keys"),
+        (lambda _: taking(OrderedDict[int, str]), "string keys"),
+        (lambda _: taking(Counter[int]), "string keys"),
         (lambda _: taking(Principal | None), "Holon identity"),
         (lambda _: taking(RequestContext), "Holon identity"),
         (lambda _: taking(dict[str, Caller]), "Holon identity"),
@@ -515,6 +554,8 @@ def bad_header(
         (lambda _: returning(list), r"returns.result\[\]: says nothing"),
         (lambda _: returning(Untyped), "returns.anything: says nothing"),
         (lambda _: returning(dict[str, datetime]), "AwareDatetime"),
+        (lambda _: returning(dict[str, time]), "timezone offset"),
+        (lambda _: returning(dict[int, str]), "string keys"),
         (lambda fn: fn.read(unasked), "one Confirmed"),
         (lambda fn: fn.write(confirm=lambda ctx: ask("?"))(giving()), "one Confirmed"),
         (
@@ -541,6 +582,91 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
 ):
     with pytest.raises(TypeError, match=message):
         declare(offering().fn)
+
+
+@asynchronous
+async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
+    app = offering()
+
+    @app.fn.read
+    def schedule(
+        at: AwareTime,
+        by_id: dict[UUID, str],
+        tagged: dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
+        bounded: dict[Annotated[str, Field(min_length=2, max_length=5)], str],
+        chosen: dict[Literal["a", "b"], int],
+        colored: dict[KeyColor, str],
+        plain: dict[str, int],
+    ) -> AwareTime:
+        """Schedule with aware times and constrained string-keyed maps."""
+        return at
+
+    [tool] = await app.server.list_tools()
+    props = tool.input_schema["properties"]
+    assert props["at"] == {"type": "string", "format": "time"}
+    assert props["by_id"] == {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "propertyNames": {"type": "string", "format": "uuid"},
+    }
+    assert props["tagged"] == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+        "propertyNames": {"type": "string", "pattern": r"^k[0-9]+$"},
+    }
+    assert props["bounded"] == {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "propertyNames": {"type": "string", "minLength": 2, "maxLength": 5},
+    }
+    assert props["chosen"] == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+        "propertyNames": {"type": "string", "enum": ["a", "b"]},
+    }
+    assert props["colored"] == {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "propertyNames": {"$ref": "#/$defs/KeyColor"},
+    }
+    assert props["plain"] == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+    }
+    assert tool.output_schema["properties"]["result"] == {
+        "type": "string",
+        "format": "time",
+    }
+
+    uid = UUID("12345678-1234-5678-1234-567812345678")
+    noon = time(12, 30, 0, tzinfo=UTC)
+    async with connect(app) as client:
+        assert (
+            await client.call(
+                schedule,
+                at=noon,
+                by_id={uid: "ok"},
+                tagged={"k1": 2},
+                bounded={"ab": "x"},
+                chosen={"a": 1},
+                colored={KeyColor.RED: "rose"},
+                plain={"any": 3},
+            )
+            == noon
+        )
+        naive = await client.call_tool(
+            "schedule",
+            {
+                "at": "12:30:00",
+                "by_id": {str(uid): "ok"},
+                "tagged": {"k1": 2},
+                "bounded": {"ab": "x"},
+                "chosen": {"a": 1},
+                "colored": {"red": "rose"},
+                "plain": {"any": 3},
+            },
+        )
+        assert naive.is_error
 
 
 def test_a_question_says_something():

@@ -122,7 +122,7 @@ from mcp.types import (
 )
 from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
-from pydantic.json_schema import JsonSchemaValue
+from pydantic.json_schema import JsonRef, JsonSchemaValue
 from pydantic_core import core_schema
 
 from holon.context import (
@@ -445,6 +445,82 @@ class _Schema(StrictJsonSchema):
                 "so wire date-time values always include a timezone offset."
             )
         return super().datetime_schema(schema)
+
+    def time_schema(self, schema: core_schema.TimeSchema) -> JsonSchemaValue:
+        if schema.get("tz_constraint") in (None, "naive"):
+            raise TypeError(
+                "bare or naive time is not allowed; require a timezone offset "
+                "or use str, since JSON Schema format 'time' requires an offset."
+            )
+        return super().time_schema(schema)
+
+    def _is_string_schema(
+        self, schema: JsonSchemaValue, seen: frozenset[str] = frozenset()
+    ) -> bool:
+        if isinstance(ref := schema.get("$ref"), str):
+            if ref in seen:
+                return False
+            try:
+                resolved = self.get_schema_from_definitions(JsonRef(ref))
+            except KeyError:
+                return False
+            return resolved is not None and self._is_string_schema(
+                resolved, seen | {ref}
+            )
+        if schema.get("type") == "string":
+            return True
+        if branches := schema.get("anyOf") or schema.get("oneOf"):
+            return all(self._is_string_schema(branch, seen) for branch in branches)
+        if branches := schema.get("allOf"):
+            return any(self._is_string_schema(branch, seen) for branch in branches)
+        return False
+
+    def _dict_like_schema(self, schema: core_schema.CoreSchema) -> JsonSchemaValue:
+        mapping: Mapping[str, Any] = schema
+        keys = (
+            self.generate_inner(mapping["keys_schema"]).copy()
+            if "keys_schema" in mapping
+            else {}
+        )
+        values = (
+            self.generate_inner(mapping["values_schema"]).copy()
+            if "values_schema" in mapping
+            else {}
+        )
+        keys.pop("title", None)
+        values.pop("title", None)
+        if not keys and not values:
+            json_schema: JsonSchemaValue = {
+                "type": "object",
+                "additionalProperties": True,
+            }
+        else:
+            if not self._is_string_schema(keys):
+                raise TypeError(
+                    "dictionary keys must be strings; JSON objects only have string keys."
+                )
+            json_schema = {
+                "type": "object",
+                "additionalProperties": values or True,
+            }
+            if keys != {"type": "string"}:
+                json_schema["propertyNames"] = keys
+        self.update_with_validations(
+            json_schema, schema, self.ValidationsMapping.object
+        )
+        return json_schema
+
+    def dict_schema(self, schema: core_schema.DictSchema) -> JsonSchemaValue:
+        return self._dict_like_schema(schema)
+
+    def ordered_dict_schema(self, schema: Any) -> JsonSchemaValue:
+        return self._dict_like_schema(schema)
+
+    def counter_schema(self, schema: Any) -> JsonSchemaValue:
+        return self._dict_like_schema(schema)
+
+    def frozendict_schema(self, schema: Any) -> JsonSchemaValue:
+        return self._dict_like_schema(schema)
 
 
 class _Arguments(_Schema):

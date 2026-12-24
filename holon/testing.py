@@ -40,7 +40,6 @@ from mcp.types import (
     ElicitResult,
     InputRequiredResult,
     InputResponses,
-    TextContent,
 )
 from pydantic import TypeAdapter
 from starlette.types import ASGIApp
@@ -212,11 +211,9 @@ class Connected:
         result = await self.call_tool(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
-        text = next(
-            (part.text for part in result.content if isinstance(part, TextContent)),
-            None,
-        )
-        received = result.structured_content if tool.output_schema else text
+        received = result.structured_content
+        if tool.fn_metadata.wrap_output:
+            [received] = received.values()
         returns: TypeAdapter[Any] = TypeAdapter(
             typing.get_type_hints(declared.function, include_extras=True)["return"]
         )

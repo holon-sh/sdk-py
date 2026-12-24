@@ -467,7 +467,13 @@ class _Schema(StrictJsonSchema):
             return resolved is not None and self._is_string_schema(
                 resolved, seen | {ref}
             )
-        if schema.get("type") == "string":
+        if schema.get("type") == "string" or isinstance(schema.get("const"), str):
+            return True
+        if (
+            isinstance(enum := schema.get("enum"), list)
+            and enum
+            and all(isinstance(item, str) for item in enum)
+        ):
             return True
         if branches := schema.get("anyOf") or schema.get("oneOf"):
             return all(self._is_string_schema(branch, seen) for branch in branches)

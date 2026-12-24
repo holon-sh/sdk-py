@@ -9,7 +9,7 @@ import tempfile
 from collections import Counter, OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +36,7 @@ from pydantic import (
     JsonValue,
     PlainSerializer,
     RootModel,
+    WithJsonSchema,
     computed_field,
 )
 from pydantic_core import core_schema
@@ -543,6 +544,20 @@ def bad_header(
         (lambda _: taking(dict[IntKey, str]), "string keys"),
         (lambda _: taking(dict[str | int, str]), "string keys"),
         (lambda _: taking(dict[Any, str]), "string keys"),
+        (
+            lambda _: taking(
+                dict[Annotated[str, WithJsonSchema({"enum": ["a", 1]})], str]
+            ),
+            "string keys",
+        ),
+        (
+            lambda _: taking(dict[Annotated[str, WithJsonSchema({"enum": []})], str]),
+            "string keys",
+        ),
+        (
+            lambda _: taking(dict[Annotated[str, WithJsonSchema({"const": 1})], str]),
+            "string keys",
+        ),
         (lambda _: taking(Mapping[int, str]), "string keys"),
         (lambda _: taking(OrderedDict[int, str]), "string keys"),
         (lambda _: taking(Counter[int]), "string keys"),
@@ -595,6 +610,8 @@ async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
         tagged: dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
         bounded: dict[Annotated[str, Field(min_length=2, max_length=5)], str],
         chosen: dict[Literal["a", "b"], int],
+        custom_enum: dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
+        custom_const: dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
         colored: dict[KeyColor, str],
         plain: dict[str, int],
     ) -> AwareTime:
@@ -624,6 +641,16 @@ async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
         "additionalProperties": {"type": "integer"},
         "propertyNames": {"type": "string", "enum": ["a", "b"]},
     }
+    assert props["custom_enum"] == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+        "propertyNames": {"enum": ["x", "y"]},
+    }
+    assert props["custom_const"] == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+        "propertyNames": {"const": "only"},
+    }
     assert props["colored"] == {
         "type": "object",
         "additionalProperties": {"type": "string"},
@@ -640,6 +667,7 @@ async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
 
     uid = UUID("12345678-1234-5678-1234-567812345678")
     noon = time(12, 30, 0, tzinfo=UTC)
+    offset = time(12, 30, 0, tzinfo=timezone(timedelta(hours=2)))
     async with connect(app) as client:
         assert (
             await client.call(
@@ -649,6 +677,8 @@ async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
                 tagged={"k1": 2},
                 bounded={"ab": "x"},
                 chosen={"a": 1},
+                custom_enum={"x": 1},
+                custom_const={"only": 1},
                 colored={KeyColor.RED: "rose"},
                 plain={"any": 3},
             )
@@ -662,11 +692,36 @@ async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
                 "tagged": {"k1": 2},
                 "bounded": {"ab": "x"},
                 "chosen": {"a": 1},
+                "custom_enum": {"x": 1},
+                "custom_const": {"only": 1},
                 "colored": {"red": "rose"},
                 "plain": {"any": 3},
             },
         )
         assert naive.is_error
+
+    listed = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+    tools = generated(listed)
+    async with served(_asgi(Served(app.server))) as origin:
+        peer = Dependency(
+            {"name": "caller", "version": "1"},
+            "sched",
+            tools,
+            {"sched": {"endpoint": f"{origin}/mcp"}},
+        )
+        for sent_at in ("12:30:00Z", offset.isoformat()):
+            out = await peer.tools.schedule(
+                at=sent_at,
+                by_id={str(uid): "ok"},
+                tagged={"k1": 2},
+                bounded={"ab": "x"},
+                chosen={"a": 1},
+                custom_enum={"x": 1},
+                custom_const={"only": 1},
+                colored={"red": "rose"},
+                plain={"any": 3},
+            )
+            assert out == {"result": sent_at}
 
 
 def test_a_question_says_something():

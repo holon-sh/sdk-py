@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sys
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator
 from fractions import Fraction
@@ -65,6 +66,30 @@ def definition(listed: type[Generated], name: str) -> dict[str, Any] | None:
     return next((tool for tool in definitions(listed) if tool["name"] == name), None)
 
 
+_RE_TIME = re.compile(
+    r"^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$",
+    re.ASCII,
+)
+
+_FORMATS = FormatChecker(Draft202012Validator.FORMAT_CHECKER.checkers)
+
+
+@_FORMATS.checks("time")
+def _is_time(value: object) -> bool:
+    if not isinstance(value, str):
+        return True
+    match = _RE_TIME.fullmatch(value)
+    if match is None:
+        return False
+    hour, minute, second, off_h, off_m = match.groups()
+    return (
+        int(hour) <= 23
+        and int(minute) <= 59
+        and int(second) <= 59
+        and (off_h is None or (int(off_h) <= 23 and int(off_m) <= 59))
+    )
+
+
 def _multiple_of(
     validator: Validator, divisor: float, instance: Any, schema: object
 ) -> Iterator[ValidationError]:
@@ -96,7 +121,7 @@ def _validator(listed: type[Generated], name: str) -> Validator | None:
     return exact(
         {key: value for key, value in schema.items() if key != "$schema"},
         registry=Registry(),
-        format_checker=FormatChecker(),
+        format_checker=_FORMATS,
     )
 
 

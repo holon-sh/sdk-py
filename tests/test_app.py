@@ -262,7 +262,7 @@ async def test_arguments_are_what_the_schema_says_or_refused():
         assert received == []
         for right in [
             {"n": 1.0000000000000001e18},
-            {"item": '{"name": "lamp"}'},
+            {"item": '{"name": "lamp", "qty": 1.0}'},
             {"wrap": "null"},
         ]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error

@@ -260,10 +260,18 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             assert said.startswith(f"Invalid arguments: {next(iter(wrong))}")
             assert not re.search("SECRET|orderArguments|https://", said)
         assert received == []
-        for right in [{"n": 7.0}, {"item": '{"name": "lamp"}'}, {"wrap": "null"}]:
+        for right in [
+            {"n": 1.0000000000000001e18},
+            {"item": '{"name": "lamp"}'},
+            {"wrap": "null"},
+        ]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
     lamp = Item(name="lamp")
-    assert received == [(7, lamp, "none"), (7, lamp, "none"), (7, lamp, "null")]
+    assert received == [
+        (10**18 + 100, lamp, "none"),
+        (7, lamp, "none"),
+        (7, lamp, "null"),
+    ]
 
 
 class Warehouse:

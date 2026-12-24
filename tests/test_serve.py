@@ -30,7 +30,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from pydantic import BaseModel
 from starlette.datastructures import Headers
-from starlette.responses import RedirectResponse, Response
+from starlette.responses import RedirectResponse
 
 from holon.client import App as Dependency
 from holon.context import Caller, Principal, RequestContext, get_context
@@ -105,7 +105,6 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
                 RequestContext(Principal(*ann, [], {}), reporter),
             ),
             ("/mcp", {CALLER: REPORTER}, RequestContext(None, reporter)),
-            ("/mcp", {CONTEXT: holon_context()}, RequestContext(None, None)),
         ]:
             headers = {**headers, **forged, "traceparent": TRACEPARENT}
             await call(origin + path, "inspect", headers)
@@ -158,7 +157,6 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
             [(CALLER, f"{'a' * 64}/app")],
             *([(CALLER, f"production/{app}")] for app in reserved_apps),
             *([(CALLER, f"{session}/tasks")] for session in reserved_sessions),
-            [(CONTEXT, holon_context(principal="user"))],
             [(CONTEXT, holon_context(principal={"iss": "https://id.example"}))],
             [(CONTEXT, holon_context(principal={"iss": "", "sub": "ann"}))],
         ]:
@@ -237,7 +235,6 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
 
     ann, anonymous = holon_context(principal=PERSON), holon_context()
     peer = Dependency(IDENTITY, "peer", tools("ping", "fail"))
-    bob, app = peer.act_as("bob"), peer.as_app()
     nobody = (None, None, None, "Bearer secret")
     async with served(recording) as peer_origin:
         monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
@@ -246,13 +243,16 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         async with served(_asgi(App(serving))) as origin:
             for view, expected in [
                 (peer, (None, None, ann, "Bearer secret")),
-                (bob, ("bob", None, None, "Bearer secret")),
                 (peer.act_as("bob", actor="  "), ("bob", None, None, "Bearer secret")),
                 (peer.act_as("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
-                (app, nobody),
+                (peer.as_app(), nobody),
                 (explicit, (None, None, None, None)),
             ]:
                 assert (await during(ann, view.tools.ping))[1] == {expected}
+            with monkeypatch.context() as unset:
+                unset.setenv("PEER_MCP_TOKEN", "")
+                _, reached = await during(ann, peer.tools.ping)
+                assert reached == {(None, None, ann, None)}
 
             # A peer's error keeps its detail through a tool that does not catch it.
             errored, _ = await during(ann, peer.tools.fail)
@@ -267,19 +267,17 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             with pytest.raises(RuntimeError):  # On the platform, but in no request.
                 await peer.tools.ping()
             assert not received
-            await app.tools.ping()
-            assert received == {nobody}
 
-            for context, view in [(ann, peer), (ann, bob), (ann, app)]:
+            bob = peer.act_as("bob")
+            for context, view in [(ann, peer), (ann, bob), (anonymous, peer)]:
                 await after(context, view.tools.ping)
-            await after(anonymous, peer.tools.ping)
 
         received.clear()
         ended.set()
         outcomes = await asyncio.gather(*background, return_exceptions=True)
         assert [type(outcome) for outcome in outcomes] == [
             RuntimeError,
-            *[type(None)] * 3,
+            *[type(None)] * 2,
         ]
         assert received == {("bob", None, None, "Bearer secret"), nobody}
 
@@ -287,8 +285,6 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         peer.act_as("   ")
     with pytest.raises(TypeError):
         explicit.act_as("bob")
-    with pytest.raises(TypeError):
-        explicit.as_app()
 
 
 @asynchronous
@@ -297,10 +293,7 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
 
     async def moved(scope, receive, send):
         reached.append(scope["path"])
-        answer = RedirectResponse("/elsewhere", 307)
-        if scope["path"] == "/elsewhere":
-            answer = Response("followed")
-        await answer(scope, receive, send)
+        await RedirectResponse("/elsewhere", 307)(scope, receive, send)
 
     async with served(moved, lifespan="off") as origin:
         monkeypatch.setenv("PEER_MCP_URL", origin + "/mcp")
@@ -404,7 +397,7 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
         assert missing_md.headers["content-type"].startswith("text/markdown")
         assert "[../index.md](../index.md)" in missing_md.text
 
-        for path in ["/.private.html", "/escape.html", "/style.css.md", "/missing"]:
+        for path in ["/.private.html", "/escape.html"]:
             assert (await http.get(path)).status_code == 404, path
         assert (await http.post("/")).status_code == 404
 

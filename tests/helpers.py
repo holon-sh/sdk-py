@@ -54,16 +54,16 @@ async def served(app, *, lifespan="auto"):
         await task
 
 
-def asgi_binding(app, endpoint=ENDPOINT, **client_kwargs):
+def asgi_binding(app, **client_kwargs):
     return {
-        "endpoint": endpoint,
+        "endpoint": ENDPOINT,
         "http_client": lambda: httpx2.AsyncClient(
             transport=httpx2.ASGITransport(app=app), **client_kwargs
         ),
     }
 
 
-def mcp_request(method, params=None, *, id=1, capabilities=None):
+def mcp_request(method, params=None, *, capabilities=None):
     params = {
         **(params or {}),
         "_meta": {
@@ -81,7 +81,7 @@ def mcp_request(method, params=None, *, id=1, capabilities=None):
     return {
         "json": {
             "jsonrpc": JSONRPC_VERSION,
-            "id": id,
+            "id": 1,
             "method": method,
             "params": params,
         },

@@ -255,10 +255,15 @@ async def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path
     server, read = MCPServer("files"), []
 
     async def save(file: ReceivedFile, ctx: Context) -> str:
-        if not ctx.input_responses:
+        if ctx.request_state != "asked":
             return asking("asked")
         read.append(await file.read())
         return "ok"
+
+    async def gate(ctx, call_next):
+        if ctx.method == "tools/call" and "inputResponses" not in ctx.params:
+            return asking()
+        return await call_next(ctx)
 
     server.add_tool(save)
     [tool] = await server.list_tools()
@@ -266,6 +271,7 @@ async def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path
     files = FileServer(storage, tools=lambda name: declared, max_inline_bytes=16)
     server._lowlevel_server.extensions[EXTENSION] = files.settings()
     server.middleware.insert(0, files)
+    server.middleware.append(gate)
     app = server.streamable_http_app(stateless_http=True, json_response=True)
     app.mount("/mcp/files", storage.app)
 

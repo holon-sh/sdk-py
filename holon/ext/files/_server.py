@@ -31,6 +31,7 @@ from mcp.types import (
     CallToolResult,
     ClientCapabilities,
     EmbeddedResource,
+    InputRequiredResult,
     MissingRequiredClientCapabilityErrorData,
     TextContent,
 )
@@ -358,6 +359,8 @@ class FileServer:
         if record["i"] is not None:
             inner["requestState"] = record["i"]
         result = await self._run(replace(ctx, params=inner), call_next, received)
+        if isinstance(result, InputRequiredResult):
+            result = result.model_dump(by_alias=True, mode="json", exclude_none=True)
         if isinstance(result, dict) and result.get("resultType") == "input_required":
             return {
                 **result,

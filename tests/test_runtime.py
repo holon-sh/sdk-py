@@ -35,7 +35,9 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
     async def read(id: str, timeout: int = 0) -> CallToolResult:
         text = [TextContent(type="text", text=id)]
         if id == "error":
-            return CallToolResult(is_error=True, content=text)
+            return CallToolResult(is_error=True, content=text * 2)
+        if id == "silent":
+            return CallToolResult(is_error=True, content=[])
         totals = {"good": {"total": 5}, "bad": {"total": "bad"}}
         return CallToolResult(content=text, structured_content=totals.get(id))
 
@@ -64,9 +66,12 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         assert sent["_meta"][CLIENT_INFO_META_KEY]["name"] == "checkout"
 
         failed = await orders.call_tool(orders.Tools.read, id="error")
-        with pytest.raises(ToolCallError) as error:
+        with pytest.raises(ToolCallError, match=r"^error\nerror$") as error:
             await orders.tools.read(id="error")
         assert failed.is_error and error.value.result == failed
+        assert (error.value.app, error.value.tool) == ("orders", "read")
+        with pytest.raises(ToolCallError, match=r"orders\.read"):
+            await orders.tools.read(id="silent")
         for value in ["bad", "empty"]:
             with pytest.raises(ValueError):
                 await orders.tools.read(id=value)

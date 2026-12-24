@@ -174,33 +174,38 @@ class ToolCall(dict[str, object]):
 class ToolCallError(ToolError, RuntimeError):
     """Raised by ``tools.<name>`` when a tool fails or needs input.
 
+    A failure's message is its text, when it has some.
+
     Subclasses ``mcp.server.mcpserver.exceptions.ToolError`` so uncaught peer errors inside
     an ``MCPServer`` tool surface their detail to callers instead of a generic failure.
 
     Attributes:
+        app: The app that was called.
+        tool: The tool that was called.
         result: The error or input-required result.
     """
 
     def __init__(
         self, app: str, tool: str, result: CallToolResult | InputRequiredResult
     ) -> None:
+        self.app = app
+        self.tool = tool
         self.result = result
         if isinstance(result, InputRequiredResult):
-            message = "additional input required"
-            detail = " ".join(
+            message = f"{app}.{tool}: additional input required"
+            asked = " ".join(
                 f"{request.params.message} {getattr(request.params, 'url', '')}".strip()
                 for request in (result.input_requests or {}).values()
                 if isinstance(request, ElicitRequest)
             )
+            if asked:
+                message = f"{message}: {asked}"
         else:
-            message = "tool failed"
-            detail = next(
-                (part.text for part in result.content if isinstance(part, TextContent)),
-                "",
+            text = "\n".join(
+                part.text for part in result.content if isinstance(part, TextContent)
             )
-        if detail:
-            message = f"{message}: {detail}"
-        super().__init__(f"{app}.{tool}: {message}")
+            message = text or f"{app}.{tool}: tool failed"
+        super().__init__(message)
 
 
 @dataclass(frozen=True)

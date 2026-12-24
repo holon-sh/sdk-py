@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from operator import attrgetter, methodcaller
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
@@ -174,12 +175,12 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         """Look an item up."""
         return item
 
-    @app.fn.write(idempotent=True)
+    @app.fn.write(destructive=False, idempotent=True)
     def rename(name: str) -> str:
         """Rename."""
         return name
 
-    @app.fn.destructive(confirm=lambda ctx: ask("Clear?"))
+    @app.fn(confirm=lambda ctx: ask("Clear?"))
     def clear(confirmed: Confirmed[None]) -> None:
         """Clear."""
 
@@ -545,7 +546,7 @@ def bad_header(
             lambda fn: fn.write(confirm=lambda ctx, *it: ask("?"))(proven),
             "the function's",
         ),
-        (lambda fn: fn.destructive(giving()), "confirm must be"),
+        (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
         (guarded, "outermost"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
@@ -655,9 +656,8 @@ def declared(declare, name, body):
 async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplog):
     changed, left_behind, released = [], [], asyncio.Event()
     app = offering()
-    destructive = app.fn.destructive(confirm=False)
     reprice = declared(app.fn.write, "reprice", lambda: changed.append("price"))
-    wipe = declared(destructive, "wipe", lambda: changed.append("everything"))
+    wipe = declared(app.fn, "wipe", lambda: changed.append("everything"))
     price_of = declared(app.fn.read, "price_of", list)
     peek = declared(
         app.fn.read, "peek", lambda: [each() for each in (price_of, reprice)]
@@ -675,7 +675,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
             lambda: (first(), function())[1]
         )
 
-    @app.fn.write
+    @app.fn.write(destructive=False)
     @in_thread
     def restock() -> None:
         """Restock."""
@@ -728,17 +728,17 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     async def confirm(ctx):
         reprice()
 
-    @app.fn.destructive(confirm=confirm)
+    @app.fn.write(confirm=confirm)
     def remove(confirmed: Confirmed[None]) -> None:
         """Remove."""
 
-    @app.fn.write(confirm=lambda ctx: ask("Tidy?"))
+    @app.fn.write(destructive=False, confirm=lambda ctx: ask("Tidy?"))
     def tidy(confirmed: Confirmed[None]) -> None:
         """Tidy."""
         wipe()
 
-    retire = declared(destructive, "retire", lambda: remove(Confirmed(None)))
-    price_changed = "is declared read and called reprice, which is declared write"
+    retire = declared(app.fn.write, "retire", lambda: remove(Confirmed(None)))
+    price_changed = "is declared read and called reprice, which may be destructive"
     rows = [
         (peek, f"peek {price_changed}"),
         (hide, f"hide {price_changed}"),
@@ -747,8 +747,11 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
         (wait, f"wait {price_changed}"),
         (remove, f"remove's confirm {price_changed}"),
         (look, f"look {price_changed}"),
-        (browse, "browse is declared read and called restock, which is declared write"),
-        (tidy, "tidy is declared write and called wipe, which is declared destructive"),
+        (browse, "browse is declared read and called restock, which is not read-only"),
+        (
+            tidy,
+            "tidy is declared destructive=False and called wipe, which may be destructive",
+        ),
         (retire, "remove asks its caller first, so it runs only as a tool call"),
     ]
     async with connect(app) as client:
@@ -779,7 +782,7 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
         """Reserve lamps."""
         stock["lamp"] -= quantity
 
-    @app.fn.destructive(confirm=False)
+    @app.fn
     def clear() -> None:
         """Clear the stock."""
         stock.clear()
@@ -797,38 +800,37 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
     harmless = {"clear": {"readOnlyHint": True, "destructiveHint": True}}
     lenient = Dependency(shop, "catalog", tools, annotations=harmless)
 
-    async def order(effect, call):
+    async def order(declare, call):
         async def order() -> None:
             """Order."""
             await call()
 
-        await getattr(offering().fn, effect)(order)()
+        await declare(offering().fn)(order)()
 
+    read, adding = attrgetter("read"), methodcaller("write", destructive=False)
     reading = (
         "order is declared read and called catalog.reserve, which is not read-only"
     )
-    writing = (
-        "order is declared write and called catalog.clear, which may be destructive"
-    )
+    writing = "order is declared destructive=False and called catalog.clear, which may be destructive"
     async with served(_asgi(Served(app.server))) as origin:
         monkeypatch.setenv("CATALOG_MCP_URL", f"{origin}/mcp")
-        for effect, call, refusal in [
-            ("read", lambda: catalog.tools.reserve(quantity=1), reading),
+        for declare, call, refusal in [
+            (read, lambda: catalog.tools.reserve(quantity=1), reading),
             (
-                "read",
+                read,
                 lambda: catalog.as_app().start_task(tools.reserve, None, quantity=1),
                 reading,
             ),
-            ("write", lambda: catalog.call_tool(tools.clear), writing),
+            (adding, lambda: catalog.call_tool(tools.clear), writing),
         ]:
             with pytest.raises(RuntimeError, match=refusal):
-                await order(effect, call)
+                await order(declare, call)
         assert stock == {"lamp": 2}
 
-        await order("write", lambda: catalog.tools.reserve(quantity=1))
-        await order("read", lambda: lenient.tools.reserve(quantity=1))
+        await order(adding, lambda: catalog.tools.reserve(quantity=1))
+        await order(read, lambda: lenient.tools.reserve(quantity=1))
         assert stock == {"lamp": 0}
-        await order("read", lenient.tools.clear)
+        await order(read, lenient.tools.clear)
         assert stock == {}
 
 
@@ -853,7 +855,7 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
 
     def asked_first():
         app = offering()
-        app.fn.destructive(confirm=confirm)(delete)
+        app.fn.write(confirm=confirm)(delete)
         return connect(app, principal=ADA, caller=Caller("mail", "s1"))
 
     async with asked_first() as ada, asked_first() as ada_at_another_app:

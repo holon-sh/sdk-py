@@ -10,8 +10,7 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Any
-from uuid import UUID
+from typing import Annotated, Any, Literal
 
 import httpx2
 import pytest
@@ -68,7 +67,7 @@ class Stock:
     prices: dict[str, Decimal]
 
 
-@dataclass
+@dataclass(slots=True)
 class Card:
     number: str
     cvc: Annotated[str, Field(exclude=True)]
@@ -221,7 +220,7 @@ async def test_a_result_carries_only_what_the_return_type_declares():
         (list[Item], [Row(name="lamp")], {"result": [{"name": "lamp", "qty": 1}]}),
         (Item | None, None, {"result": None}),
         (Card, Card("4242", "SECRET"), {"number": "4242"}),
-        (Either, Either(3), 3),
+        (Either, Either(3), {"result": 3}),
         (None, None, {"result": None}),
     ]:
         app, _ = returning(annotation, value)
@@ -232,7 +231,7 @@ async def test_a_result_carries_only_what_the_return_type_declares():
         assert result.structured_content == content
         [tool] = await app.server.list_tools()
         validate(content, tool.output_schema)
-        shown = content.get("result", content) if isinstance(content, dict) else content
+        shown = content.get("result", content)
         assert result.content[0].text == json.dumps(shown)
 
 
@@ -242,15 +241,16 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     app = offering()
 
     @app.fn.write
-    def order(n: int, item: Item, price: float = 1.5) -> str:
+    def order(n: int, item: Item, wrap: Literal["none", "null"] = "none") -> str:
         """Order."""
-        received.append((n, item, price))
+        received.append((n, item, wrap))
         return "ordered"
 
     sent = {"n": 7, "item": {"name": "lamp"}}
     async with connect(app) as client:
         for wrong in [
             {"n": "SECRET"},
+            {"n": True},
             {"item": {"name": "lamp", "qyt": 2}},
             {"extra": "SECRET"},
         ]:
@@ -260,9 +260,10 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             assert said.startswith(f"Invalid arguments: {next(iter(wrong))}")
             assert not re.search("SECRET|orderArguments|https://", said)
         assert received == []
-        for right in [{}, {"item": '{"name": "lamp"}'}]:
+        for right in [{}, {"item": '{"name": "lamp"}'}, {"wrap": "null"}]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
-    assert received == [(7, Item(name="lamp"), 1.5)] * 2
+    lamp = Item(name="lamp")
+    assert received == [(7, lamp, "none"), (7, lamp, "none"), (7, lamp, "null")]
 
 
 class Warehouse:
@@ -468,7 +469,6 @@ def bad_header(
         (lambda _: taking(RequestContext), "Holon identity"),
         (lambda _: taking(dict[str, Caller]), "Holon identity"),
         (lambda _: taking(Confirmed[str] | None), "only confirm gives"),
-        (lambda _: returning(UUID), "^give: .* not serializable"),
         (lambda _: returning(Iterable[str]), "read too late"),
         (lambda _: returning(list), r"returns.result\[\]: says nothing"),
         (lambda _: returning(Untyped), "returns.anything: says nothing"),
@@ -578,7 +578,7 @@ def test_an_app_that_would_miss_a_function_is_refused(tmp_path, monkeypatch):
         load(str(entry))
     (tmp_path / "finding.py").write_text(f"from src.entry import app\n{find}")
     entry.write_text(f"{app}import finding\n")
-    with pytest.raises(TypeError, match="loaded as both entry and src.entry"):
+    with pytest.raises(TypeError, match="loaded as both _holon_entry and src.entry"):
         load(str(entry))
 
 

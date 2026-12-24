@@ -71,7 +71,7 @@ def load(entry: str) -> App:
     """
     path = Path(entry)
     if path.is_absolute():
-        name = path.stem
+        name = "_holon_entry"
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load {entry}")

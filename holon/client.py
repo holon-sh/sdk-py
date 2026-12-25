@@ -397,7 +397,6 @@ class App(Own[Tools], Generic[Tools]):
         bindings: Mapping[str, Binding] | None = None,
         *,
         annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
-        _override: _Identity | None = None,
     ) -> None: ...
     @overload
     def __init__(
@@ -408,7 +407,6 @@ class App(Own[Tools], Generic[Tools]):
         bindings: Mapping[str, Binding] | None = None,
         *,
         annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
-        _override: _Identity | None = None,
     ) -> None: ...
     def __init__(
         self,
@@ -418,7 +416,6 @@ class App(Own[Tools], Generic[Tools]):
         bindings: Mapping[str, Binding] | None = None,
         *,
         annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
-        _override: _Identity | None = None,
     ) -> None:
         resolved: type[Any] = _DynamicTools if tools is None else tools
         super().__init__(name, resolved)
@@ -426,7 +423,7 @@ class App(Own[Tools], Generic[Tools]):
         self._identity = identity
         self._bindings = bindings
         self._annotations = annotations or {}
-        self._override = _override
+        self._override: _Identity | None = None
 
     def act_as(self, subject: str, *, actor: str | None = None) -> App[Tools]:
         """Return a view of this app calling on behalf of ``subject`` (RFC 8693).
@@ -449,13 +446,11 @@ class App(Own[Tools], Generic[Tools]):
             raise TypeError(
                 "act_as and as_app are only available on environment-bound apps"
             )
-        return App(
-            self._identity,
-            self._name,
-            self.Tools,
-            annotations=self._annotations,
-            _override=override,
+        view = App(
+            self._identity, self._name, self.Tools, annotations=self._annotations
         )
+        view._override = override
+        return view
 
     def using(self, options: CallOptions) -> Tools:
         """Return the tools, called with ``options``."""

@@ -59,7 +59,7 @@ def named(
 
 
 def definition(listed: type[Generated], name: str) -> dict[str, Any] | None:
-    tools = getattr(sys.modules[listed.__module__], "TOOLS", ())
+    tools = sys.modules[listed.__module__].TOOLS
     return next((tool for tool in tools if tool["name"] == name), None)
 
 

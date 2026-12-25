@@ -4,7 +4,7 @@ Connect as someone, and call the app's functions with their own types::
 
     async with connect(app, principal={"subject": "ada"}) as ada:
         assert await ada.call(price_of, item="tea") == {"cents": 450}
-        await ada.confirm("Stop selling tea?").call(remove, item="tea")
+        await ada.confirm("Stop selling tea?", typed="tea").call(remove, item="tea")
         refused = await ada.as_(None).call_tool("price_of", {"item": 1})
 """
 
@@ -45,7 +45,7 @@ from pydantic import TypeAdapter
 from starlette.types import ASGIApp
 
 import holon.context as _holon_context
-from holon.app import App, Confirmed
+from holon.app import App
 from holon.client import App as Peer
 from holon.client import Binding, CallOptions, ToolCallError
 from holon.context import (
@@ -63,7 +63,7 @@ Elicit = Callable[[ElicitRequestParams], Awaitable[ElicitResult]]
 
 P = ParamSpec("P")
 R = TypeVar("R")
-_Ctx = TypeVar("_Ctx", Confirmed[Any], RequestContext, McpContext[Any, Any])
+_Ctx = TypeVar("_Ctx", RequestContext, McpContext[Any, Any])
 
 
 _ENDPOINT = "http://app.test/mcp"
@@ -125,6 +125,7 @@ class Connected:
     _caller: Caller | None = None
     _elicit: Elicit | None = None
     _expected_confirm: str | None = None
+    _typed: str | None = None
 
     def as_(
         self, principal: Who | None, *, caller: Caller | None | EllipsisType = ...
@@ -133,10 +134,10 @@ class Connected:
         next_caller = self._caller if caller is ... else caller
         return dataclasses.replace(self, _principal=principal, _caller=next_caller)
 
-    def confirm(self, expected_question: str) -> Connected:
-        """Return a client view asserting that the next call asks ``expected_question`` and accepting it."""
+    def confirm(self, expected_question: str, *, typed: str | None = None) -> Connected:
+        """Return a client view asserting that the next call asks ``expected_question`` and accepting it, by typing ``typed`` if given."""
         return dataclasses.replace(
-            self, _elicit=None, _expected_confirm=expected_question
+            self, _elicit=None, _expected_confirm=expected_question, _typed=typed
         )
 
     def using(self, *, elicit: Elicit) -> Connected:
@@ -263,6 +264,7 @@ class Connected:
             "request_state": request_state,
         }
         expected, asked = self._expected_confirm, list[str]()
+        typed = self._typed
 
         async def answer(request: ElicitRequestParams) -> ElicitResult:
             if request.message != expected:
@@ -270,7 +272,10 @@ class Connected:
                     f"Expected confirmation prompt {expected!r}, got {request.message!r}."
                 )
             asked.append(request.message)
-            return ElicitResult(action="accept", content={})
+            return ElicitResult(
+                action="accept",
+                content={} if typed is None else {"confirmation": typed},
+            )
 
         elicit = self._elicit if expected is None else answer
         if elicit is not None:

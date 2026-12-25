@@ -89,9 +89,10 @@ class Relay:
             raise MCPError(INVALID_PARAMS, "Not a task", {"reason": "not_a_task"})
         run = f"run-{next(self._ids)}"
         call = asyncio.create_task(self._call(app, name, arguments, **{RUN: run}))
+        # An error or a question in this time is the answer to the start. A result is the task's, if it is an error too.
         await asyncio.wait([call], timeout=0.25)
-        if call.done() and call.result().is_error:
-            return call.result().model_dump(by_alias=True, exclude_none=True)
+        if call.done():
+            call.result()
         self.tasks[run] = {"app": app, "call": call, "cancelled": False}
         return {**self._told(run, "working"), "resultType": "task"}
 

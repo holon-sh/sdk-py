@@ -1108,8 +1108,8 @@ async def start(
         report = await run.result()
 
     Raises:
-        ToolCallError: The function refused at once, or asks its caller something first. Answer what it
-            asks with ``apps.using(elicit=...)``.
+        ToolCallError: The function asks its caller something first. Answer it with
+            ``apps.using(elicit=...)``. What the function itself raises comes from ``result``.
         TaskLimitError: Too many tasks are running.
         NotATask: The function is no longer declared with ``task=True``. It did not run.
     """

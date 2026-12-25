@@ -110,11 +110,12 @@ async def test_a_task_ends_as_cancelled_once_its_function_has_returned(monkeypat
 
 
 @asynchronous
-async def test_a_refusal_is_raised_by_start_or_by_the_task_it_ends(monkeypatch):
+async def test_a_refusal_is_raised_by_the_task_it_ends(monkeypatch):
     app = reports()
     async with behind_holon(monkeypatch, reports=app) as (apps, _):
+        run = await start(apps.reports.export_orders, store="none")
         with pytest.raises(ToolCallError, match="No such store"):
-            await start(apps.reports.export_orders, store="none")
+            await run.result()
         run = await start(apps.reports.export_orders, store="late")
         app.go.set()
         with pytest.raises(ToolCallError, match="The store closed"):

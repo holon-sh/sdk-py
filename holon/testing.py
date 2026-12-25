@@ -280,10 +280,8 @@ class Connected:
         elicit = self._elicit if expected is None else answer
         if elicit is not None:
             options["elicit"] = elicit
-        binding: Binding = {"endpoint": _ENDPOINT, "http_client": self._http}
-        peer = Peer(
-            {"name": "holon-testing", "version": "0"}, "app", None, {"app": binding}
-        )
+        identity = {"name": "holon-testing", "version": "0"}
+        peer = Peer(identity, "app", None, {"app": self.binding})
         result = await peer._complete(name, options, arguments or {})
         ran = isinstance(result, CallToolResult) and not result.is_error
         if ran and expected is not None and not asked:

@@ -37,7 +37,6 @@ class FileRules:
 
     max_size: int | None
     accept: list[list[str]]
-    digest: bool
 
     def accepts(self, mime_type: str, name: str | None) -> bool:
         media = mime_type.split(";")[0].strip().lower()
@@ -69,11 +68,6 @@ def _file_rules(schemas: Sequence[Mapping[str, Any]]) -> FileRules | None:
             for mark in marks
             if isinstance(accept := mark.get("accept"), list)
         ],
-        digest=any(
-            isinstance(required := schema.get("required"), list)
-            and "digest" in required
-            for schema in schemas
-        ),
     )
 
 
@@ -81,15 +75,11 @@ def walk_files(
     schema: Mapping[str, Any],
     value: Any,
     visit: Callable[[Any, list[FileRules]], Any],
-    *,
-    holds: Callable[[Any], bool] | None = None,
 ) -> Any:
     """Copy ``value``, replacing each part ``schema`` marks as a file with what ``visit`` returns.
 
     ``visit`` gets the part and the rules of every way the schema allows it, and returns None to
-    keep it. ``value`` is JSON and skips the union branches it fails, unless it fails all. If its
-    files are not JSON yet, ``holds`` tells which parts hold any: the rest is kept, and no branch is
-    skipped.
+    keep it. ``value`` is JSON and skips the union branches it fails, unless it fails all.
     """
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
     validator: Any = validator_for(schema, default=Draft202012Validator)(schema)
@@ -131,14 +121,9 @@ def walk_files(
             if isinstance(listed := node.get(key), list):
                 every = [each for each in listed if isinstance(each, Mapping)]
                 if every:
-                    fitting = [
-                        each for each in every if holds is None and matches(value, each)
-                    ]
-                    yield fitting or every
+                    yield [each for each in every if matches(value, each)] or every
 
     def walk(ways: list[list[Any]], value: Any) -> Any:
-        if holds is not None and not holds(value):
-            return value
         expanded = [way for nodes in ways for way in expand(value, nodes) if way]
         if not expanded:
             return value

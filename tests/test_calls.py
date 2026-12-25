@@ -65,9 +65,6 @@ async def test_a_prepared_call_travels_as_data_and_the_app_that_receives_it_runs
             await apps.approvals.tools.call(prepared)
         with pytest.raises(TypeError, match="carries its own arguments"):
             await planner.tools.call(prepared, {"week": 13})
-        with pytest.raises(ValueError):
-            unsendable = prepare(own.plan_week, notes=File(b"x"))
-            await apps.approvals.request(calls=[unsendable])
         with pytest.raises(TypeError, match="call the function itself"):
             await own.plan_week(week=12)
     assert len(received) == 2
@@ -94,7 +91,7 @@ def test_only_a_tool_of_a_client_is_prepared():
 
 
 @asynchronous
-async def test_a_list_reads_every_page_a_file_call_up_to_its_tool_and_none_forever():
+async def test_a_list_reads_every_page_and_a_file_call_reads_none():
     calls, table = [], {"file": {"type": "object", "x-mcp-file": {}}}
 
     def page(name, properties, **more):
@@ -110,9 +107,6 @@ async def test_a_list_reads_every_page_a_file_call_up_to_its_tool_and_none_forev
 
     async def looping(cursor):
         return page("health", {}, nextCursor="again")
-
-    async def looping_after(cursor):
-        return page("save", table, nextCursor="again")
 
     listing, stalled = paged, False
 
@@ -143,9 +137,6 @@ async def test_a_list_reads_every_page_a_file_call_up_to_its_tool_and_none_forev
         listing = looping
         with pytest.raises(RuntimeError, match="repeated cursor 'again'"):
             await apps.files.tools.list()
-        with pytest.raises(RuntimeError, match="repeated cursor 'again'"):
-            await apps.files.tools.call(*save)
-        listing = looping_after
         await apps.files.tools.call(*save)
         stalled, hurried = True, apps.using(timeout=0.05).files
         for waiting in (

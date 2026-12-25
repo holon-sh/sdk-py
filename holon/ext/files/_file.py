@@ -149,11 +149,15 @@ def _received(value: Any, info: core_schema.ValidationInfo) -> File:
     raise ValueError("not a file")
 
 
-def _sent(file: File, info: core_schema.SerializationInfo) -> dict[str, Any]:
+def noted(file: File, files: dict[str, File] | None) -> dict[str, Any]:
     entry = described(file, uuid4().hex)
-    if info.context is not None:
-        info.context[entry["id"]] = file
+    if files is not None:
+        files[entry["id"]] = file
     return entry
+
+
+def _sent(file: File, info: core_schema.SerializationInfo) -> dict[str, Any]:
+    return noted(file, info.context)
 
 
 class _Rule:

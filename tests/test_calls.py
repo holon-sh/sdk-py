@@ -94,8 +94,8 @@ def test_only_a_tool_of_a_client_is_prepared():
 
 
 @asynchronous
-async def test_every_page_of_the_tools_is_read_and_none_forever():
-    calls = []
+async def test_a_list_reads_every_page_a_file_call_up_to_its_tool_and_none_forever():
+    calls, table = [], {"file": {"type": "object", "x-mcp-file": {}}}
 
     def page(name, properties, **more):
         schema = {"type": "object", "properties": properties}
@@ -106,10 +106,13 @@ async def test_every_page_of_the_tools_is_read_and_none_forever():
     async def paged(cursor):
         if cursor is None:
             return page("health", {}, nextCursor="")
-        return page("save", {"file": {"type": "object", "x-mcp-file": {}}})
+        return page("save", table)
 
     async def looping(cursor):
         return page("health", {}, nextCursor="again")
+
+    async def looping_after(cursor):
+        return page("save", table, nextCursor="again")
 
     listing, stalled = paged, False
 
@@ -142,6 +145,8 @@ async def test_every_page_of_the_tools_is_read_and_none_forever():
             await apps.files.tools.list()
         with pytest.raises(RuntimeError, match="repeated cursor 'again'"):
             await apps.files.tools.call(*save)
+        listing = looping_after
+        await apps.files.tools.call(*save)
         stalled, hurried = True, apps.using(timeout=0.05).files
         for waiting in (
             hurried.tools.list(),
@@ -152,8 +157,7 @@ async def test_every_page_of_the_tools_is_read_and_none_forever():
             with pytest.raises(RequestTimeoutError):
                 await waiting
 
-    [sent] = calls
-    assert sent["file"]["name"] == "a.txt"
+    assert [sent["file"]["name"] for sent in calls] == ["a.txt", "a.txt"]
 
 
 @asynchronous

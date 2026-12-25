@@ -22,12 +22,14 @@ from jsonschema import validate
 from mcp import Client
 from mcp.server.apps import APP_MIME_TYPE
 from mcp.server.mcpserver import Context as McpContext
-from mcp.server.mcpserver import Elicit, Resolve
+from mcp.server.mcpserver import Resolve
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     MISSING_REQUIRED_CLIENT_CAPABILITY,
+    ElicitationCapability,
     ElicitResult,
     InputRequiredResult,
+    UrlElicitationCapability,
 )
 from pydantic import (
     AwareDatetime,
@@ -992,16 +994,11 @@ async def test_a_client_is_asked_once_or_told_that_it_cannot_be():
     app = offering()
     app.fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(kept)
 
-    @app.fn
-    def sized(size: Annotated[Item, Resolve(lambda: Elicit("Which?", Item))]) -> str:
-        """Order one."""
-        return size.name
-
     @app.fn(confirm=lambda ctx: None)
     def relayed() -> None:
         """Call an app that needs more of its caller."""
-        needs = {"requiredCapabilities": {"elicitation": {"url": {}}}}
-        raise MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, "Connect it.", needs)
+        needs = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+        raise MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, "Declare it.", needs)
 
     async with Client(app.server, mode="legacy", elicitation_callback=answer) as client:
         result = await client.call_tool("kept", {"it": "a"})
@@ -1015,16 +1012,37 @@ async def test_a_client_is_asked_once_or_told_that_it_cannot_be():
         result = await client.call_tool("kept", {"it": "a"})
     assert result.is_error
     assert "cannot carry the question" in result.content[0].text
-    for mode in ("legacy", "auto"):
-        async with Client(app.server, mode=mode) as client:
+    url = ElicitationCapability(url=UrlElicitationCapability())
+    for unable in (
+        Client(app.server, mode="legacy"),
+        Client(app.server),
+        Client(app.server, elicitation_callback=answer, elicitation_capabilities=url),
+    ):
+        async with unable as client:
             result = await client.call_tool("kept", {"it": "a"})
             assert (result.is_error, result.content[0].text) == (
                 True,
                 "kept asks its caller to confirm first, which this client cannot do.",
             )
-            for name in ("sized", "relayed"):
-                with pytest.raises(MCPError):
-                    await client.call_tool(name)
+            with pytest.raises(MCPError, match="Declare it."):
+                await client.call_tool("relayed")
+    bare = ElicitationCapability()
+    async with (
+        Client(
+            app.server, elicitation_callback=answer, elicitation_capabilities=bare
+        ) as able,
+        Client(app.server) as client,
+    ):
+        asked = await able.session.call_tool(
+            "kept", {"it": "a"}, allow_input_required=True
+        )
+        result = await client.call_tool(
+            "kept",
+            {"it": "a"},
+            input_responses={"confirm:kept": YES},
+            request_state=asked.request_state,
+        )
+    assert result.content[0].text == "a"
 
 
 @asynchronous

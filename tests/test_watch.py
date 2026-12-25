@@ -142,6 +142,11 @@ async def test_a_watch_sends_the_same_arguments_each_time(monkeypatch):
             await app.changed()
             await anext(watching)
             await watching.aclose()
+        # A file over the app's limit is refused before it is opened.
+        source = Once()
+        with pytest.raises(ToolError, match="over 9 bytes"):
+            await anext(watch(apps.names.matching, file=File(source, size=10), **names))
+        assert not source.opened
     assert app.read == [(b"abc", "u", "f", "c")] * 4
 
 

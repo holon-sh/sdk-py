@@ -30,19 +30,24 @@ from holon.ext.files._wire import EXTENSION, b64url, declared
 FILES = advertise(EXTENSION)
 
 
-async def repeatable(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the arguments with the bytes of their files, whose sources may give them only once."""
-    files: list[File] = []
+class _Kept(File):
+    """A file that keeps its bytes from the first time it is read."""
 
-    def held(file: File) -> File:
-        files.append(copy.copy(file))
-        return files[-1]
+    def __init__(self, file: File) -> None:
+        vars(self).update(vars(file))
+        self._file = file
+        self._raw: bytes | None = None
 
-    memo: dict[Any, Any] = {File: held}
-    copied = copy.deepcopy(dict(arguments), memo)
-    for file in files:
-        file._source = await file.read()
-    return copied
+    async def read(self) -> bytes:
+        if self._raw is None:
+            self._raw = await self._file.read()
+        return self._raw
+
+
+def repeatable(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of the arguments to send more than once, though a file's source may give its bytes once."""
+    memo: dict[Any, Any] = {File: _Kept}
+    return copy.deepcopy(dict(arguments), memo)
 
 
 class Written:

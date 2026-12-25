@@ -1132,15 +1132,12 @@ def watch(
     """
     remote = _Remote.of("watch", function, *args, **arguments)
     remote.needs(remote.peer.marks(remote.name).get("effect") == "read", "app.fn.read")
-    sent: dict[str, Any] | None = None
-
-    async def read() -> CallToolResult:
-        nonlocal sent
-        if sent is None:
-            sent = await repeatable(remote.arguments)
-        return await remote.peer.call_tool(remote.name, sent)
-
-    return watching(read, remote.peer.changes, remote.decode)
+    sent = repeatable(remote.arguments)
+    return watching(
+        lambda: remote.peer.call_tool(remote.name, sent),
+        remote.peer.changes,
+        remote.decode,
+    )
 
 
 async def subscribe(

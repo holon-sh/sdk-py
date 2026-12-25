@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 from collections.abc import Mapping
+from dataclasses import fields, is_dataclass
 from typing import Any
 from urllib.parse import unquote
 
@@ -19,6 +20,7 @@ from mcp.types import (
     DiscoverResult,
     EmbeddedResource,
 )
+from pydantic import BaseModel
 
 from holon.ext.files._file import File, described
 from holon.ext.files._wire import EXTENSION, FileRules, b64url, declared, walk_files
@@ -70,7 +72,8 @@ class Transfers:
         )
         if holds_file(replaced):
             raise ValueError(
-                f"{self.label}: a File was passed where the tool takes no file"
+                f"{self.label}: a File was passed where the tool takes no file, or in "
+                "a model or dataclass instead of a dict"
             )
         for file, entry, alternatives in sent:
             fitting = [
@@ -109,6 +112,10 @@ class Transfers:
 
 
 def holds_file(value: Any) -> bool:
+    if isinstance(value, BaseModel):
+        value = dict(BaseModel.__iter__(value))
+    elif is_dataclass(value) and not isinstance(value, type):
+        value = [getattr(value, each.name) for each in fields(value)]
     if isinstance(value, dict):
         value = list(value.values())
     return isinstance(value, File) or (

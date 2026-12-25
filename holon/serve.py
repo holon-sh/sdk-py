@@ -102,6 +102,9 @@ async def serve(app: App) -> None:
     The MCP endpoint is at ``/mcp`` and ``/mcp/<app>``, and the frontend's files are everywhere else. With
     ``OTEL_EXPORTER_OTLP_ENDPOINT`` set (and ``OTEL_SDK_DISABLED`` not ``true``), the MCP SDK's spans for
     each request and each call to a dependency are exported there, the last of them as the server stops.
+
+    On SIGTERM the server stops listening and ends subscriptions. Other requests in flight have 50 seconds
+    to finish before they are cancelled.
     """
     provider: TracerProvider | None = None
     disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
@@ -118,7 +121,8 @@ async def serve(app: App) -> None:
         access_log=False,
         proxy_headers=False,
         ws="none",
-        timeout_graceful_shutdown=1,
+        # What Holon leaves a pod after SIGTERM, 55 of its 60 seconds, less the time to exit.
+        timeout_graceful_shutdown=50,
     )
 
     class Server(uvicorn.Server):

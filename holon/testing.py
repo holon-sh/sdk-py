@@ -273,11 +273,12 @@ class Connected:
             round_trip=True,
             warnings=False,
         )
-        arguments = send()
+        arguments = _holding(files, send())
         with suppress(Exception):
-            model.model_validate(explicit := send(exclude_unset=True), context=files)
+            explicit = _holding(files, send(exclude_unset=True))
+            model.model_validate(explicit)
             arguments = explicit
-        result = await self.tools.call(tool.name, _holding(files, arguments))
+        result = await self.tools.call(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
         received = result.structured_content

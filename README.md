@@ -63,7 +63,7 @@ await apps.huggingface.hub_repo_details()
 # error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
 
 await apps.huggingface.hub_search(query="llama")
-# error: "_HuggingfaceClient" has no attribute "hub_search"  [attr-defined]
+# error: "huggingface" has no attribute "hub_search"  [attr-defined]
 ```
 
 ### Calling a tool by name

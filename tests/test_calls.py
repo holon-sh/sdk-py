@@ -5,7 +5,8 @@ from generated import generated, index
 from helpers import asgi_binding, asynchronous
 from mcp import RequestTimeoutError
 from mcp.server.lowlevel import Server
-from pydantic import BaseModel
+from pydantic import RootModel
+from pydantic.dataclasses import dataclass
 
 from holon.client import (
     App,
@@ -24,8 +25,14 @@ IDENTITY = {"name": "planner", "version": "1"}
 FILES = "io.modelcontextprotocol/files"
 
 
-class Memo(BaseModel):
-    scan: File
+class Scans(RootModel[list[File]]):
+    def __iter__(self):
+        return iter(self.root)
+
+
+@dataclass(slots=True)
+class Memo:
+    scans: Scans
 
 
 def answering(middleware):
@@ -72,11 +79,12 @@ async def test_a_prepared_call_travels_as_data_and_the_app_that_receives_it_runs
             await apps.approvals.tools.call(prepared)
         with pytest.raises(TypeError, match="carries its own arguments"):
             await planner.tools.call(prepared, {"week": 13})
-        for held in (File(b"x"), {"all": [wire, (File(b"x"),)]}, Memo(scan=File(b"x"))):
+        file = File(b"x")
+        for held in (file, {"all": [wire, (file,)]}, Memo(Scans([file]))):
             with pytest.raises(TypeError, match="plan.week: notes holds a File"):
                 prepare(own.plan_week, file=wire, notes=held)
         with pytest.raises(ValueError, match="takes no file"):
-            await apps.approvals.request(calls=[File(b"x")])
+            await apps.approvals.request(calls=[file])
         with pytest.raises(TypeError, match="call the function itself"):
             await own.plan_week(week=12)
     assert len(received) == 2

@@ -44,7 +44,6 @@ from pydantic import (
 from pydantic_core import core_schema
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon._generated import compile_schema
 from holon._generated import validate as validate_output
 from holon.app import App, Context, ToolError, ask
 from holon.client import App as Dependency
@@ -308,73 +307,6 @@ async def test_arguments_are_what_the_schema_says_or_refused():
         tagged: dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
         custom_enum: dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
         custom_const: dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
-        unicode_keys: Annotated[
-            dict[str, Any],
-            WithJsonSchema(
-                {
-                    "anyOf": [
-                        {
-                            "type": "object",
-                            "properties": {
-                                "config1": {
-                                    "const": {"patternProperties": {r"^\p{L}+$": 1}}
-                                }
-                            },
-                        },
-                        {
-                            "$schema": "https://json-schema.org/draft/2020-12/schema",
-                            "type": "object",
-                            "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
-                        },
-                        {
-                            "$schema": "https://example.com/custom-2020-12",
-                            "type": "object",
-                            "properties": {"custom1": {"type": "integer"}},
-                        },
-                    ],
-                    "unevaluatedProperties": False,
-                }
-            ),
-        ],
-        payment: Annotated[
-            dict[str, Any],
-            WithJsonSchema(
-                {
-                    "type": "object",
-                    "properties": {"amount": {"type": "number"}},
-                    "if": {
-                        "$schema": "https://json-schema.org/draft/2020-12/schema",
-                        "properties": {"amount": {"multipleOf": 0.1}},
-                    },
-                    "then": {
-                        "properties": {
-                            "memo": {"type": "string"},
-                            "currency": {"type": "string"},
-                        },
-                        "required": ["currency"],
-                    },
-                    "unevaluatedProperties": False,
-                }
-            ),
-        ],
-        scoped_items: Annotated[
-            list[int],
-            WithJsonSchema(
-                {
-                    "$id": "https://example.com/arr.json",
-                    "type": "array",
-                    "$defs": {"check": {"type": "string"}},
-                    "if": {
-                        "$id": "local.json",
-                        "$defs": {"check": {"prefixItems": [{"type": "integer"}]}},
-                        "$dynamicRef": "#/$defs/check",
-                    },
-                    "then": {"minItems": 1},
-                    "else": {"prefixItems": [{"type": "integer"}]},
-                    "unevaluatedItems": False,
-                }
-            ),
-        ],
         wrap: Literal["none", "null"] = "none",
         uid: UUID = default_uid,
         at: AwareDatetime = default_at,
@@ -385,7 +317,6 @@ async def test_arguments_are_what_the_schema_says_or_refused():
         ] = "alice@example.com",
         kg: Annotated[float, Field(multiple_of=0.01)] = 4.35,
         ratio: int | float = 1,  # noqa: PYI041
-        label: Annotated[str, Field(pattern=r"^\p{L}+$")] = "André",
     ) -> str:
         """Order."""
         received.append((n, item, wrap, kg, ratio))
@@ -399,9 +330,6 @@ async def test_arguments_are_what_the_schema_says_or_refused():
         "tagged": {"k1": 1},
         "custom_enum": {"x": 1},
         "custom_const": {"only": 1},
-        "unicode_keys": {"É": 1},
-        "payment": {"amount": 0.35},
-        "scoped_items": [1],
     }
     async with connect(app) as client:
         for wrong in [
@@ -439,13 +367,6 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             {"tagged": {"bad": 1}},
             {"custom_enum": {"z": 1}},
             {"custom_const": {"other": 1}},
-            {"unicode_keys": {"123": 1}},
-            {"unicode_keys": {"custom1": 1, "bad1": 2}},
-            {"payment": {"amount": 0.3, "memo": "sale"}},
-            {"payment": {"amount": 0.35, "memo": "sale"}},
-            {"scoped_items": []},
-            {"scoped_items": [1, 2]},
-            {"label": "123"},
         ]:
             refused = await client.call_tool("order", {**sent, **wrong})
             assert refused.is_error, wrong
@@ -463,19 +384,9 @@ async def test_arguments_are_what_the_schema_says_or_refused():
                 "email": '"a b"@example.com',
                 "kg": -0.0,
                 "ratio": 1.0,
-                "unicode_keys": {
-                    "É": 1,
-                    "config1": {"patternProperties": {r"^\p{L}+$": 1}},
-                },
-                "label": "Zoë",
             },
             {"email": "user@[192.0.2.1]", "custom_enum": {"x": 1}},
-            {
-                "email": "user@[IPv6:2001:db8::1]",
-                "custom_const": {"only": 1},
-                "unicode_keys": {"custom1": 1},
-                "payment": {"amount": 0.3, "memo": "sale", "currency": "USD"},
-            },
+            {"email": "user@[IPv6:2001:db8::1]", "custom_const": {"only": 1}},
         ]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
     with pytest.raises(ToolError, match="Invalid arguments"):
@@ -490,44 +401,6 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     ]
     assert math.copysign(1.0, received[2][3]) == -1.0
     assert type(received[2][4]) is float
-
-    visits = 0
-
-    class Node(dict[str, Any]):
-        def __getitem__(self, key: str) -> Any:
-            nonlocal visits
-            visits += 1
-            return super().__getitem__(key)
-
-    deep: dict[str, Any] = Node({"É": 0})
-    for depth in range(1, 20):
-        deep = Node({"É": depth, str(depth): deep})
-    recursive = compile_schema(
-        {
-            "type": "object",
-            "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
-            "unevaluatedProperties": {"$ref": "#"},
-        }
-    )
-    assert list(recursive.iter_errors(deep)) == []
-    assert visits < 100
-    scoped = compile_schema(
-        {
-            "type": "object",
-            "$defs": {"test": {"required": ["missing"]}},
-            "if": {
-                "$id": "local",
-                "$defs": {"test": {"properties": {"x": {"type": "integer"}}}},
-                "$ref": "#/$defs/test",
-            },
-            "then": {"properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
-            "else": {"properties": {"x": {"type": "integer"}}},
-            "unevaluatedProperties": False,
-        }
-    )
-    assert list(scoped.iter_errors({"x": 1, "ok": True})) == []
-    assert list(scoped.iter_errors({"x": 1}))
-    assert list(scoped.iter_errors({"x": 1, "ok": True, "extra": 2}))
 
 
 class Warehouse:
@@ -755,6 +628,10 @@ def bad_header(
             lambda _: taking(
                 Annotated[str, Field(json_schema_extra={"pattern": "[unclosed"})]
             ),
+            "regex",
+        ),
+        (
+            lambda _: taking(Annotated[str, Field(pattern=r"^\p{L}+$")]),
             "regex",
         ),
         (

@@ -52,6 +52,7 @@ import functools
 import inspect
 import json
 import os
+import re
 import sys
 import typing
 from collections.abc import (
@@ -85,8 +86,8 @@ from uuid import uuid4
 
 import anyio.to_thread
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError, best_match
 from jsonschema.exceptions import ValidationError as JsonSchemaError
-from jsonschema.exceptions import best_match
 from jsonschema.protocols import Validator
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
 from mcp.server.apps import Apps
@@ -128,7 +129,7 @@ from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonRef, JsonSchemaValue
 from pydantic_core import InitErrorDetails, PydanticCustomError, core_schema
 
-from holon._generated import compile_schema, find_additional_properties
+from holon._generated import compile_schema
 from holon.context import (
     Caller,
     Principal,
@@ -578,7 +579,13 @@ def _schema_errors(error: JsonSchemaError) -> list[InitErrorDetails]:
         error.instance, Mapping
     ):
         schema = error.schema if isinstance(error.schema, Mapping) else {}
-        if extras := find_additional_properties(error.instance, schema):
+        allowed = schema.get("properties", ())
+        patterns = schema.get("patternProperties", ())
+        if extras := [
+            key
+            for key in error.instance
+            if key not in allowed and not any(re.search(p, key) for p in patterns)
+        ]:
             return [
                 _error((*path, key), "Extra inputs are not permitted") for key in extras
             ]
@@ -734,10 +741,16 @@ def _build(
             del arguments[_CONFIRMED]
             return unconfirmed(**arguments)
 
+    def _compile(target: dict[str, Any]) -> Validator:
+        try:
+            return compile_schema(target, draft=Draft202012Validator)
+        except SchemaError as exc:
+            raise TypeError(f"invalid JSON Schema: {exc.message}") from exc
+
     if wire:
         _stated(schema, "arguments")
     schema.pop("title")
-    input_validator = compile_schema(schema, draft=Draft202012Validator)
+    input_validator = _compile(schema)
 
     shape: Any = hints["return"]
     returns: TypeAdapter[Any] = TypeAdapter(shape)
@@ -748,7 +761,7 @@ def _build(
         result = returns.json_schema(mode="serialization", schema_generator=_Schema)
         result.pop("title")
     _stated(result, "returns")
-    output_validator = compile_schema(result, draft=Draft202012Validator)
+    output_validator = _compile(result)
 
     ours: dict[str, Any] = {"sh.holon/fn": {"effect": effect, "confirm": bool(confirm)}}
     if ours.keys() & (own := meta or {}).keys():

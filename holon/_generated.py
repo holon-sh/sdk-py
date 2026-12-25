@@ -7,7 +7,7 @@ import math
 import re
 import sys
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping
-from datetime import date
+from datetime import datetime, time
 from fractions import Fraction
 from functools import cache
 from types import coroutine
@@ -76,26 +76,23 @@ def definition(listed: type[Generated], name: str) -> dict[str, Any] | None:
     return next((tool for tool in definitions(listed) if tool["name"] == name), None)
 
 
-_RE_TIME = re.compile(
-    r"^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$",
-    re.ASCII,
-)
-_RE_DATETIME = re.compile(r"^(\d{4}-\d{2}-\d{2})[Tt](.+)$", re.ASCII)
+# RFC 3339 section 5.6 full-time/date-time (fromisoformat allows missing seconds/offset and +00:60).
+_RFC3339_TIME = r"\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+_RE_TIME = re.compile(f"^{_RFC3339_TIME}$", re.ASCII)
+_RE_DATETIME = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}[Tt]{_RFC3339_TIME}$", re.ASCII)
+# RFC 4122 / 9562 canonical hyphenated 36-char UUID.
 _RE_UUID = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
     re.ASCII,
 )
+# RFC 5321 section 4.1.2 dot-string or quoted-string local part and domain label.
 _RE_EMAIL_LOCAL = re.compile(
-    r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$",
-    re.ASCII,
-)
-_RE_EMAIL_QUOTED = re.compile(
-    r'^"(?:[\x20\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*"$',
+    r"^(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+    r'|"(?:[\x20\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*")$',
     re.ASCII,
 )
 _RE_DOMAIN_LABEL = re.compile(
-    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$",
-    re.ASCII,
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$", re.ASCII
 )
 
 
@@ -118,78 +115,44 @@ def _compile_pattern(pattern: str) -> Callable[[str], bool]:
 
 
 def _is_regex(value: object) -> bool:
-    if not isinstance(value, str):
-        return True
-    try:
-        _compile_pattern(value)
-    except (re.error, PydanticSchemaError):
-        return False
-    return True
+    return not isinstance(value, str) or callable(_compile_pattern(value))
 
 
 def _is_time(value: object) -> bool:
-    if not isinstance(value, str):
-        return True
-    match = _RE_TIME.fullmatch(value)
-    if match is None:
-        return False
-    hour, minute, second, off_h, off_m = match.groups()
-    return (
-        int(hour) <= 23
-        and int(minute) <= 59
-        and int(second) <= 59
-        and (off_h is None or (int(off_h) <= 23 and int(off_m) <= 59))
+    return not isinstance(value, str) or (
+        _RE_TIME.fullmatch(value) is not None
+        and time.fromisoformat(value.upper()) is not None
     )
 
 
 def _is_datetime(value: object) -> bool:
-    if not isinstance(value, str):
-        return True
-    match = _RE_DATETIME.fullmatch(value)
-    if match is None:
-        return False
-    day, clock = match.groups()
-    try:
-        date.fromisoformat(day)
-    except ValueError:
-        return False
-    return _is_time(clock)
+    return not isinstance(value, str) or (
+        _RE_DATETIME.fullmatch(value) is not None
+        and datetime.fromisoformat(value.upper()) is not None
+    )
 
 
 def _is_uuid(value: object) -> bool:
     return not isinstance(value, str) or _RE_UUID.fullmatch(value) is not None
 
 
-def _is_address_literal(domain: str) -> bool:
-    if not (domain.startswith("[") and domain.endswith("]")):
-        return False
-    inner = domain[1:-1]
-    try:
-        if inner[:5].lower() == "ipv6:":
-            if ipaddress.IPv6Address(inner[5:]).scope_id is not None:
-                return False
-        else:
-            ipaddress.IPv4Address(inner)
-    except ValueError:
-        return False
-    return True
-
-
 def _is_email(value: object) -> bool:
     if not isinstance(value, str):
         return True
-    if len(value) > 254 or "@" not in value:
-        return False
-    local, _, domain = value.rpartition("@")
-    if not (1 <= len(local) <= 64) or not (1 <= len(domain) <= 253):
-        return False
+    local, sep, domain = value.rpartition("@")
     if (
-        _RE_EMAIL_LOCAL.fullmatch(local) is None
-        and _RE_EMAIL_QUOTED.fullmatch(local) is None
+        not sep
+        or len(value) > 254
+        or not (1 <= len(local) <= 64)
+        or not (1 <= len(domain) <= 253)
+        or _RE_EMAIL_LOCAL.fullmatch(local) is None
     ):
         return False
-    if _is_address_literal(domain):
-        return True
+    if domain.startswith("[") and domain.endswith("]"):
+        inner = domain[1:-1]
+        if inner[:5].lower() == "ipv6:":
+            return ipaddress.IPv6Address(inner[5:]).scope_id is None
+        return bool(ipaddress.IPv4Address(inner))
     return all(
         _RE_DOMAIN_LABEL.fullmatch(label) is not None for label in domain.split(".")
     )
@@ -199,11 +162,11 @@ def _is_email(value: object) -> bool:
 def _format_checker(stock: type[Validator]) -> FormatChecker:
     checker = FormatChecker(stock.FORMAT_CHECKER.checkers)
     if stock is not Draft3Validator:
-        checker.checks("time")(_is_time)
-    checker.checks("date-time")(_is_datetime)
+        checker.checks("time", raises=ValueError)(_is_time)
+    checker.checks("date-time", raises=ValueError)(_is_datetime)
     checker.checks("uuid")(_is_uuid)
-    checker.checks("email")(_is_email)
-    checker.checks("regex")(_is_regex)
+    checker.checks("email", raises=ValueError)(_is_email)
+    checker.checks("regex", raises=(re.error, PydanticSchemaError))(_is_regex)
     return checker
 
 
@@ -220,8 +183,6 @@ def find_additional_properties(
 
 
 class _DescendingValidator(Validator, Protocol):
-    _resolver: Any
-
     def descend(
         self,
         instance: Any,
@@ -229,8 +190,6 @@ class _DescendingValidator(Validator, Protocol):
         path: Any = None,
         schema_path: Any = None,
     ) -> Iterator[ValidationError]: ...
-
-    def evolve(self, **kwargs: Any) -> _DescendingValidator: ...
 
 
 def _pattern(
@@ -276,74 +235,80 @@ def _additional_properties(
         yield ValidationError(f"Additional properties are not allowed ({joined})")
 
 
-def _evaluated_property_keys(
-    validator: _DescendingValidator,
-    instance: Mapping[str, Any],
-    schema: Any,
-) -> set[str]:
-    if not isinstance(schema, Mapping):
+def _is_python_regex(pattern: str) -> bool:
+    try:
+        re.compile(pattern)
+    except re.error:
+        return False
+    return True
+
+
+def _has_non_python_pattern_props(node: Any) -> bool:
+    if isinstance(node, list):
+        return any(_has_non_python_pattern_props(item) for item in node)
+    if not isinstance(node, Mapping):
+        return False
+    pp = node.get("patternProperties")
+    return (
+        isinstance(pp, Mapping) and any(not _is_python_regex(pat) for pat in pp)
+    ) or any(_has_non_python_pattern_props(value) for value in node.values())
+
+
+def _object_keys(value: Any) -> set[str]:
+    if isinstance(value, list):
+        return {k for item in value for k in _object_keys(item)}
+    if not isinstance(value, Mapping):
         return set()
-    evaluated: set[str] = set()
-    for ref_key in ("$ref", "$dynamicRef"):
-        if (ref := schema.get(ref_key)) is not None:
-            resolved = validator._resolver.lookup(ref)
-            evaluated |= _evaluated_property_keys(
-                validator.evolve(schema=resolved.contents, _resolver=resolved.resolver),
-                instance,
-                resolved.contents,
-            )
-    if isinstance(props := schema.get("properties"), Mapping):
-        evaluated |= props.keys() & instance.keys()
-    for key in ("additionalProperties", "unevaluatedProperties"):
-        if (sub := schema.get(key)) is not None:
-            evaluated |= {
-                k
-                for k, v in instance.items()
-                if next(validator.descend(v, sub), None) is None
-            }
-    if isinstance(pat_props := schema.get("patternProperties"), Mapping):
-        patterns = [_compile_pattern(p) for p in pat_props]
-        evaluated |= {k for k in instance if any(match(k) for match in patterns)}
-    if isinstance(dep := schema.get("dependentSchemas"), Mapping):
-        for k, sub in dep.items():
-            if k in instance:
-                evaluated |= _evaluated_property_keys(validator, instance, sub)
-    for key in ("allOf", "oneOf", "anyOf"):
-        for sub in schema.get(key, ()):
-            if next(validator.descend(instance, sub), None) is None:
-                evaluated |= _evaluated_property_keys(validator, instance, sub)
-    if (cond := schema.get("if")) is not None:
-        if validator.evolve(schema=cond).is_valid(instance):
-            evaluated |= _evaluated_property_keys(validator, instance, cond)
-            if (then_s := schema.get("then")) is not None:
-                evaluated |= _evaluated_property_keys(validator, instance, then_s)
-        elif (else_s := schema.get("else")) is not None:
-            evaluated |= _evaluated_property_keys(validator, instance, else_s)
-    return evaluated
+    return {k for k in value if isinstance(k, str)} | {
+        k for v in value.values() for k in _object_keys(v)
+    }
 
 
-def _unevaluated_properties(
-    validator: _DescendingValidator,
-    unevaluated: Any,
-    instance: Any,
-    schema: Mapping[str, Any],
-) -> Iterator[ValidationError]:
-    if not validator.is_type(instance, "object"):
-        return
-    evaluated = _evaluated_property_keys(validator, instance, schema)
-    bad = [
-        key
-        for key in instance
-        if key not in evaluated
-        and next(
-            validator.descend(instance[key], unevaluated, path=key, schema_path=key),
-            None,
-        )
-        is not None
-    ]
-    if bad:
-        joined = ", ".join(repr(each) for each in sorted(bad))
-        yield ValidationError(f"Unevaluated properties are not allowed ({joined})")
+def _rewrite_pattern_props(node: Any, keys: set[str]) -> Any:
+    if isinstance(node, list):
+        return [_rewrite_pattern_props(item, keys) for item in node]
+    if not isinstance(node, Mapping):
+        return node
+    out = {k: _rewrite_pattern_props(v, keys) for k, v in node.items()}
+    if isinstance(pp := out.get("patternProperties"), Mapping):
+        rewritten: dict[str, Any] = {}
+        for i, (pat, sub) in enumerate(pp.items()):
+            if _is_python_regex(pat):
+                rewritten[pat] = sub
+            else:
+                matched = [re.escape(k) for k in keys if _compile_pattern(pat)(k)]
+                expr = rf"\A(?:{'|'.join(matched)})\Z" if matched else "(?!)"
+                rewritten[f"(?#{i}){expr}"] = sub
+        out["patternProperties"] = rewritten
+    return out
+
+
+def _unevaluated_with_unicode(
+    root: dict[str, Any], exact: type[Validator], formats: FormatChecker
+) -> Any:
+    stock = Draft202012Validator.VALIDATORS["unevaluatedProperties"]
+
+    def check(
+        validator: Validator,
+        unevaluated: Any,
+        instance: Any,
+        schema: Mapping[str, Any],
+    ) -> Iterator[ValidationError]:
+        try:
+            yield from stock(validator, unevaluated, instance, schema)
+        except re.error:
+            if not validator.is_type(instance, "object"):
+                return
+            keys = _object_keys(instance)
+            rewritten = _rewrite_pattern_props(schema, keys)
+            rebuilt = exact(
+                _rewrite_pattern_props(root, keys),
+                registry=Registry(),
+                format_checker=formats,
+            ).evolve(schema=rewritten)
+            yield from stock(rebuilt, unevaluated, instance, rewritten)
+
+    return check
 
 
 def _multiple_of(
@@ -364,9 +329,6 @@ def _exact_validator(stock: type[Validator]) -> type[Validator]:
         Draft202012Validator.VALIDATORS["pattern"]: _pattern,
         Draft202012Validator.VALIDATORS["patternProperties"]: _pattern_properties,
         Draft202012Validator.VALIDATORS["additionalProperties"]: _additional_properties,
-        Draft202012Validator.VALIDATORS["unevaluatedProperties"]: (
-            _unevaluated_properties
-        ),
     }
     exact: type[Validator] = extend(
         stock,
@@ -389,13 +351,21 @@ def compile_schema(
     )
     for error in meta_validator.iter_errors(schema):
         raise SchemaError.create_from(error)
-    exact = _exact_validator(stock)
     # A subschema's validator is looked up by $schema again, which would undo the extension.
-    return exact(
-        {key: value for key, value in schema.items() if key != "$schema"},
-        registry=Registry(),
-        format_checker=formats,
-    )
+    cleaned = {key: value for key, value in schema.items() if key != "$schema"}
+    exact = _exact_validator(stock)
+    if "unevaluatedProperties" in exact.VALIDATORS and _has_non_python_pattern_props(
+        cleaned
+    ):
+        exact = extend(
+            exact,
+            {
+                "unevaluatedProperties": _unevaluated_with_unicode(
+                    cleaned, exact, formats
+                )
+            },
+        )
+    return exact(cleaned, registry=Registry(), format_checker=formats)
 
 
 @cache

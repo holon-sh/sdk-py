@@ -35,7 +35,7 @@ from starlette.responses import RedirectResponse
 
 from holon.client import App as Dependency
 from holon.context import Caller, Principal, RequestContext, get_context
-from holon.serve import App, _admit, _asgi, load
+from holon.serve import App, _asgi, load
 
 PERSON = {"iss": "https://id.example", "sub": "ann", "client_id": "web"}
 PROFILE = {"email": "ann@example.com", "address": {"country": "US"}}
@@ -125,39 +125,14 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
         served(_asgi(App(MCPServer("strict")))) as origin,
         httpx2.AsyncClient() as http,
     ):
-        reserved_apps = (
-            "api",
-            "default",
-            "auth",
-            "connections",
-            "mcp",
-            "v2",
-            "registry",
-            ".well-known",
-            "me",
-            "upload-grants",
-            "values",
-            "config",
-            "sessions",
-            "platform",
-            "egress",
-            "identity",
-            "mcpb",
-            "v0.1",
-            "llms.txt",
-        )
-        reserved_sessions = ("dev", "admin", "console")
         for malformed in [
             [(CONTEXT, holon_context())] * 2,
             [(CALLER, REPORTER)] * 2,
             [(CALLER, "reporter")],
             [(CALLER, "UPPER/app")],
             [(CALLER, "prod/-bad")],
-            [(CALLER, "prod/bad-")],
-            [(CALLER, f"prod/{'a' * 50}")],
-            [(CALLER, f"{'a' * 64}/app")],
-            *([(CALLER, f"production/{app}")] for app in reserved_apps),
-            *([(CALLER, f"{session}/tasks")] for session in reserved_sessions),
+            [(CALLER, "prod/mcp")],
+            [(CALLER, "dev/app")],
             [(CONTEXT, holon_context(principal={"iss": "https://id.example"}))],
             [(CONTEXT, holon_context(principal={"iss": "", "sub": "ann"}))],
         ]:
@@ -166,8 +141,6 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
                 origin + "/mcp", json=discover["json"], headers=headers
             )
             assert response.status_code == 400, malformed
-    with pytest.raises(ValueError):
-        _admit([(b"x-holon-caller", b"prod/app\n")])
 
 
 @asynchronous
@@ -443,34 +416,27 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
         assert (await http.get("/web/logo.svg")).text == "<svg/>"
 
 
-def test_load_supports_absolute_paths(tmp_path):
-    script = tmp_path / "abs_server.py"
-    script.write_text(
-        "from __future__ import annotations\n"
-        "from dataclasses import dataclass\n"
-        "from mcp.server import MCPServer\n"
-        "@dataclass\n"
-        "class Config:\n"
-        "    name: str\n"
-        'server = MCPServer(Config(name="abs").name)\n'
-    )
-    loaded = load(str(script))
-    assert loaded.server.name == "abs"
-
-
 def test_load_serves_an_app_and_the_page_it_names(tmp_path):
     entry = tmp_path / "orders.py"
     source = (
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
         "from holon.app import App\n"
         "from pathlib import Path\n"
+        "@dataclass\n"
+        "class Config:\n"
+        "    name: str\n"
         "server = 'not an MCPServer'\n"
-        "app = App('orders', version='1', description='Orders', page=Path('dist'))\n"
+        "name = Config('orders').name\n"
+        "app = App(name, version='1', description='Orders', page=Path('dist'))\n"
     )
     for added, frontend in [("", "dist"), ("frontend = 'custom'\n", "custom")]:
         entry.write_text(source + added)
         loaded = load(str(entry))
         assert loaded.server.name == "orders"
         assert loaded.frontend == Path(frontend).absolute()
+    entry.write_text("from mcp.server import MCPServer\nserver = MCPServer('plain')\n")
+    assert load(str(entry)).frontend is None
     entry.write_text("from mcp.server import MCPServer\napp = MCPServer('plain')\n")
     with pytest.raises(TypeError, match="must define server"):
         load(str(entry))

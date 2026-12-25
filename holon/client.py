@@ -85,7 +85,7 @@ from holon._tasks import (
     UpdateParams,
     WorkingTask,
 )
-from holon.context import _check_call, _request
+from holon.context import _check_call, _Effect, _request
 from holon.ext.files._client import (
     FILES,
     OutcomeUnknownError,
@@ -602,11 +602,10 @@ class App(Own[Tools], Generic[Tools]):
         # https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
         unsaid = hints.read_only_hint is None and hints.destructive_hint is None
         if not hints.read_only_hint and not unsaid:
-            if hints.destructive_hint is False:
-                _check_call("write", f"{self._name}.{name}, which is not read-only")
-            else:
-                called = f"{self._name}.{name}, which may be destructive"
-                _check_call("destructive", called)
+            effect: _Effect = (
+                "write" if hints.destructive_hint is False else "destructive"
+            )
+            _check_call(effect, f"{self._name}.{name}")
         async with self._session(
             options.get("timeout"), f"{self._name}.{name}", extensions
         ) as (client, transfers):

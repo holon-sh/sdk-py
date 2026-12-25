@@ -76,7 +76,7 @@ def mcp_request(method, params=None, *, capabilities=None):
         MCP_PROTOCOL_VERSION_HEADER: LATEST_PROTOCOL_VERSION,
         MCP_METHOD_HEADER: method,
     }
-    if method == "tools/call" and "name" in params:
+    if method == "tools/call":
         headers[MCP_NAME_HEADER] = params["name"]
     return {
         "json": {

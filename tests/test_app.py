@@ -7,10 +7,11 @@ import json
 import re
 import tempfile
 from collections import Counter, OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from operator import attrgetter, methodcaller
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
@@ -44,6 +45,7 @@ from typing_extensions import TypeAliasType, TypedDict
 
 from holon.app import App, Confirmed, Context, ToolError, ask
 from holon.client import App as Dependency
+from holon.client import ToolCall
 from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App as Served
 from holon.serve import _asgi, load
@@ -206,12 +208,12 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         """Look an item up."""
         return item
 
-    @app.fn.write(idempotent=True)
+    @app.fn.write(destructive=False, idempotent=True)
     def rename(name: str) -> str:
         """Rename."""
         return name
 
-    @app.fn.destructive(confirm=lambda ctx: ask("Clear?"))
+    @app.fn(confirm=lambda ctx: ask("Clear?"))
     def clear(confirmed: Confirmed[None]) -> None:
         """Clear."""
 
@@ -287,38 +289,126 @@ async def test_a_result_carries_only_what_the_return_type_declares():
 async def test_arguments_are_what_the_schema_says_or_refused():
     received = []
     app = offering()
+    uid = "12345678-1234-5678-1234-567812345678"
+
+    default_uid = UUID(uid)
+    default_at = datetime.fromisoformat("2026-01-01T12:00:00Z")
+    default_day = date(2026, 1, 1)
+    default_clock = time(12, 0, 0, tzinfo=UTC)
 
     @app.fn.write
-    def order(n: int, item: Item, wrap: Literal["none", "null"] = "none") -> str:
+    def order(
+        n: Annotated[int, Field(le=10**18 + 100)],
+        item: Item,
+        tags: set[str],
+        by_id: dict[UUID, str],
+        tagged: dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
+        custom_enum: dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
+        custom_const: dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
+        unicode_keys: Annotated[
+            dict[str, int],
+            WithJsonSchema(
+                {
+                    "type": "object",
+                    "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
+                    "unevaluatedProperties": False,
+                }
+            ),
+        ],
+        wrap: Literal["none", "null"] = "none",
+        uid: UUID = default_uid,
+        at: AwareDatetime = default_at,
+        day: date = default_day,
+        clock: AwareTime = default_clock,
+        email: Annotated[
+            str, Field(json_schema_extra={"format": "email", "minLength": 10})
+        ] = "alice@example.com",
+        kg: Annotated[float, Field(multiple_of=0.01)] = 4.35,
+        label: Annotated[str, Field(pattern=r"^\p{L}+$")] = "André",
+    ) -> str:
         """Order."""
         received.append((n, item, wrap))
         return "ordered"
 
-    sent = {"n": 7, "item": {"name": "lamp"}}
+    sent = {
+        "n": 7,
+        "item": {"name": "lamp"},
+        "tags": ["a", "b"],
+        "by_id": {uid: "ok"},
+        "tagged": {"k1": 1},
+        "custom_enum": {"x": 1},
+        "custom_const": {"only": 1},
+        "unicode_keys": {"É": 1},
+    }
     async with connect(app) as client:
         for wrong in [
             {"n": "SECRET"},
             {"n": True},
+            {"n": 1.0000000000000002e18},
             {"item": {"name": "lamp", "qyt": 2}},
             {"extra": "SECRET"},
+            {"tags": ["dup", "dup"]},
+            {"tags": '["dup", "dup"]'},
+            {"uid": "12345678123456781234567812345678"},
+            {"uid": f"urn:uuid:{uid}"},
+            {"uid": "12345678-1234-5678-1234-5678-12345678"},
+            {"at": "1778371200.0e-0"},
+            {"at": "2026-01-01_12:00:00Z"},
+            {"at": "2026-01-01T12:00Z"},
+            {"at": "2026-01-01T12:00:00"},
+            {"at": "2026-02-29T12:00:00Z"},
+            {"at": "2026-01-01T25:00:00Z"},
+            {"day": "1778371200"},
+            {"day": "2026-02-30"},
+            {"clock": "12:00"},
+            {"clock": "12:00:00"},
+            {"clock": "12:00Z"},
+            {"clock": "25:00:00Z"},
+            {"email": "SECRET"},
+            {"email": "a@b.c"},
+            {"email": "aaaaaaaaa@"},
+            {"email": "@example.com"},
+            {"email": "user@bad..example.com"},
+            {"email": "user@[999.0.0.1]"},
+            {"email": "user@[IPv6:fe80::1%eth0]"},
+            {"kg": 4.355},
+            {"by_id": {"12345678123456781234567812345678": "ok"}},
+            {"tagged": {"bad": 1}},
+            {"custom_enum": {"z": 1}},
+            {"custom_const": {"other": 1}},
+            {"unicode_keys": {"123": 1}},
+            {"label": "123"},
         ]:
             refused = await client.call_tool("order", {**sent, **wrong})
             assert refused.is_error, wrong
             said = refused.content[0].text
-            assert said.startswith(f"Invalid arguments: {next(iter(wrong))}")
+            assert said.startswith(f"Invalid arguments: {next(iter(wrong))}"), said
             assert not re.search("SECRET|orderArguments|https://", said)
         assert received == []
         for right in [
-            {"n": 1.0000000000000001e18},
-            {"item": '{"name": "lamp", "qty": 1.0}'},
-            {"wrap": "null"},
+            {"n": 1.0000000000000001e18, "tags": ["a", "b"], "by_id": {uid: "ok"}},
+            {"item": '{"name": "lamp", "qty": 1.0}', "tagged": {"k1": 1}},
+            {
+                "wrap": "null",
+                "at": "2024-02-29T12:00:00.25+02:00",
+                "clock": "12:00:00.25+02:00",
+                "email": '"a b"@example.com',
+                "unicode_keys": {"É": 1},
+                "label": "Zoë",
+            },
+            {"email": "user@[192.0.2.1]", "custom_enum": {"x": 1}},
+            {"email": "user@[IPv6:2001:db8::1]", "custom_const": {"only": 1}},
         ]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
+    with pytest.raises(ToolError, match="Invalid arguments"):
+        await app.server.call_tool("order", {**sent, "kg": float("inf")})
     lamp = Item(name="lamp")
     assert received == [
         (10**18 + 100, lamp, "none"),
         (7, lamp, "none"),
         (7, lamp, "null"),
+        (7, lamp, "none"),
+        (7, lamp, "none"),
     ]
 
 
@@ -410,6 +500,20 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
             (ada.as_(None, caller=None), "None None"),
         ]:
             assert await client.call(who) == {"value": seen}
+        shop = offering()
+        eve = ada.as_({"subject": "eve"})
+        orders = Dependency(
+            {"name": "shop", "version": "1"}, "orders", bindings={"orders": eve.binding}
+        )
+
+        @shop.fn.read
+        async def relay() -> Text:
+            """Ask another app who calls it."""
+            asked = await orders.call_tool(ToolCall(app="orders", name="who"))
+            return asked.structured_content
+
+        async with connect(shop, principal={"subject": "bob"}) as bob:
+            assert await bob.call(relay) == {"value": "eve mail"}
         monkeypatch.setenv("PEER_MCP_URL", "http://127.0.0.1:1/mcp")
         with pytest.raises(RuntimeError, match="outside an active request"):
             ping = {"name": "ping", "inputSchema": {"type": "object"}}
@@ -576,7 +680,6 @@ def bad_header(
             lambda _: taking(dict[Annotated[str, WithJsonSchema({"const": 1})], str]),
             "string keys",
         ),
-        (lambda _: taking(Mapping[int, str]), "string keys"),
         (lambda _: taking(OrderedDict[int, str]), "string keys"),
         (lambda _: taking(Counter[int]), "string keys"),
         (lambda _: taking(Principal | None), "Holon identity"),
@@ -604,7 +707,7 @@ def bad_header(
             lambda fn: fn.write(confirm=lambda ctx, *it: ask("?"))(proven),
             "the function's",
         ),
-        (lambda fn: fn.destructive(giving()), "confirm must be"),
+        (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
         (guarded, "outermost"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
@@ -619,280 +722,60 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
 
 @asynchronous
 async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
+    for annotation, expected_names in [
+        (dict[UUID, str], {"type": "string", "format": "uuid"}),
+        (
+            dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
+            {"type": "string", "pattern": r"^k[0-9]+$"},
+        ),
+        (
+            dict[Annotated[str, Field(min_length=2, max_length=5)], str],
+            {"type": "string", "minLength": 2, "maxLength": 5},
+        ),
+        (dict[Literal["a", "b"], int], {"type": "string", "enum": ["a", "b"]}),
+        (
+            dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
+            {"enum": ["x", "y"]},
+        ),
+        (
+            dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
+            {"const": "only"},
+        ),
+        (dict[KeyColor, str], {"$ref": "#/$defs/KeyColor"}),
+        (dict[str, int], None),
+    ]:
+        prop = taking(annotation).__holon__.parameters["properties"]["it"]
+        assert prop.get("propertyNames") == expected_names
+        assert "patternProperties" not in prop and "additionalProperties" in prop
+
     app = offering()
 
     @app.fn.read
-    def schedule(
-        at: AwareTime,
-        by_id: dict[UUID, str],
-        tagged: dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
-        bounded: dict[Annotated[str, Field(min_length=2, max_length=5)], str],
-        chosen: dict[Literal["a", "b"], int],
-        custom_enum: dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
-        custom_const: dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
-        colored: dict[KeyColor, str],
-        plain: dict[str, int],
-    ) -> AwareTime:
-        """Schedule with aware times and constrained string-keyed maps."""
+    def schedule(at: AwareTime) -> AwareTime:
+        """Echo an offset-bearing time."""
         return at
 
     [tool] = await app.server.list_tools()
-    props = tool.input_schema["properties"]
-    assert props["at"] == {"type": "string", "format": "time"}
-    assert props["by_id"] == {
-        "type": "object",
-        "additionalProperties": {"type": "string"},
-        "propertyNames": {"type": "string", "format": "uuid"},
-    }
-    assert props["tagged"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "propertyNames": {"type": "string", "pattern": r"^k[0-9]+$"},
-    }
-    assert props["bounded"] == {
-        "type": "object",
-        "additionalProperties": {"type": "string"},
-        "propertyNames": {"type": "string", "minLength": 2, "maxLength": 5},
-    }
-    assert props["chosen"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "propertyNames": {"type": "string", "enum": ["a", "b"]},
-    }
-    assert props["custom_enum"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "propertyNames": {"enum": ["x", "y"]},
-    }
-    assert props["custom_const"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "propertyNames": {"const": "only"},
-    }
-    assert props["colored"] == {
-        "type": "object",
-        "additionalProperties": {"type": "string"},
-        "propertyNames": {"$ref": "#/$defs/KeyColor"},
-    }
-    assert props["plain"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-    }
+    assert tool.input_schema["properties"]["at"] == {"type": "string", "format": "time"}
     assert tool.output_schema["properties"]["result"] == {
         "type": "string",
         "format": "time",
     }
 
-    uid = UUID("12345678-1234-5678-1234-567812345678")
     noon = time(12, 30, 0, tzinfo=UTC)
     offset = time(12, 30, 0, tzinfo=timezone(timedelta(hours=2)))
-    async with connect(app) as client:
-        assert (
-            await client.call(
-                schedule,
-                at=noon,
-                by_id={uid: "ok"},
-                tagged={"k1": 2},
-                bounded={"ab": "x"},
-                chosen={"a": 1},
-                custom_enum={"x": 1},
-                custom_const={"only": 1},
-                colored={KeyColor.RED: "rose"},
-                plain={"any": 3},
-            )
-            == noon
-        )
-        naive = await client.call_tool(
-            "schedule",
-            {
-                "at": "12:30:00",
-                "by_id": {str(uid): "ok"},
-                "tagged": {"k1": 2},
-                "bounded": {"ab": "x"},
-                "chosen": {"a": 1},
-                "custom_enum": {"x": 1},
-                "custom_const": {"only": 1},
-                "colored": {"red": "rose"},
-                "plain": {"any": 3},
-            },
-        )
-        assert naive.is_error
-
     listed = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
-    tools = generated(listed)
-    async with served(_asgi(Served(app.server))) as origin:
+    async with connect(app) as client:
+        assert await client.call(schedule, at=noon) == noon
+        assert (await client.call_tool("schedule", {"at": "12:30:00"})).is_error
         peer = Dependency(
             {"name": "caller", "version": "1"},
             "sched",
-            tools,
-            {"sched": {"endpoint": f"{origin}/mcp"}},
+            generated(listed),
+            {"sched": client.binding},
         )
         for sent_at in ("12:30:00Z", offset.isoformat()):
-            out = await peer.tools.schedule(
-                at=sent_at,
-                by_id={str(uid): "ok"},
-                tagged={"k1": 2},
-                bounded={"ab": "x"},
-                chosen={"a": 1},
-                custom_enum={"x": 1},
-                custom_const={"only": 1},
-                colored={"red": "rose"},
-                plain={"any": 3},
-            )
-            assert out == {"result": sent_at}
-
-
-@asynchronous
-async def test_function_inputs_enforce_the_emitted_json_schema():
-    app = offering()
-
-    @app.fn.write
-    def record(
-        tags: set[str],
-        uid: UUID,
-        at: AwareDatetime,
-        day: date,
-        clock: AwareTime,
-        email: Annotated[
-            str, Field(json_schema_extra={"format": "email", "minLength": 10})
-        ],
-        kg: Annotated[float, Field(multiple_of=0.01)],
-        by_id: dict[UUID, str],
-        tagged: dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
-        custom_enum: dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
-        custom_const: dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
-        unicode_keys: Annotated[
-            dict[str, int],
-            WithJsonSchema(
-                {
-                    "type": "object",
-                    "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
-                    "unevaluatedProperties": False,
-                }
-            ),
-        ],
-        label: Annotated[str, Field(pattern=r"^\p{L}+$")],
-        big: Annotated[int, Field(le=10**18 + 100)],
-    ) -> str:
-        """Record a fully schema-validated call."""
-        return (
-            f"{sorted(tags)} {uid} {at.isoformat()} {day.isoformat()} "
-            f"{clock.isoformat()} {email} {kg} {len(by_id)} {len(tagged)} "
-            f"{len(custom_enum)} {len(custom_const)} {len(unicode_keys)} {label} {big}"
-        )
-
-    uid = "12345678-1234-5678-1234-567812345678"
-    valid = {
-        "tags": ["a", "b"],
-        "uid": uid,
-        "at": "2026-01-01T12:00:00Z",
-        "day": "2026-01-01",
-        "clock": "12:00:00Z",
-        "email": "alice@example.com",
-        "kg": 4.35,
-        "by_id": {uid: "ok"},
-        "tagged": {"k1": 1},
-        "custom_enum": {"x": 1},
-        "custom_const": {"only": 1},
-        "unicode_keys": {"É": 1},
-        "label": "André",
-        "big": 1.0000000000000001e18,
-    }
-    async with connect(app) as client:
-        for override in [
-            {"tags": ["dup", "dup"]},
-            {"tags": '["dup", "dup"]'},
-            {"uid": "12345678123456781234567812345678"},
-            {"uid": f"urn:uuid:{uid}"},
-            {"uid": "12345678-1234-5678-1234-5678-12345678"},
-            {"at": "1778371200.0e-0"},
-            {"at": "2026-01-01_12:00:00Z"},
-            {"at": "2026-01-01T12:00Z"},
-            {"at": "2026-01-01T12:00:00"},
-            {"at": "2026-02-29T12:00:00Z"},
-            {"at": "2026-01-01T25:00:00Z"},
-            {"day": "1778371200"},
-            {"day": "2026-02-30"},
-            {"clock": "12:00"},
-            {"clock": "12:00:00"},
-            {"clock": "12:00Z"},
-            {"clock": "25:00:00Z"},
-            {"email": "SECRET"},
-            {"email": "a@b.c"},
-            {"email": "aaaaaaaaa@"},
-            {"email": "@example.com"},
-            {"email": "user@bad..example.com"},
-            {"email": "user@[999.0.0.1]"},
-            {"email": "user@[IPv6:fe80::1%eth0]"},
-            {"kg": 4.355},
-            {"by_id": {"12345678123456781234567812345678": "ok"}},
-            {"tagged": {"bad": 1}},
-            {"custom_enum": {"z": 1}},
-            {"custom_const": {"other": 1}},
-            {"unicode_keys": {"123": 1}},
-            {"label": "123"},
-            {"big": 1.0000000000000002e18},
-        ]:
-            refused = await client.call_tool("record", {**valid, **override})
-            assert refused.is_error, override
-            said = refused.content[0].text
-            assert said.startswith(f"Invalid arguments: {next(iter(override))}"), said
-            assert "SECRET" not in said
-
-        for override in [
-            {},
-            {
-                "at": "2024-02-29T12:00:00.25+02:00",
-                "clock": "12:00:00.25+02:00",
-                "email": '"a b"@example.com',
-                "label": "Zoë",
-            },
-            {"email": "user@[192.0.2.1]"},
-            {"email": "user@[IPv6:2001:db8::1]"},
-        ]:
-            ok = await client.call_tool("record", {**valid, **override})
-            assert not ok.is_error, (override, ok)
-            assert ok.content[0].text.endswith(f" {10**18 + 100}")
-
-    with pytest.raises(ToolError, match="Invalid arguments"):
-        await app.server.call_tool("record", {**valid, "kg": float("inf")})
-
-
-@asynchronous
-async def test_function_outputs_failing_the_emitted_json_schema_fail_closed(caplog):
-    class PositiveCount(BaseModel):
-        count: Annotated[int, Field(ge=1)]
-
-    class MismatchedSerializer(BaseModel):
-        value: Annotated[int, PlainSerializer(lambda v: str(v))]
-
-    def mutated() -> PositiveCount:
-        item = PositiveCount(count=1)
-        item.count = -999
-        return item
-
-    cases = [
-        (PositiveCount, mutated),
-        (PositiveCount, lambda: PositiveCount.model_construct(count="SECRET")),
-        (PositiveCount, lambda: PositiveCount.model_construct(count=-5)),
-        (list[PositiveCount], lambda: [mutated()]),
-        (
-            Annotated[str, Field(json_schema_extra={"format": "email"})],
-            lambda: "SECRET",
-        ),
-        (MismatchedSerializer, lambda: MismatchedSerializer(value=7)),
-    ]
-    for annotation, make in cases:
-        app, _ = returning(annotation, make())
-        caplog.clear()
-        async with connect(app) as client:
-            result = await client.call_tool("give")
-        assert result.is_error, annotation
-        assert result.structured_content is None
-        said = result.content[0].text
-        assert re.fullmatch(r"give failed\. .* have the cause, under [-\w]{36}\.", said)
-        assert "SECRET" not in said
-        assert said in caplog.text
+            assert await peer.tools.schedule(at=sent_at) == {"result": sent_at}
 
 
 def test_a_question_says_something():
@@ -992,9 +875,8 @@ def declared(declare, name, body):
 async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplog):
     changed, left_behind, released = [], [], asyncio.Event()
     app = offering()
-    destructive = app.fn.destructive(confirm=False)
     reprice = declared(app.fn.write, "reprice", lambda: changed.append("price"))
-    wipe = declared(destructive, "wipe", lambda: changed.append("everything"))
+    wipe = declared(app.fn, "wipe", lambda: changed.append("everything"))
     price_of = declared(app.fn.read, "price_of", list)
     peek = declared(
         app.fn.read, "peek", lambda: [each() for each in (price_of, reprice)]
@@ -1012,7 +894,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
             lambda: (first(), function())[1]
         )
 
-    @app.fn.write
+    @app.fn.write(destructive=False)
     @in_thread
     def restock() -> None:
         """Restock."""
@@ -1065,17 +947,17 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     async def confirm(ctx):
         reprice()
 
-    @app.fn.destructive(confirm=confirm)
+    @app.fn.write(confirm=confirm)
     def remove(confirmed: Confirmed[None]) -> None:
         """Remove."""
 
-    @app.fn.write(confirm=lambda ctx: ask("Tidy?"))
+    @app.fn.write(destructive=False, confirm=lambda ctx: ask("Tidy?"))
     def tidy(confirmed: Confirmed[None]) -> None:
         """Tidy."""
         wipe()
 
-    retire = declared(destructive, "retire", lambda: remove(Confirmed(None)))
-    price_changed = "is declared read and called reprice, which is declared write"
+    retire = declared(app.fn.write, "retire", lambda: remove(Confirmed(None)))
+    price_changed = "is declared read and called reprice, which may be destructive"
     rows = [
         (peek, f"peek {price_changed}"),
         (hide, f"hide {price_changed}"),
@@ -1084,8 +966,11 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
         (wait, f"wait {price_changed}"),
         (remove, f"remove's confirm {price_changed}"),
         (look, f"look {price_changed}"),
-        (browse, "browse is declared read and called restock, which is declared write"),
-        (tidy, "tidy is declared write and called wipe, which is declared destructive"),
+        (browse, "browse is declared read and called restock, which is not read-only"),
+        (
+            tidy,
+            "tidy is declared destructive=False and called wipe, which may be destructive",
+        ),
         (retire, "remove asks its caller first, so it runs only as a tool call"),
     ]
     async with connect(app) as client:
@@ -1116,7 +1001,7 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
         """Reserve lamps."""
         stock["lamp"] -= quantity
 
-    @app.fn.destructive(confirm=False)
+    @app.fn
     def clear() -> None:
         """Clear the stock."""
         stock.clear()
@@ -1134,38 +1019,37 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
     harmless = {"clear": {"readOnlyHint": True, "destructiveHint": True}}
     lenient = Dependency(shop, "catalog", tools, annotations=harmless)
 
-    async def order(effect, call):
+    async def order(declare, call):
         async def order() -> None:
             """Order."""
             await call()
 
-        await getattr(offering().fn, effect)(order)()
+        await declare(offering().fn)(order)()
 
+    read, adding = attrgetter("read"), methodcaller("write", destructive=False)
     reading = (
         "order is declared read and called catalog.reserve, which is not read-only"
     )
-    writing = (
-        "order is declared write and called catalog.clear, which may be destructive"
-    )
+    writing = "order is declared destructive=False and called catalog.clear, which may be destructive"
     async with served(_asgi(Served(app.server))) as origin:
         monkeypatch.setenv("CATALOG_MCP_URL", f"{origin}/mcp")
-        for effect, call, refusal in [
-            ("read", lambda: catalog.tools.reserve(quantity=1), reading),
+        for declare, call, refusal in [
+            (read, lambda: catalog.tools.reserve(quantity=1), reading),
             (
-                "read",
+                read,
                 lambda: catalog.as_app().start_task(tools.reserve, None, quantity=1),
                 reading,
             ),
-            ("write", lambda: catalog.call_tool(tools.clear), writing),
+            (adding, lambda: catalog.call_tool(tools.clear), writing),
         ]:
             with pytest.raises(RuntimeError, match=refusal):
-                await order(effect, call)
+                await order(declare, call)
         assert stock == {"lamp": 2}
 
-        await order("write", lambda: catalog.tools.reserve(quantity=1))
-        await order("read", lambda: lenient.tools.reserve(quantity=1))
+        await order(adding, lambda: catalog.tools.reserve(quantity=1))
+        await order(read, lambda: lenient.tools.reserve(quantity=1))
         assert stock == {"lamp": 0}
-        await order("read", lenient.tools.clear)
+        await order(read, lenient.tools.clear)
         assert stock == {}
 
 
@@ -1190,7 +1074,7 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
 
     def asked_first():
         app = offering()
-        app.fn.destructive(confirm=confirm)(delete)
+        app.fn.write(confirm=confirm)(delete)
         return connect(app, principal=ADA, caller=Caller("mail", "s1"))
 
     async with asked_first() as ada, asked_first() as ada_at_another_app:
@@ -1343,28 +1227,55 @@ async def test_the_page_is_served_once_it_is_built(tmp_path):
 
 @asynchronous
 async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
+    class PositiveCount(BaseModel):
+        count: Annotated[int, Field(ge=1)]
+
+    class MismatchedSerializer(BaseModel):
+        value: Annotated[int, PlainSerializer(lambda v: str(v))]
+
     def fail(error):
         raise error
 
-    def running(body):
+    def mutated() -> PositiveCount:
+        item = PositiveCount(count=1)
+        item.count = -999
+        return item
+
+    def running(body, annotation=dict[str, float]):
         app = offering()
 
-        @app.fn.read
-        def run() -> dict[str, float]:
+        def run():
             """Run."""
             return body()
 
+        run.__annotations__ = {"return": annotation}
+        app.fn.read(run)
         return app
 
-    for body, message in [
-        (lambda: fail(ToolError("Order 42 is archived.")), "Order 42 is archived."),
-        (lambda: fail(RuntimeError("SECRET")), None),
-        (lambda: {"n": "SECRET"}, None),
-        (lambda: {"n": float("nan")}, None),
+    for annotation, body, message in [
+        (
+            dict[str, float],
+            lambda: fail(ToolError("Order 42 is archived.")),
+            "Order 42 is archived.",
+        ),
+        (dict[str, float], lambda: fail(RuntimeError("SECRET")), None),
+        (dict[str, float], lambda: {"n": "SECRET"}, None),
+        (dict[str, float], lambda: {"n": float("nan")}, None),
+        (PositiveCount, mutated, None),
+        (PositiveCount, lambda: PositiveCount.model_construct(count=-5), None),
+        (list[PositiveCount], lambda: [mutated()], None),
+        (
+            Annotated[str, Field(json_schema_extra={"format": "email"})],
+            lambda: "SECRET",
+            None,
+        ),
+        (MismatchedSerializer, lambda: MismatchedSerializer(value=7), None),
     ]:
-        async with connect(running(body)) as client:
+        caplog.clear()
+        async with connect(running(body, annotation)) as client:
             result = await client.call_tool("run")
         assert result.is_error
+        assert result.structured_content is None
         said = result.content[0].text
         if message:
             assert said == message
@@ -1372,4 +1283,5 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
             assert re.fullmatch(
                 r"run failed\. .* have the cause, under [-\w]{36}\.", said
             )
+            assert "SECRET" not in said
             assert said in caplog.text

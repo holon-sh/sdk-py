@@ -3,7 +3,7 @@ import json
 import httpx2
 import pytest
 from generated import generated
-from helpers import ENDPOINT, asynchronous, served
+from helpers import asynchronous, served
 from mcp.server import MCPServer
 from mcp.types import CLIENT_INFO_META_KEY, CallToolResult, TextContent
 
@@ -39,7 +39,6 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         totals = {"good": {"total": 5}, "bad": {"total": "bad"}}
         return CallToolResult(content=text, structured_content=totals.get(id))
 
-    app = server.streamable_http_app(stateless_http=True)
     requests, clients = [], []
 
     async def record(request):
@@ -47,17 +46,16 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
             requests.append(json.loads(await request.aread())["params"])
 
     def http_client():
-        client = httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app), event_hooks={"request": [record]}
-        )
+        client = httpx2.AsyncClient(event_hooks={"request": [record]})
         clients.append(client)
         return client
 
     identity, tools = {"name": "checkout", "version": "1"}, generated(READ)
-    bindings = {"orders": {"endpoint": ENDPOINT, "http_client": http_client}}
-    orders = App(identity, "orders", tools, bindings)
     legacy = App(identity, "legacy-orders", tools)
-    async with app.router.lifespan_context(app):
+    async with served(server.streamable_http_app(stateless_http=True)) as origin:
+        endpoint = f"{origin}/mcp"
+        bindings = {"orders": {"endpoint": endpoint, "http_client": http_client}}
+        orders = App(identity, "orders", tools, bindings)
         options = {"timeout": 5, "meta": {"trace": "control"}}
         await orders.call_tool(orders.Tools.read, options, id="good", timeout=7)
         [sent] = requests
@@ -76,9 +74,8 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         monkeypatch.delenv("LEGACY_ORDERS_MCP_URL", raising=False)
         with pytest.raises(RuntimeError):
             await legacy.tools.read(id="good")
-        async with served(app, lifespan="off") as origin:
-            monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", f"{origin}/mcp")
-            with pytest.raises(RuntimeError):  # Bindings replace the environment.
-                await App(identity, "legacy-orders", tools, bindings).tools.read(id="")
-            assert await legacy.tools.read(id="good") == {"total": 5}
+        monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", endpoint)
+        with pytest.raises(RuntimeError):  # Bindings replace the environment.
+            await App(identity, "legacy-orders", tools, bindings).tools.read(id="")
+        assert await legacy.tools.read(id="good") == {"total": 5}
     assert clients and all(client.is_closed for client in clients)

@@ -31,7 +31,7 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
             raise ToolError("Sign in to change what is on sale.")
         return ask(f"Stop selling {item}?", price_of(item)["cents"])
 
-    @app.fn.destructive(confirm=confirm_remove)
+    @app.fn.write(confirm=confirm_remove)
     def remove(confirmed: Confirmed[int], item: Item) -> Price:
         \"\"\"Stop selling an item, and say what it cost.\"\"\"
         del PRICES[item]
@@ -211,6 +211,7 @@ class _Options(TypedDict, total=False):
 
 
 class _WriteOptions(_Options, total=False):
+    destructive: bool
     idempotent: bool | None
 
 
@@ -242,7 +243,7 @@ def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any
 
     @functools.wraps(function, assigned=kept)
     def called(*args: Any, **kwargs: Any) -> Any:
-        _check_call(effect, f"{name}, which is declared {effect}")
+        _check_call(effect, name)
         return run(*args, **kwargs)
 
     return called
@@ -276,7 +277,7 @@ class _Fn:
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         if confirm is not False and not callable(confirm):
             raise TypeError(
-                f"{effect}: confirm must be a callable, which returns the question "
+                "write: confirm must be a callable, which returns the question "
                 "to ask first, or False."
             )
 
@@ -337,31 +338,13 @@ class _Fn:
         **options: Unpack[_WriteOptions],
     ) -> Any:
         """Declare a function that changes something, and asks first if it has ``confirm``."""
-        decorate = self._declare("write", confirm, options)
+        additive = options.pop("destructive", True) is False
+        decorate = self._declare(
+            "write" if additive else "destructive", confirm, options
+        )
         return decorate if function is None else decorate(function)
 
-    @overload
-    def destructive(
-        self, /, *, confirm: _Confirm[P, T], **options: Unpack[_WriteOptions]
-    ) -> _Confirming[T, P, R]: ...
-    @overload
-    def destructive(
-        self, /, *, confirm: _ConfirmText[P], **options: Unpack[_WriteOptions]
-    ) -> _Confirming[None, P, R]: ...
-    @overload
-    def destructive(
-        self, /, *, confirm: Literal[False], **options: Unpack[_WriteOptions]
-    ) -> Callable[[_F], _F]: ...
-    def destructive(
-        self,
-        function: Callable[..., Any] | None = None,
-        /,
-        *,
-        confirm: Any = None,
-        **options: Unpack[_WriteOptions],
-    ) -> Any:
-        """Declare a function that can destroy something. ``confirm=False`` runs it without asking."""
-        return self._declare("destructive", confirm, options)
+    __call__ = write
 
 
 def _who(_: Any) -> str:
@@ -463,28 +446,21 @@ class _Schema(StrictJsonSchema):
         self, schema: JsonSchemaValue, seen: frozenset[str] = frozenset()
     ) -> bool:
         if isinstance(ref := schema.get("$ref"), str):
-            if ref in seen:
+            if ref in seen or JsonRef(ref) not in self.json_to_defs_refs:
                 return False
-            try:
-                resolved = self.get_schema_from_definitions(JsonRef(ref))
-            except KeyError:
-                return False
+            resolved = self.get_schema_from_definitions(JsonRef(ref))
             return resolved is not None and self._is_string_schema(
                 resolved, seen | {ref}
             )
         if schema.get("type") == "string" or isinstance(schema.get("const"), str):
             return True
-        if (
-            isinstance(enum := schema.get("enum"), list)
-            and enum
-            and all(isinstance(item, str) for item in enum)
-        ):
-            return True
+        if (enum := schema.get("enum")) and isinstance(enum, list):
+            return all(isinstance(item, str) for item in enum)
         if branches := schema.get("anyOf") or schema.get("oneOf"):
             return all(self._is_string_schema(branch, seen) for branch in branches)
-        if branches := schema.get("allOf"):
-            return any(self._is_string_schema(branch, seen) for branch in branches)
-        return False
+        return any(
+            self._is_string_schema(branch, seen) for branch in schema.get("allOf", ())
+        )
 
     def _dict_like_schema(self, schema: core_schema.CoreSchema) -> JsonSchemaValue:
         mapping: Mapping[str, Any] = schema
@@ -500,38 +476,25 @@ class _Schema(StrictJsonSchema):
         )
         keys.pop("title", None)
         values.pop("title", None)
-        if not keys and not values:
-            json_schema: JsonSchemaValue = {
-                "type": "object",
-                "additionalProperties": True,
-            }
-        else:
-            if not self._is_string_schema(keys):
-                raise TypeError(
-                    "dictionary keys must be strings; JSON objects only have string keys."
-                )
-            json_schema = {
-                "type": "object",
-                "additionalProperties": values or True,
-            }
-            if keys != {"type": "string"}:
-                json_schema["propertyNames"] = keys
+        if (keys or values) and not self._is_string_schema(keys):
+            raise TypeError(
+                "dictionary keys must be strings; JSON objects only have string keys."
+            )
+        json_schema: JsonSchemaValue = {
+            "type": "object",
+            "additionalProperties": values or True,
+        }
+        if keys and keys != {"type": "string"}:
+            json_schema["propertyNames"] = keys
         self.update_with_validations(
             json_schema, schema, self.ValidationsMapping.object
         )
         return json_schema
 
-    def dict_schema(self, schema: core_schema.DictSchema) -> JsonSchemaValue:
-        return self._dict_like_schema(schema)
-
-    def ordered_dict_schema(self, schema: Any) -> JsonSchemaValue:
-        return self._dict_like_schema(schema)
-
-    def counter_schema(self, schema: Any) -> JsonSchemaValue:
-        return self._dict_like_schema(schema)
-
-    def frozendict_schema(self, schema: Any) -> JsonSchemaValue:
-        return self._dict_like_schema(schema)
+    dict_schema = _dict_like_schema
+    ordered_dict_schema = _dict_like_schema
+    counter_schema = _dict_like_schema
+    frozendict_schema = _dict_like_schema
 
 
 class _Arguments(_Schema):
@@ -607,6 +570,7 @@ def _error(loc: tuple[int | str, ...], message: str) -> InitErrorDetails:
 
 def _schema_errors(error: JsonSchemaError) -> list[InitErrorDetails]:
     path = tuple(error.absolute_path)
+    val = error.validator_value
     if error.validator == "additionalProperties" and isinstance(
         error.instance, Mapping
     ):
@@ -618,21 +582,17 @@ def _schema_errors(error: JsonSchemaError) -> list[InitErrorDetails]:
     if (
         error.validator == "required"
         and isinstance(error.instance, Mapping)
-        and isinstance(error.validator_value, Sequence)
+        and isinstance(val, Sequence)
+        and (missing := [key for key in val if key not in error.instance])
     ):
-        missing = [key for key in error.validator_value if key not in error.instance]
-        if missing:
-            return [_error((*path, key), "Field required") for key in missing]
+        return [_error((*path, key), "Field required") for key in missing]
     if error.validator == "type":
-        expected = error.validator_value
-        if isinstance(expected, str):
-            return [_error(path, f"Input should be a valid {expected}")]
-        if isinstance(expected, Sequence):
-            return [
-                _error(path, f"Input should be one of: {', '.join(map(str, expected))}")
-            ]
-    if error.validator == "format" and isinstance(error.validator_value, str):
-        return [_error(path, f"Input should be a valid {error.validator_value}")]
+        if isinstance(val, str):
+            return [_error(path, f"Input should be a valid {val}")]
+        if isinstance(val, Sequence):
+            return [_error(path, f"Input should be one of: {', '.join(map(str, val))}")]
+    if error.validator == "format" and isinstance(val, str):
+        return [_error(path, f"Input should be a valid {val}")]
     return [_error(path, f"the schema's {error.validator} does not allow this")]
 
 
@@ -645,29 +605,26 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        check = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
-
         def read(given: dict[str, Any]) -> BaseModel:
             try:
-                sent = json.dumps(given, allow_nan=False)
+                wire = json.loads(
+                    json.dumps(given, allow_nan=False), parse_float=_number
+                )
             except (TypeError, ValueError) as exc:
                 raise ValidationError.from_exception_data(
                     self.arg_model.__name__,
                     [_error((), "Arguments must be valid JSON")],
                     hide_input=True,
                 ) from exc
-            if schema_error := best_match(
-                self.input_validator.iter_errors(json.loads(sent, parse_float=_number))
-            ):
+            if schema_error := best_match(self.input_validator.iter_errors(wire)):
                 raise ValidationError.from_exception_data(
                     self.arg_model.__name__,
                     _schema_errors(schema_error),
                     hide_input=True,
                 )
-            try:
-                return check(sent)
-            except ValidationError:
-                return check(json.dumps(json.loads(sent, parse_float=_number)))
+            return self.arg_model.model_validate_json(
+                json.dumps(wire, allow_nan=False), strict=True, extra="forbid"
+            )
 
         try:
             arguments = read(arguments_to_validate)
@@ -930,24 +887,24 @@ class App:
 
     @cached_property
     def fn(self) -> _Fn:
-        """Declares the functions this app offers: ``app.fn.read`` for one that changes nothing,
-        ``app.fn.write`` for one that changes something, and ``app.fn.destructive`` for one that can
-        destroy something. Each is the outermost decorator, and takes ``title``, ``page`` and ``meta``;
-        the last two also take ``idempotent``. A function in another module is offered once that module
+        """Declares the functions this app offers: ``app.fn.read`` for one that changes nothing and
+        ``app.fn.write`` for one that changes something; ``@app.fn`` is short for ``@app.fn.write``.
+        Each is the outermost decorator, and takes ``title``, ``page`` and ``meta``. A write also takes
+        ``idempotent``, and ``destructive=False``, which promises that it only adds: without it callers
+        are told that it may destroy something. A function in another module is offered once that module
         is imported. One without ``confirm`` may take a ``Context`` first, which says who called.
 
         While a function runs, calling a function or another app's tool of a stronger effect is refused.
         A tool without MCP annotations is not noticed, nor is a function that changes data itself, through
         an ordinary function or a resolver, or in a thread it starts: only its author can keep that promise.
 
-        A write or destructive function with ``confirm`` asks its caller first, and one that is destructive
-        says ``confirm=False`` to run without asking. ``confirm`` takes the ``Context``, then the function's
-        own arguments by the same names, in the same order and with the same defaults, and returns the
-        question, or ``ask(question, value)`` to hand the function a value. Nothing else of the function
-        runs until the caller accepts. ``confirm`` runs as a read function, and may run again once the
-        caller accepts: the function receives the latest value, so name in the question whatever must not
-        change in between. A function with ``confirm`` runs only as a tool call; code it shares goes in an
-        ordinary function.
+        A write with ``confirm`` asks its caller first. ``confirm`` takes the ``Context``, then the
+        function's own arguments by the same names, in the same order and with the same defaults, and
+        returns the question, or ``ask(question, value)`` to hand the function a value. Nothing else of
+        the function runs until the caller accepts. ``confirm`` runs as a read function, and may run again
+        once the caller accepts: the function receives the latest value, so name in the question whatever
+        must not change in between. A function with ``confirm`` runs only as a tool call; code it shares
+        goes in an ordinary function.
         """
         return _Fn(self._offer)
 

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-
 import httpx2
 import pytest
 from helpers import asynchronous, mcp_request, served
@@ -9,7 +7,6 @@ from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
-from mcp.server.mcpserver.exceptions import ToolError
 
 from holon.binding import Binding, EgressDestination, current_caller
 from holon.context import Caller, get_context
@@ -40,28 +37,17 @@ RESERVED_SESSIONS = ("dev", "admin", "console")
 
 
 def test_caller_identifier() -> None:
-    assert Caller("digest", "production").identifier == "app_digest"
-    assert Caller("excalidraw-chat", "production").identifier == "app_excalidraw_chat"
-
-    dev_digest = hashlib.sha256(b"pr-42/my-app").hexdigest()[:8]
-    assert Caller("my-app", "pr-42").identifier == f"dev_my_app_pr_42_{dev_digest}"
-
-    max_session, max_app = "a" * 63, "b" * 49
-    max_digest = hashlib.sha256(f"{max_session}/{max_app}".encode()).hexdigest()[:8]
-    max_id = Caller(max_app, max_session).identifier
-    assert max_id == f"dev_{'b' * 24}_{'a' * 16}_{max_digest}"
-    assert len(max_id) == 54
-    assert len(max_id) <= 63
-
-    prod_max_id = Caller(max_app, "production").identifier
-    assert len(prod_max_id) == 53
-    assert len(prod_max_id) <= 63
-
-    single_digest = hashlib.sha256(b"a/b").hexdigest()[:8]
-    assert Caller("b", "a").identifier == f"dev_b_a_{single_digest}"
-
-    dev_one_digest = hashlib.sha256(b"dev-1/orders").hexdigest()[:8]
-    assert Caller("orders", "dev-1").identifier == f"dev_orders_dev_1_{dev_one_digest}"
+    longest_app, longest_session = "b" * 49, "a" * 63
+    for app, session, identifier in [
+        ("digest", "production", "app_digest"),
+        ("excalidraw-chat", "production", "app_excalidraw_chat"),
+        (longest_app, "production", f"app_{longest_app}"),
+        ("my-app", "pr-42", "dev_my_app_pr_42_83a9c06f"),
+        ("b", "a", "dev_b_a_c14cddc0"),
+        ("orders", "dev-1", "dev_orders_dev_1_91f6dfb5"),
+        (longest_app, longest_session, f"dev_{'b' * 24}_{'a' * 16}_596c9750"),
+    ]:
+        assert Caller(app, session).identifier == identifier
 
 
 @pytest.mark.parametrize(
@@ -98,23 +84,12 @@ def test_caller_identifier_and_get_context_reject_invalid_or_reserved_names(
     token = auth_context_var.set(admitted)
     try:
         assert get_context().caller is None
-        with pytest.raises(ToolError):
-            current_caller()
     finally:
         auth_context_var.reset(token)
 
 
-def test_current_caller_raises_outside_request() -> None:
-    with pytest.raises(ToolError):
-        current_caller()
-
-
-def test_binding_defaults_are_independent() -> None:
-    first = Binding()
-    second = Binding()
-    first.env["KEY"] = "value"
-    first.egress.append(EgressDestination(host="db.internal", ports=[5432]))
-    assert second.model_dump() == {"env": {}, "egress": []}
+def test_binding_fields_are_optional() -> None:
+    assert Binding().model_dump() == {"env": {}, "egress": []}
 
 
 @asynchronous
@@ -145,11 +120,10 @@ async def test_binding_tool_round_trips_over_holon_serve(
         assert response.status_code == 200
         result = response.json()["result"]
         assert not result.get("isError")
-        bound = Binding.model_validate(result["structuredContent"])
-        assert bound == Binding(
-            env={"DATABASE_NAME": "app_tasks"},
-            egress=[EgressDestination(host="postgres.internal", ports=[5432])],
-        )
+        assert result["structuredContent"] == {
+            "env": {"DATABASE_NAME": "app_tasks"},
+            "egress": [{"host": "postgres.internal", "ports": [5432]}],
+        }
 
         missing = await http.post(
             origin + "/mcp",

@@ -104,14 +104,14 @@ async def test_a_bind_tool_answers_the_calling_app() -> None:
         )
 
     async with connect(server, caller=Caller("tasks", "production")) as tasks:
-        bound = await tasks.call_tool("bind")
+        bound = await tasks.tools.call("bind")
         assert not bound.is_error
         assert bound.structured_content == {
             "env": {"DATABASE_NAME": "app_tasks"},
             "egress": [{"host": "postgres.internal", "ports": [5432]}],
         }
 
-        refused = await tasks.as_(None, caller=None).call_tool("bind")
+        refused = await tasks.as_(None, caller=None).tools.call("bind")
         assert refused.is_error
         assert (
             "Binding tools require a Holon caller context." in refused.content[0].text

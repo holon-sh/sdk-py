@@ -4,7 +4,6 @@ import signal
 import socket
 import subprocess
 import sys
-from functools import cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -12,7 +11,7 @@ from typing import Annotated, ClassVar
 
 import httpx2
 import pytest
-from generated import generated
+from generated import index
 from helpers import asynchronous, holon_context, mcp_request, served
 from mcp import Client
 from mcp.server import MCPServer
@@ -34,6 +33,7 @@ from starlette.datastructures import Headers
 from starlette.responses import RedirectResponse
 
 from holon.client import App as Dependency
+from holon.client import Link
 from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App, _asgi, load
 from holon.testing import connect
@@ -47,19 +47,20 @@ TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 IDENTITY = {"name": "caller", "version": "1"}
 
 
-@cache
-def tools(*names):
-    listed = [{"name": name, "inputSchema": {"type": "object"}} for name in names]
-    return generated(*listed)
+def tool(name, **properties):
+    return {
+        "name": name,
+        "inputSchema": {"type": "object", "properties": properties},
+    }
 
 
-async def call(url, tool, headers):
+async def call(url, name, headers):
     binding = {
         "endpoint": url,
         "http_client": lambda: httpx2.AsyncClient(headers=headers),
     }
-    peer = Dependency(IDENTITY, "peer", tools(tool), {"peer": binding})
-    return await peer.call_tool(getattr(peer.Tools, tool))
+    peer = Dependency(Link(IDENTITY, {"peer": binding}), "peer")
+    return await peer.tools.call(name)
 
 
 def inspector(seen):
@@ -209,43 +210,45 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         await during(context, start)
 
     ann, anonymous = holon_context(principal=PERSON), holon_context()
-    peer = Dependency(IDENTITY, "peer", tools("ping", "fail"))
+    servers = {"peer": [tool("ping"), tool("fail")]}
+    apps = index(Link(IDENTITY), servers)
     nobody = (None, None, None, "Bearer secret")
     async with served(recording) as peer_origin:
         monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
         bound = {"peer": {"endpoint": peer_origin + "/mcp"}}
-        explicit = Dependency(IDENTITY, "peer", tools("ping"), bound)
+        explicit = index(Link(IDENTITY, bound), servers)
         async with served(_asgi(App(serving))) as origin:
             for view, expected in [
-                (peer, (None, None, ann, "Bearer secret")),
-                (peer.act_as("bob", actor="  "), ("bob", None, None, "Bearer secret")),
-                (peer.act_as("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
-                (peer.as_app(), nobody),
+                (apps, (None, None, ann, "Bearer secret")),
+                (apps.act_as("bob", actor="  "), ("bob", None, None, "Bearer secret")),
+                (apps.act_as("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
+                (apps.as_app(), nobody),
+                (apps.as_app().using(timeout=5), nobody),
                 (explicit, (None, None, None, None)),
             ]:
-                assert (await during(ann, view.tools.ping))[1] == {expected}
+                assert (await during(ann, view.peer.ping))[1] == {expected}
             with monkeypatch.context() as unset:
                 unset.setenv("PEER_MCP_TOKEN", "")
-                _, reached = await during(ann, peer.tools.ping)
+                _, reached = await during(ann, apps.peer.ping)
                 assert reached == {(None, None, ann, None)}
 
             # A peer's error keeps its detail through a tool that does not catch it.
-            errored, _ = await during(ann, peer.tools.fail)
+            errored, _ = await during(ann, apps.peer.fail)
             assert errored.is_error
             assert "https://example.com/auth" in errored.content[0].text
 
             expired = holon_context(principal=PERSON, exp=1)
-            refused, reached = await during(expired, peer.tools.ping)
+            refused, reached = await during(expired, apps.peer.ping)
             assert refused.is_error and not reached
 
             received.clear()
             with pytest.raises(RuntimeError):  # On the platform, but in no request.
-                await peer.tools.ping()
+                await apps.peer.ping()
             assert not received
 
-            bob = peer.act_as("bob")
-            for context, view in [(ann, peer), (ann, bob), (anonymous, peer)]:
-                await after(context, view.tools.ping)
+            bob = apps.act_as("bob")
+            for context, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
+                await after(context, view.peer.ping)
 
         received.clear()
         ended.set()
@@ -257,7 +260,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         assert received == {("bob", None, None, "Bearer secret"), nobody}
 
     with pytest.raises(ValueError):
-        peer.act_as("   ")
+        apps.act_as("   ")
     with pytest.raises(TypeError):
         explicit.act_as("bob")
 
@@ -273,7 +276,7 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
     async with served(moved) as origin:
         monkeypatch.setenv("PEER_MCP_URL", origin + "/mcp")
         with pytest.raises(MCPError):
-            await Dependency(IDENTITY, "peer", tools("ping")).tools.ping()
+            await Dependency(Link(IDENTITY), "peer").tools.call("ping")
     assert reached == ["/mcp"]
 
 
@@ -294,7 +297,7 @@ async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_reque
         return "unlocked"
 
     async with connect(server, caller=Caller("alpha", "production")) as alpha:
-        asked = await alpha.call_tool("unlock")
+        asked = await alpha.tools.call("unlock")
         [key] = asked.input_requests
         confirmed = {
             "request_state": asked.request_state,
@@ -304,9 +307,9 @@ async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_reque
         }
         gamma = alpha.as_(None, caller=Caller("gamma", "production"))
         with pytest.raises(MCPError):
-            await gamma.call_tool("unlock", **confirmed)
+            await gamma.tools.call("unlock", **confirmed)
         assert authenticated == []
-        await alpha.call_tool("unlock", **confirmed)
+        await alpha.tools.call("unlock", **confirmed)
         assert authenticated == [False]
 
 
@@ -320,16 +323,11 @@ async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
         seen.append(ctx.headers.get("mcp-param-tenant"))
         return tenant
 
-    properties = {"tenant": {"type": "string", "x-mcp-header": "Tenant"}}
-    routed = {
-        "name": "query",
-        "inputSchema": {"type": "object", "properties": properties},
-    }
+    tenant = {"type": "string", "x-mcp-header": "Tenant"}
+    apps = index(Link(IDENTITY), {"routed": [tool("query", tenant=tenant)]})
     async with served(_asgi(App(server))) as origin:
         monkeypatch.setenv("ROUTED_MCP_URL", origin + "/mcp")
-        await Dependency(IDENTITY, "routed", generated(routed)).tools.query(
-            tenant="acme"
-        )
+        await apps.routed.query(tenant="acme")
     assert seen == ["acme"]
 
 

@@ -1,12 +1,12 @@
 import base64
 
 import pytest
-from generated import generated
+from generated import index
 from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
 
-from holon.client import App
+from holon.client import Link
 from holon.ext.files import downloads
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -77,14 +77,11 @@ def serve(reply, log):
 async def run(act, reply):
     log = []
     app = serve(reply, log)
-    orders = App(
-        {"name": "checkout", "version": "1"},
-        "orders",
-        generated({"name": "ship", "inputSchema": {"type": "object"}}),
-        {"orders": asgi_binding(app)},
-    )
+    link = Link({"name": "checkout", "version": "1"}, {"orders": asgi_binding(app)})
+    ship = {"name": "ship", "inputSchema": {"type": "object"}}
+    apps = index(link, {"orders": [ship]})
     async with app.router.lifespan_context(app):
-        return await act(orders), log
+        return await act(apps.orders), log
 
 
 def shape(outcome):
@@ -95,70 +92,70 @@ def shape(outcome):
 
 
 def get(orders):
-    return orders.get_task(ID)
+    return orders.tasks.get(ID)
 
 
 def start(orders):
-    return orders.start_task(orders.Tools.ship, id="A-1")
+    return orders.tasks.start("ship", {"id": "A-1"})
 
 
 CASES = {
     "an ordinary call declares nothing and gets the direct answer": (
-        lambda orders: orders.call_tool(orders.Tools.ship, id="A-1"),
+        lambda orders: orders.tools.call("ship", {"id": "A-1"}),
         {"resultType": "complete", **SHIPPED},
         ("CallToolResult", RETURNED),
         ("tools/call", "ship", False, CALLED),
     ),
-    "start_task declares tasks and returns the task unchanged": (
+    "tasks.start declares tasks and returns the task unchanged": (
         start,
         {**task("working"), "resultType": "task"},
         ("CreateTaskResult", {**task("working"), "resultType": "task"}),
         ("tools/call", "ship", True, CALLED),
     ),
-    "start_task returns a direct answer unchanged": (
+    "tasks.start returns a direct answer unchanged": (
         start,
         {"resultType": "complete", **SHIPPED},
         ("CallToolResult", RETURNED),
         ("tools/call", "ship", True, CALLED),
     ),
-    "start_task returns a question sent beside content as the question": (
+    "tasks.start returns a question sent beside content as the question": (
         start,
         {"resultType": "input_required", "content": [], **QUESTION},
         ("InputRequiredResult", {"resultType": "input_required", **QUESTION}),
         ("tools/call", "ship", True, CALLED),
     ),
-    "get_task returns a working task": (
+    "tasks.get returns a working task": (
         get,
         {"resultType": "complete", **task("working", statusMessage="Round 1")},
         ("WorkingTask", task("working", statusMessage="Round 1")),
         ("tasks/get", ID, True, NAMED),
     ),
-    "get_task returns a task's questions": (
+    "tasks.get returns a task's questions": (
         get,
         {"resultType": "complete", **task("input_required", inputRequests=ASKED)},
         ("InputRequiredTask", task("input_required", inputRequests=ASKED)),
         ("tasks/get", ID, True, NAMED),
     ),
-    "get_task returns a failed task's error": (
+    "tasks.get returns a failed task's error": (
         get,
         {"resultType": "complete", **task("failed", error=UNKNOWN)},
         ("FailedTask", task("failed", error=UNKNOWN)),
         ("tasks/get", ID, True, NAMED),
     ),
-    "get_task returns a cancelled task": (
+    "tasks.get returns a cancelled task": (
         get,
         {"resultType": "complete", **task("cancelled")},
         ("CancelledTask", task("cancelled")),
         ("tasks/get", ID, True, NAMED),
     ),
-    "update_task sends the answers": (
-        lambda orders: orders.update_task(ID, ANSWER),
+    "tasks.update sends the answers": (
+        lambda orders: orders.tasks.update(ID, ANSWER),
         {"resultType": "complete"},
         None,
         ("tasks/update", ID, True, {**NAMED, "inputResponses": ANSWER}),
     ),
-    "cancel_task sends the cancel": (
-        lambda orders: orders.cancel_task(ID),
+    "tasks.cancel sends the cancel": (
+        lambda orders: orders.tasks.cancel(ID),
         {"resultType": "complete"},
         None,
         ("tasks/cancel", ID, True, NAMED),
@@ -180,7 +177,7 @@ async def test_each_call_sends_one_request_and_returns_the_answer_unchanged(
 @asynchronous
 async def test_the_file_a_completed_task_returns_is_listed():
     async def fetch(orders):
-        completed = await orders.get_task(ID)
+        completed = await orders.tasks.get(ID)
         [download] = downloads(completed.result)
         return download.name, await download.read()
 

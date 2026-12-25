@@ -54,25 +54,55 @@ This checks your calls against each server's tools. A misspelled tool name or a 
 ```python
 from holon.apps import apps
 
-await apps.huggingface.tools.hub_repo_search(query="llama")
+await apps.huggingface.hub_repo_search(query="llama")
 
-await apps.huggingface.tools.hub_repo_search(limit="3")
+await apps.huggingface.hub_repo_search(limit="3")
 # error: Argument "limit" to "hub_repo_search" of "Huggingface" has incompatible type "str"; expected "float"  [arg-type]
 
-await apps.huggingface.tools.hub_repo_details()
+await apps.huggingface.hub_repo_details()
 # error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
 
-await apps.huggingface.tools.hub_search(query="llama")
-# error: "Huggingface" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
+await apps.huggingface.hub_search(query="llama")
+# error: "_HuggingfaceClient" has no attribute "hub_search"  [attr-defined]
+```
+
+### Calling a tool by name
+
+Beside a method per tool, the client of another app has `tools` and `tasks`:
+
+```python
+# The whole result, also of a tool that failed:
+result = await apps.huggingface.tools.call("hub_repo_search", {"query": "llama"})
+catalog = await apps.huggingface.tools.list()
+
+# A result or a CreateTaskResult, as the server decides:
+started = await apps.video.tasks.start("render", {"scene": scene})
+task = await apps.video.tasks.get(task_id)
+```
+
+Options go on the set of apps, for every call made through it:
+
+```python
+await apps.using(timeout=20).huggingface.hub_repo_search(query="llama")
+await apps.using(meta={"example.com/person": "theo"}).slack.search(query="q")
+await apps.using(elicit=ask).slack.post_message(channel=channel, text=text)
+```
+
+`prepare` returns a call as data, for another app to run with `tools.call`:
+
+```python
+from holon.client import prepare
+
+call = prepare(apps.slack.post_message, channel=channel, text=text)
 ```
 
 ## Acting on behalf of a user or the app
 
-Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, narrow the client view:
+Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, say so on the set of apps:
 
 ```python
-await apps.agent.act_as(subject).tools.run(prompt=prompt)
-await apps.agent.as_app().tools.health()
+await apps.act_as(subject).agent.run(prompt=prompt)
+await apps.as_app().agent.health()
 ```
 
 Pass `actor="<other-app>"` to `act_as` only when acting on behalf of another app whose `mayAct` lists this app.

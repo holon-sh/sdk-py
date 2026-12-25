@@ -1,11 +1,21 @@
 import asyncio
 
 import pytest
-from generated import generated
+from generated import generated, index
 from helpers import asgi_binding, asynchronous
+from mcp import RequestTimeoutError
 from mcp.server.lowlevel import Server
 
-from holon.client import App, Own, ToolCall, ToolCallError
+from holon.client import (
+    App,
+    Apps,
+    Link,
+    Own,
+    ToolCall,
+    ToolCallError,
+    Unread,
+    prepare,
+)
 from holon.ext.files import File
 from holon.testing import decline
 
@@ -31,37 +41,61 @@ async def test_a_prepared_call_travels_as_data_and_the_app_that_receives_it_runs
     app = answering(record)
     bindings = dict.fromkeys(("approvals", "planner"), asgi_binding(app))
     request = {"name": "request", "inputSchema": {"type": "object"}}
-    approvals = App(IDENTITY, "approvals", generated(request), bindings)
+    apps = index(Link(IDENTITY, bindings), {"approvals": [request]})
     plan_week = {"name": "plan.week", "inputSchema": {"type": "object"}}
-    own = Own("planner", generated(plan_week))
-    planner = App(IDENTITY, "planner", bindings=bindings)
+    week = generated(plan_week)
+    own = type("Client", (Own, week), {})("planner", week)
+    planner = App(Link(IDENTITY, bindings), "planner")
+    arguments = dict.fromkeys(("listed", "method", "name", "self", "tool"), 12)
 
     async with app.router.lifespan_context(app):
-        prepared = own.prepare(own.Tools.plan_week, week=12)
-        await approvals.tools.request(calls=[prepared])
-        [(_, arguments)] = received
-        [carried] = arguments["calls"]
+        prepared = prepare(own.plan_week, **arguments)
+        await apps.approvals.request(calls=[prepared])
+        [(_, sent)] = received
+        [carried] = sent["calls"]
         assert carried == {
             "app": "planner",
             "name": "plan.week",
-            "arguments": {"week": 12},
+            "arguments": arguments,
         }
-        await planner.call_tool(ToolCall(carried))
-        assert received[1:] == [("plan.week", {"week": 12})]
+        await planner.tools.call(ToolCall(carried))
+        assert received[1:] == [("plan.week", arguments)]
 
+        with pytest.raises(ValueError, match="targets app 'planner'"):
+            await apps.approvals.tools.call(prepared)
+        with pytest.raises(TypeError, match="carries its own arguments"):
+            await planner.tools.call(prepared, {"week": 13})
         with pytest.raises(ValueError):
-            await approvals.call_tool(prepared)
-        with pytest.raises(TypeError):
-            await planner.call_tool(prepared, None, week=13)
-        with pytest.raises(ValueError):
-            unsendable = own.prepare(own.Tools.plan_week, notes=File(b"x"))
-            await approvals.tools.request(calls=[unsendable])
+            unsendable = prepare(own.plan_week, notes=File(b"x"))
+            await apps.approvals.request(calls=[unsendable])
+        with pytest.raises(TypeError, match="call the function itself"):
+            await own.plan_week(week=12)
     assert len(received) == 2
 
 
+def test_only_a_tool_of_a_client_is_prepared():
+    listed = {"name": "ping", "inputSchema": {"type": "object"}}
+    peer = index(Link(IDENTITY), {"peer": [listed]}).peer
+
+    async def ping():
+        """Ping."""
+
+    for other in (
+        ping,
+        peer.tools.call,
+        peer.__getattr__,
+        peer.__repr__,
+        type(peer).ping,
+        "ping",
+    ):
+        with pytest.raises(TypeError, match="not a method of a client"):
+            prepare(other)
+    assert isinstance(prepare(Unread().ping, week=12), ToolCall)
+
+
 @asynchronous
-async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs():
-    calls = []
+async def test_a_list_reads_every_page_a_file_call_up_to_its_tool_and_none_forever():
+    calls, table = [], {"file": {"type": "object", "x-mcp-file": {}}}
 
     def page(name, properties, **more):
         schema = {"type": "object", "properties": properties}
@@ -72,17 +106,19 @@ async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs
     async def paged(cursor):
         if cursor is None:
             return page("health", {}, nextCursor="")
-        return page("save", {"file": {"type": "object", "x-mcp-file": {}}})
+        return page("save", table)
 
     async def looping(cursor):
         return page("health", {}, nextCursor="again")
 
-    async def stalled(cursor):
-        await asyncio.Event().wait()
+    async def looping_after(cursor):
+        return page("save", table, nextCursor="again")
 
-    listing = paged
+    listing, stalled = paged, False
 
     async def handle(ctx, call_next):
+        if stalled:
+            await asyncio.Event().wait()
         if ctx.method == "tools/list":
             return await listing((ctx.params or {}).get("cursor"))
         if ctx.method == "tools/call":
@@ -91,21 +127,37 @@ async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs
         return await call_next(ctx)
 
     app = answering(handle)
-    files = App(IDENTITY, "files", bindings={"files": asgi_binding(app)})
-    arguments = {"file": File(b"hi", name="a.txt")}
-    save = ToolCall(app="files", name="save", arguments=arguments)
+
+    class Unlisted(Apps):
+        def __init__(self, link):
+            super().__init__(link)
+            self.files = App(link, "files")
+
+    apps = Unlisted(Link(IDENTITY, {"files": asgi_binding(app)}))
+    save = "save", {"file": File(b"hi", name="a.txt")}
 
     async with app.router.lifespan_context(app):
-        await files.call_tool(save)
+        listed = await apps.files.tools.list()
+        assert [tool.name for tool in listed] == ["health", "save"]
+        await apps.files.tools.call(*save)
         listing = looping
-        with pytest.raises(RuntimeError):
-            await files.call_tool(save)
-        listing = stalled
-        with pytest.raises(TimeoutError):
-            await files.call_tool(save, {"timeout": 0.05})
+        with pytest.raises(RuntimeError, match="repeated cursor 'again'"):
+            await apps.files.tools.list()
+        with pytest.raises(RuntimeError, match="repeated cursor 'again'"):
+            await apps.files.tools.call(*save)
+        listing = looping_after
+        await apps.files.tools.call(*save)
+        stalled, hurried = True, apps.using(timeout=0.05).files
+        for waiting in (
+            hurried.tools.list(),
+            hurried.tools.call("health"),
+            hurried.tasks.start("health"),
+            hurried.tasks.get("1"),
+        ):
+            with pytest.raises(RequestTimeoutError):
+                await waiting
 
-    [sent] = calls
-    assert sent["file"]["name"] == "a.txt"
+    assert [sent["file"]["name"] for sent in calls] == ["a.txt", "a.txt"]
 
 
 @asynchronous
@@ -126,10 +178,11 @@ async def test_a_server_that_keeps_asking_raises_the_question():
 
     app = answering(ask)
     refund = {"name": "refund", "inputSchema": {"type": "object"}}
-    orders = App(IDENTITY, "orders", generated(refund), {"orders": asgi_binding(app)})
+    link = Link(IDENTITY, {"orders": asgi_binding(app)})
+    apps = index(link, {"orders": [refund]})
 
     async with app.router.lifespan_context(app):
         with pytest.raises(ToolCallError) as refused:
-            await orders.using({"elicit": decline}).refund()
+            await apps.using(elicit=decline).orders.refund()
     assert refused.value.result.input_requests
     assert refused.value.result.request_state == "asked"

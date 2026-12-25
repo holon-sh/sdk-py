@@ -36,6 +36,7 @@ class Export(TypedDict):
 def reports():
     app = App("com.example/reports", version="1", description="Reports")
     app.began, app.go, app.log = asyncio.Event(), asyncio.Event(), []
+    app.tidied = asyncio.Event()
 
     @app.fn.write(destructive=False, task=True)
     async def export_orders(store: str) -> Export:
@@ -46,6 +47,8 @@ def reports():
         try:
             await app.go.wait()
         except asyncio.CancelledError:
+            app.log.append(f"stopping {store}")
+            await app.tidied.wait()
             app.log.append(f"stopped {store}")
             raise
         if store == "late":
@@ -96,9 +99,14 @@ async def test_a_task_ends_as_cancelled_once_its_function_has_returned(monkeypat
         run = await start(apps.reports.export_orders, store="sf")
         await app.began.wait()
         await run.cancel()
+        # The function awaits what it cleans up, and cancelling it again does not cut that short.
+        await run.cancel()
+        assert await run.status() == Working(None)
+        assert app.log == ["stopping sf"]
+        app.tidied.set()
         with pytest.raises(TaskCancelled, match="reports.export_orders"):
             await run.result()
-    assert app.log == ["stopped sf"]
+    assert app.log == ["stopping sf", "stopped sf"]
 
 
 @asynchronous

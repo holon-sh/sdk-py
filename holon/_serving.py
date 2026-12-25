@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
@@ -41,7 +41,32 @@ class Call:
 
     now: bool = False
     failed: bool = False
-    scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
+    cancelled: bool = False
+    _running: asyncio.Task[Any] | None = None
+
+    def cancel(self) -> None:
+        """Cancel the function once. A cancel scope would also cancel each await that cleans up after it."""
+        if not self.cancelled:
+            self.cancelled = True
+            if self._running is not None:
+                self._running.cancel()
+
+    @contextmanager
+    def running(self) -> Iterator[None]:
+        """Run the function inside. If :meth:`cancel` ends it, what follows runs."""
+        task = asyncio.current_task()
+        assert task is not None
+        others = task.cancelling()
+        self._running = task
+        try:
+            yield
+        except asyncio.CancelledError:
+            if not self.cancelled or task.cancelling() - 1 > others:
+                raise
+        finally:
+            self._running = None
+            if self.cancelled:
+                task.uncancel()
 
 
 call: ContextVar[Call | None] = ContextVar("holon_call", default=None)
@@ -51,7 +76,7 @@ class Calls:
     """Answers the server's requests as Holon expects it to."""
 
     def __init__(self) -> None:
-        self._held: dict[str, anyio.CancelScope] = {}
+        self._held: dict[str, Call] = {}
 
     async def __call__(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
@@ -76,7 +101,7 @@ class Calls:
             )
         current, run = Call(now=meta.get(NOW) is True), meta.get(RUN)
         if isinstance(run, str):
-            self._held[run] = current.scope
+            self._held[run] = current
         within = call.set(current)
         try:
             result = await call_next(ctx)
@@ -91,9 +116,9 @@ class Calls:
     async def _cancel(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
     ) -> HandlerResult:
-        scope = self._held.get(str((ctx.params or {}).get("taskId")))
-        if scope is not None:
-            scope.cancel()
+        held = self._held.get(str((ctx.params or {}).get("taskId")))
+        if held is not None:
+            held.cancel()
             return {"resultType": "complete"}
         try:
             return await call_next(ctx)  # The app may keep tasks of its own.

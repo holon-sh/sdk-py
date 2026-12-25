@@ -49,6 +49,13 @@ class Written:
             f"Unable to serialize unknown type: {type(value)}"
         )
 
+    def alone(self, label: str) -> dict[str, Any]:
+        """Return the arguments for a request that carries no files."""
+        if self._files:
+            raise TypeError(f"{label} takes no File: only a call carries one.")
+        arguments: dict[str, Any] = json.loads(self._json)
+        return arguments
+
     async def inlined(self, client: Client, label: str) -> tuple[dict[str, Any], bool]:
         """Return the arguments, and whether their files have their bytes.
 

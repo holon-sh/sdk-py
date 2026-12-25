@@ -83,7 +83,6 @@ from typing import (
 )
 from uuid import uuid4
 
-import anyio.lowlevel
 import anyio.to_thread
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
 from mcp.server.apps import Apps
@@ -377,13 +376,17 @@ class _Start:
         read = list(inspect.signature(now, eval_str=True).parameters.values())
         others = [each for each in wire if each != "since"]
         contexts = (Context, RequestContext)
-        self._context = bool(read) and read[0].annotation in contexts
+        self._context = (
+            bool(read)
+            and read[0].annotation in contexts
+            and read[0].kind < inspect.Parameter.VAR_POSITIONAL
+        )
         by_name = read[self._context :]
         self._names = [each.name for each in by_name if each.kind in _BY_NAME]
         if len(self._names) != len(by_name) or not {*self._names} <= {*others}:
             raise TypeError(
                 "now takes the function's own arguments by the same names, "
-                f"without since: {others}. It can take a Context before them."
+                f"without since: {others}. It can take a Context before them, by position."
             )
         self._name, self._now, self._rows = name, now, rows
 
@@ -655,15 +658,15 @@ class _Function(FuncMetadata):
             if self.start is None:
                 raise MCPError(INVALID_PARAMS, f"{fn.__name__} is not an event source.")
             return _Answered(await self.start(arguments))
-        with call.scope:
-            await anyio.lowlevel.checkpoint_if_cancelled()
-            result = await super().call_fn(
-                fn, fn_is_async, arguments, arguments_to_pass_directly
-            )
-            if self.returns is not None:
-                return result
-            with _Running(fn.__name__, self.effect):
-                return await returned(result)
+        if not call.cancelled:
+            with call.running():
+                result = await super().call_fn(
+                    fn, fn_is_async, arguments, arguments_to_pass_directly
+                )
+                if self.returns is not None:
+                    return result
+                with _Running(fn.__name__, self.effect):
+                    return await returned(result)
         raise ToolError(f"{fn.__name__} was cancelled.")
 
     def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
@@ -808,8 +811,13 @@ def _build(
     if wire:
         _stated(schema, "arguments")
     schema.pop("title")
-    if marks_file(schema) and not _is_async(function):
-        raise TypeError("write async def, because reading a File is awaited.")
+    if marks_file(schema):
+        if now:
+            raise TypeError(
+                "now cannot go with a File, because a subscription carries no File."
+            )
+        if not _is_async(function):
+            raise TypeError("write async def, because reading a File is awaited.")
     inline_bytes(schema)
 
     output, returns, result = _output(name, hints["return"])
@@ -1016,7 +1024,8 @@ class App:
 
         Callers can start a function with ``task=True`` as a task, which goes on after they leave. Holon
         keeps the task: the function is an ordinary ``async def`` that returns its value, runs once, and is
-        cancelled as any coroutine is. A caller that awaits it gets its value as from any other function.
+        cancelled as any coroutine is, so that ``finally`` can await what it cleans up. A caller that awaits
+        it gets its value as from any other function.
 
         Callers can subscribe to a read with ``now``, an event source. It returns one list of rows, oldest
         first, each with an ``id`` that is its position: those after ``since``, or the first ones without

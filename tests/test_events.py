@@ -4,17 +4,20 @@ import asyncio
 import gc
 import random
 from contextlib import suppress
+from typing import Annotated
 
 import pytest
 from generated import contract, index
 from helpers import asynchronous, behind_holon, served
+from mcp import RequestTimeoutError
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, Notification
 from typing_extensions import TypedDict
 
-from holon.app import App, Context, Cursor, ToolError
+from holon.app import App, Context, Cursor, File, ToolError
 from holon.client import Event, Link, subscribe, watch
+from holon.ext.files import MaxSize
 from holon.testing import connect
 
 
@@ -180,6 +183,21 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
 
 
 @asynchronous
+async def test_a_subscription_that_cannot_begin_is_raised():
+    app, asked = scripted([HOLD])
+    async with served(app) as origin:
+        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
+        apps = index(Link({"name": "c", "version": "1"}, bound), {"shop": []})
+        with pytest.raises(TypeError, match=r"shop\.order_placed .* no File"):
+            await apps.shop.events.subscribe("order_placed", {"of": File(b"sf")})
+        assert asked == []
+        with pytest.raises(RequestTimeoutError, match=r"shop\.order_placed"):
+            async with asyncio.timeout(5):
+                await apps.using(timeout=0.2).shop.events.subscribe("order_placed")
+        assert len(asked) == 1
+
+
+@asynchronous
 async def test_a_subscription_that_nothing_holds_is_closed(monkeypatch):
     app, _ = scripted([active("a"), HOLD])
     async with served(app) as origin:
@@ -237,16 +255,23 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
 ROWS = list[Order]
 
 
-def declare(app, hint, returns, now=lambda store: 1, **options):
-    def source(store, since=None):
+def declare(app, hint, returns, now=lambda store: 1, store=str, **options):
+    async def source(store, since=None):
         """Rows."""
 
-    source.__annotations__ = {"store": str, "since": hint, "return": returns}
+    source.__annotations__ = {"store": store, "since": hint, "return": returns}
     app.fn.read(now=now, **options)(source)
 
 
 class NoId(TypedDict):
     name: str
+
+
+SMALL = Annotated[File, MaxSize(9)]
+
+
+def named(*, ctx: Context, store: str) -> int:
+    return 1
 
 
 class Two(TypedDict):
@@ -260,7 +285,9 @@ REFUSED = {
     "exactly one list, and this one holds 0": (Cursor | None, Order, {}),
     "rows that each have an id": (Cursor | None, list[NoId], {}),
     "by the same names": (Cursor | None, ROWS, {"now": lambda since: 1}),
+    "a Context before them, by position": (Cursor | None, ROWS, {"now": named}),
     "cannot go together": (Cursor | None, ROWS, {"task": True}),
+    "a subscription carries no File": (Cursor | None, ROWS, {"store": SMALL}),
 }
 
 

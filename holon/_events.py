@@ -12,8 +12,9 @@ from typing import Any, Generic, Literal, Self, TypeVar
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from mcp.shared.exceptions import MCPError
+from mcp.shared.exceptions import MCPError, RequestTimeoutError
 from mcp.types import (
+    REQUEST_TIMEOUT,
     ErrorData,
     JSONRPCError,
     JSONRPCNotification,
@@ -119,9 +120,10 @@ class _Stream:
         opening: Opening,
         cursor: str | None,
         ahead: MemoryObjectSendStream[_Next],
+        timeout: float | None,
     ) -> None:
         self._name, self._opening, self._ahead = name, opening, ahead
-        self._cursor = cursor
+        self._cursor, self._timeout = cursor, timeout
         self._active = False
         self.opened: asyncio.Future[str | None] = (
             asyncio.get_running_loop().create_future()
@@ -154,10 +156,15 @@ class _Stream:
             self.opened.set_exception(error)
 
     async def _relay(self, frames: Frames) -> None:
-        heartbeat = _HEARTBEAT
+        longest = self._timeout or 3 * _HEARTBEAT
         while True:
-            async with asyncio.timeout(3 * heartbeat):
-                frame = await anext(frames, None)
+            try:
+                async with asyncio.timeout(longest):
+                    frame = await anext(frames, None)
+            except TimeoutError:
+                raise RequestTimeoutError(
+                    REQUEST_TIMEOUT, f"The subscription to {self._name} timed out."
+                ) from None
             if frame is None:
                 if not self.opened.done():
                     raise RuntimeError(
@@ -168,7 +175,7 @@ class _Stream:
             match frame.method.removeprefix("notifications/events/"):
                 case "active":
                     active = _Active.model_validate(params)
-                    heartbeat = (active.heartbeat_ms or 0) / 1000 or _HEARTBEAT
+                    longest = 3 * ((active.heartbeat_ms or 0) / 1000 or _HEARTBEAT)
                     await self._begin(active)
                 case "event":
                     seen = _Occurrence.model_validate(params)
@@ -275,10 +282,14 @@ async def subscribed(
     opening: Opening,
     cursor: str | None,
     check: Callable[[Any], None] | None,
+    timeout: float | None,
 ) -> Subscription[Any]:
-    """Return a subscription once the server confirms it. Without a ``cursor``, it starts from now."""
+    """Return a subscription once the server confirms it, within ``timeout`` seconds.
+
+    Without a ``cursor``, it starts from now.
+    """
     send, receive = anyio.create_memory_object_stream[_Next](_AHEAD)
-    stream = _Stream(name, opening, cursor, send)
+    stream = _Stream(name, opening, cursor, send, timeout)
     reading = asyncio.create_task(stream.run())
     try:
         await asyncio.shield(stream.opened)

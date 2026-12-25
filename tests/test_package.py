@@ -53,12 +53,12 @@ LISTS = {
         tool("count", closed(), closed("total", total=INTEGER)),
     ],
 }
-# The CLI writes these types in place of flong's coroutines.
-CALLS = {
-    "open": "ReadCall[{0}]",
-    "placed": "EventCall[{0}, OutputId]",
-    "export": "TaskCall[{0}]",
-    "count": "ReadTaskCall[{0}]",
+# The CLI adds these parameters to flong's methods.
+MARKS = {
+    "open": "_: ReadMark = ...",
+    "placed": "_: ReadMark = ..., _event: EventMark[OutputId] = ...",
+    "export": "_: TaskMark = ...",
+    "count": "_: ReadMark | TaskMark = ...",
 }
 APPS = """
 from collections.abc import Mapping as _Mapping
@@ -185,6 +185,8 @@ REFUSED = {
     "create_apps({}).as_app()": "attr-defined",
     "create_apps({'orders': {'endpoint': 1}})": "typeddict-item",
     "class Client(App, Clashing): pass": "misc",
+    "apps.shop.export(store='sf')": "unused-coroutine",
+    "await apps.shop.export(TaskMark(), store='sf')": "call-arg",
     "await start(apps.shop.export)": "call-arg",
     "await start(apps.shop.export, store=1)": "arg-type",
     "await start(apps.shop.open, store='sf')": "arg-type",
@@ -196,7 +198,7 @@ REFUSED = {
 }
 MISUSE = """from check import dynamic, prepared
 from holon.apps import apps, create_apps
-from holon.client import App, prepare, start, subscribe, task, watch
+from holon.client import App, TaskMark, prepare, start, subscribe, task, watch
 class Clashing:
     async def tasks(self) -> None: pass
 def price_of(item: str) -> int: return 450
@@ -204,15 +206,11 @@ async def refused() -> None:
 """
 
 
-def with_calls(stub):
-    for name, call in CALLS.items():
-        written = rf"async (def {name}\(.*\)) -> (\w+):"
-        stub, changed = re.subn(
-            written, lambda m, call=call: f"{m[1]} -> {call.format(m[2])}:", stub
-        )
+def with_marks(stub):
+    for name, marks in MARKS.items():
+        stub, changed = re.subn(rf"(def {name}\(self), /", rf"\1, {marks}, /", stub)
         assert changed == 1
-    kinds = "ReadCall, EventCall, TaskCall, ReadTaskCall"
-    return f"from holon.client import {kinds}\n{stub}"
+    return f"from holon.client import EventMark, ReadMark, TaskMark\n{stub}"
 
 
 def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path):
@@ -221,7 +219,7 @@ def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path)
         (apps / name).mkdir(parents=True)
         for file, text in generate(name, tools).items():
             if (name, file) == ("shop", "__init__.pyi"):
-                text = with_calls(text)
+                text = with_marks(text)
             (apps / name / file).write_text(text)
     (apps / "__init__.py").write_text(APPS)
     (tmp_path / "check.py").write_text(CHECK)

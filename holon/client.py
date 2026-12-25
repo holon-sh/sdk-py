@@ -25,8 +25,10 @@ from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
+    Concatenate,
     Generic,
     Literal,
+    Never,
     NoReturn,
     NotRequired,
     ParamSpec,
@@ -143,22 +145,21 @@ __all__ = [
     "DetailedTask",
     "Done",
     "Event",
-    "EventCall",
+    "EventMark",
     "FailedTask",
     "InputRequiredTask",
     "Link",
     "ListedEvent",
     "NotATask",
     "Own",
-    "ReadCall",
-    "ReadTaskCall",
+    "ReadMark",
     "Subscription",
     "Task",
-    "TaskCall",
     "TaskCancelled",
     "TaskGone",
     "TaskInterrupted",
     "TaskLimitError",
+    "TaskMark",
     "TaskTimedOut",
     "ToolCall",
     "ToolCallError",
@@ -217,23 +218,25 @@ class ErrorResult(Protocol):
 ToolResult: TypeAlias = CompleteResult[Output] | ErrorResult | InputRequiredResult
 
 
-class ReadCall(Coroutine[Any, Any, Output_co]):
-    """What a function declared with ``app.fn.read`` returns: await it, or pass the function to :func:`watch`.
+class _Mark:
+    """The type of a parameter that tells type checkers what a function in ``holon.apps`` was declared as.
 
-    This and the types below are only how ``holon.apps`` types its functions. A call returns a coroutine.
+    Nobody passes one, so none can be made.
     """
 
-
-class TaskCall(Coroutine[Any, Any, Output_co]):
-    """What a function declared with ``task=True`` returns: await it, or pass the function to :func:`start`."""
+    def __init__(self, never: Never) -> None: ...
 
 
-class ReadTaskCall(ReadCall[Output_co], TaskCall[Output_co]):
-    """What an ``app.fn.read`` with ``task=True`` returns."""
+class ReadMark(_Mark):
+    """Marks a function declared with ``app.fn.read``, which :func:`watch` takes."""
 
 
-class EventCall(ReadCall[Output_co], Generic[Output_co, Row_co]):
-    """What an ``app.fn.read`` with ``now`` returns: await it, or pass the function to :func:`subscribe`."""
+class TaskMark(_Mark):
+    """Marks a function declared with ``task=True``, which :func:`start` and :func:`task` take."""
+
+
+class EventMark(_Mark, Generic[Row_co]):
+    """Marks an ``app.fn.read`` with ``now``, which :func:`subscribe` takes, and names the type of its rows."""
 
 
 class ToolCall(dict[str, object], Generic[Output_co]):
@@ -601,7 +604,8 @@ class _Peer:
             CLIENT_CAPABILITIES_META_KEY: {"extensions": {EVENTS: {}}},
         }
         propagate.inject(meta)
-        params = {"name": name, "arguments": dict(arguments), "_meta": meta}
+        sent = Written(arguments).alone(f"{self.name}.{name}")
+        params = {"name": name, "arguments": sent, "_meta": meta}
         if cursor is not None:
             params["cursor"] = cursor
         headers = {
@@ -617,8 +621,8 @@ class _Peer:
                 _plainly(transport) as (read, write),
                 aclosing(frames_of(read)) as frames,
             ):
-                sent = ClientMessageMetadata(headers=headers)
-                await write.send(SessionMessage(request, sent))
+                metadata = ClientMessageMetadata(headers=headers)
+                await write.send(SessionMessage(request, metadata))
                 yield frames
 
     @asynccontextmanager
@@ -841,7 +845,8 @@ class _Events:
     ) -> Subscription[Any]:
         """Subscribe to an event by the server's own name, after ``cursor`` or else from now."""
         opening = partial(self._peer.events, name, arguments or {})
-        return await subscribed(f"{self._peer.name}.{name}", opening, cursor, None)
+        label, timeout = f"{self._peer.name}.{name}", self._peer.options.timeout
+        return await subscribed(label, opening, cursor, None, timeout)
 
 
 class _Client:
@@ -1026,6 +1031,7 @@ class _Remote(Generic[Output]):
         cls,
         use: str,
         function: Callable[..., Coroutine[Any, Any, Output]],
+        /,
         *args: Any,
         **arguments: Any,
     ) -> _Remote[Output]:
@@ -1089,7 +1095,7 @@ class _Remote(Generic[Output]):
 
 
 async def start(
-    function: Callable[Arguments, TaskCall[Output]],
+    function: Callable[Concatenate[TaskMark, Arguments], Coroutine[Any, Any, Output]],
     /,
     *args: Arguments.args,
     **arguments: Arguments.kwargs,
@@ -1112,13 +1118,17 @@ async def start(
     return Task(await remote.start(), remote)
 
 
-def task(function: Callable[..., TaskCall[Output]], task_id: str, /) -> Task[Output]:
+def task(
+    function: Callable[Concatenate[TaskMark, ...], Coroutine[Any, Any, Output]],
+    task_id: str,
+    /,
+) -> Task[Output]:
     """Return the task that :func:`start` started, from its ``id`` and the function it runs. This asks nothing."""
     return Task(task_id, _Remote.of("task", function))
 
 
 def watch(
-    function: Callable[Arguments, ReadCall[Output]],
+    function: Callable[Concatenate[ReadMark, Arguments], Coroutine[Any, Any, Output]],
     /,
     *args: Arguments.args,
     **arguments: Arguments.kwargs,
@@ -1141,7 +1151,9 @@ def watch(
 
 
 async def subscribe(
-    function: Callable[Arguments, EventCall[Any, Row]],
+    function: Callable[
+        Concatenate[ReadMark, EventMark[Row], Arguments], Coroutine[Any, Any, object]
+    ],
     /,
     *args: Arguments.args,
     **arguments: Arguments.kwargs,
@@ -1166,4 +1178,5 @@ async def subscribe(
     remote.needs("now" in remote.peer.marks(remote.name), "now")
     cursor = remote.arguments.pop("since", None)
     opening = partial(remote.peer.events, remote.name, remote.arguments)
-    return await subscribed(remote.label, opening, cursor, remote.check_row)
+    timeout = remote.peer.options.timeout
+    return await subscribed(remote.label, opening, cursor, remote.check_row, timeout)

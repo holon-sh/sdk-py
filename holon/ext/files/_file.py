@@ -82,7 +82,11 @@ class File:
 
     async def read(self) -> bytes:
         """Return all of the file's bytes."""
-        return b"".join([chunk async for chunk in self.stream()])
+        raw = b"".join([chunk async for chunk in self.stream()])
+        if isinstance(self._source, AsyncIterable):
+            # An iterator gives its bytes once, and a watch sends the file with each read.
+            self._source = raw
+        return raw
 
     async def save(self, path: str | os.PathLike[str]) -> None:
         """Write the file to ``path``. Raises ``FileExistsError`` if something is there."""

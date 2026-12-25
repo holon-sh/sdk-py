@@ -5,6 +5,7 @@ import random
 import time
 from contextlib import asynccontextmanager
 from itertools import pairwise
+from typing import Annotated
 
 import httpx2
 import pytest
@@ -24,8 +25,9 @@ from mcp.types import LATEST_PROTOCOL_VERSION
 from typing_extensions import TypedDict
 
 import holon._watch
-from holon.app import App
+from holon.app import App, File
 from holon.client import Link, ToolCallError, watch
+from holon.ext.files import MaxSize
 from holon.serve import App as Served
 from holon.serve import _asgi
 
@@ -104,6 +106,33 @@ async def test_a_watch_gives_the_answer_at_once_and_after_each_change_until_it_i
             watch(apps.shop.place, id=1)
     # A watch goes to the app itself.
     assert holon.seen == []
+
+
+@asynchronous
+async def test_a_watch_sends_the_same_arguments_each_time(monkeypatch):
+    app = App("com.example/names", version="1", description="Names")
+    app.read = []
+
+    @app.fn.read
+    async def matching(
+        file: Annotated[File, MaxSize(9)], use: str, function: str, cls: str
+    ) -> int:
+        """Count what matches."""
+        app.read.append((await file.read(), use, function, cls))
+        return len(app.read)
+
+    async def chunks():
+        yield b"a"
+        yield b"bc"
+
+    async with behind_holon(monkeypatch, names=app) as (apps, _):
+        names = {"use": "u", "function": "f", "cls": "c"}
+        watching = watch(apps.names.matching, file=File(chunks(), size=3), **names)
+        assert await anext(watching) == {"result": 1}
+        await app.changed()
+        assert await anext(watching) == {"result": 2}
+        await watching.aclose()
+    assert app.read == [(b"abc", "u", "f", "c")] * 2
 
 
 @asynchronous

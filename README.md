@@ -77,6 +77,42 @@ await apps.agent.as_app().tools.health()
 
 Pass `actor="<other-app>"` to `act_as` only when acting on behalf of another app whose `mayAct` lists this app.
 
+## The caller
+
+A function's `Context` tells it who called:
+
+```python
+from holon.app import App, Context
+
+app = App()
+
+
+@app.fn.read
+def greet(ctx: Context) -> str:
+    """Greet the caller."""
+    return f"Hello, {ctx.principal.subject if ctx.principal else 'guest'}!"
+```
+
+`ctx.principal` is the signed-in user, or `None` when there is none. Outside a function, such as in a resource, `get_context()` from `holon.context` returns the same context.
+
+## A page in MCP Apps hosts
+
+An MCP Apps host can show your app's page next to a function's result. Give the app the page that [`holon-ui`](https://github.com/holon-sh/sdk-ui#building-the-page) built, and `page=True` to the functions that should open it:
+
+```python
+from pathlib import Path
+
+app = App(page=Path(__file__).parent / "dist")
+
+
+@app.fn.read(page=True)
+def list_orders() -> list[Order]:
+    """List the orders."""
+    return orders
+```
+
+With `meta={"ui": {"visibility": ["app"]}}` as well, hosts keep the function from their model and leave it to the page. Other clients can still call it.
+
 ## Community
 
 Ask questions and share what you're building on the [Holon Discord](https://discord.gg/jXExyBdy).

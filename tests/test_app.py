@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import functools
 import importlib
@@ -896,6 +897,37 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
         done = await answer(ada, ElicitResult(action="accept"))
         assert done.structured_content == {"value": "['a'] r1"}
         assert ran == ["delete"]
+
+
+@asynchronous
+async def test_a_confirmation_can_be_answered_at_any_instance_with_the_same_key(
+    monkeypatch,
+):
+    @contextlib.asynccontextmanager
+    async def instance(key):
+        monkeypatch.setenv("HOLON_REQUEST_STATE_KEY", key)
+        app = offering()
+        app.fn.write(confirm=lambda ctx, it: f"{it}?")(kept)
+        async with connect(app) as client:
+            yield functools.partial(client.call_tool, "kept", {"it": "a"})
+
+    shared, other = (base64.b64encode(byte * 32).decode() for byte in (b"a", b"b"))
+    async with instance(shared) as call:
+        asked = await call()
+    answer = {
+        "input_responses": dict.fromkeys(asked.input_requests, YES),
+        "request_state": asked.request_state,
+    }
+    async with instance(shared) as call:
+        assert (await call(**answer)).structured_content == {"result": "a"}
+    async with instance(other) as call:
+        with pytest.raises(MCPError, match="Invalid or expired requestState"):
+            await call(**answer)
+
+    for malformed in ("", "a" * 32, base64.b64encode(b"a" * 33).decode()):
+        with pytest.raises(ValueError, match="HOLON_REQUEST_STATE_KEY"):
+            async with instance(malformed):
+                pass
 
 
 @asynchronous

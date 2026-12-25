@@ -46,6 +46,7 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
         asyncio.run(sell_and_remove())
 """
 
+import base64
 import copy
 import dataclasses
 import functools
@@ -689,6 +690,19 @@ class _Server(MCPServer[Any]):
             raise ToolError(f"Invalid arguments: {wrong}") from cause
 
 
+def _request_state_key() -> bytes:
+    given = os.environ.get("HOLON_REQUEST_STATE_KEY")
+    if given is None:
+        return os.urandom(32)
+    try:
+        key = base64.b64decode(given, validate=True)
+    except ValueError:
+        key = b""
+    if len(key) != 32:
+        raise ValueError("HOLON_REQUEST_STATE_KEY must be 32 bytes in base64.")
+    return key
+
+
 def _server_json(directory: Path) -> Mapping[str, Any]:
     paths = [each / "server.json" for each in (directory, *directory.parents)]
     path = next(filter(Path.is_file, paths), None)
@@ -835,7 +849,7 @@ class App:
             extensions=extensions,
             middleware=[_accept_without_content],
             request_state_security=RequestStateSecurity(
-                keys=[os.urandom(32)], bind_principal=_who
+                keys=[_request_state_key()], bind_principal=_who
             ),
         )
         server.page = page

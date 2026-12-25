@@ -8,7 +8,6 @@ import textwrap
 from generated import generate
 
 import holon.app
-from holon.ext.files import file_input_schema
 
 STRING, INTEGER = {"type": "string"}, {"type": "integer"}
 
@@ -30,9 +29,6 @@ def tool(name, input, output=None):
 NAMES = ["arguments", "class", "name", "options", "order-id", "self", "timeout"]
 READ = closed("id", id=STRING, limit=INTEGER, **dict.fromkeys(NAMES, STRING))
 FIND = {"type": "object", "anyOf": [READ, closed("email", email=STRING)]}
-COVERS = {"type": "array", "items": file_input_schema()}
-SIGNED = file_input_schema(digest=True)
-UPLOAD = closed("signed", "covers", title=STRING, signed=SIGNED, covers=COVERS)
 TOTAL = closed("total", total={"type": "number"})
 LISTS = {
     "billing": [tool("charge", closed("amount", amount={"type": "number"}))],
@@ -41,7 +37,6 @@ LISTS = {
         tool("get-order", READ, TOTAL),
         tool("find", FIND),
         tool("ping", closed()),
-        tool("upload", UPLOAD),
     ],
     "planner": [tool("plan.week", closed("week", week=INTEGER))],
 }
@@ -90,7 +85,6 @@ from holon.apps.orders import Inputs, Outputs
 from holon.binding import Binding, EgressDestination, current_caller
 from holon.client import App, CreateTaskResult, DetailedTask, ToolCall, ToolResult
 from holon.context import Caller
-from holon.ext.files import File
 
 billing, orders, planner = apps.billing, apps.orders, apps.planner
 
@@ -115,16 +109,6 @@ async def run() -> float:
         task: DetailedTask = await orders.get_task(started.task_id)
     await create_apps({"orders": {"endpoint": "http://127.0.0.1:1"}}).orders.tools.ping()
     return output["total"]
-
-async def files() -> None:
-    cover = File("cover.png")
-    await orders.tools.upload(signed=File(b"x"), covers=[cover, File(b"x")])
-    await orders.call_tool(orders.Tools.upload, signed=File(b"x"), covers=[])
-    await orders.tools.upload(signed=cover, covers=[])  # type: ignore[arg-type]
-    await orders.tools.upload(signed=b"x", covers=[])  # type: ignore[arg-type]
-    await orders.tools.upload(signed=File(b"x"), covers=File(b"x"))  # type: ignore[arg-type]
-    await orders.tools.upload(title=File(b"x"), signed=File(b"x"), covers=[])  # type: ignore[arg-type]
-    await orders.call_tool(orders.Tools.upload, title=File(b"x"), signed=File(b"x"), covers=[])  # type: ignore[call-overload]
 
 async def invalid() -> None:
     await orders.tools.read(id=1)  # type: ignore[arg-type]

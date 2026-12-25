@@ -1,13 +1,13 @@
+import base64
+
 import pytest
 from generated import generated
 from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
-from starlette.responses import Response
-from starlette.routing import Route
 
 from holon.client import App
-from holon.ext.files import EXTENSION, downloads
+from holon.ext.files import downloads
 
 TASKS = "io.modelcontextprotocol/tasks"
 ID = "786512e2-9e0d-44bd-8f29-789f320fe840"
@@ -33,20 +33,16 @@ CALLED = {"name": "ship", "arguments": {"id": "A-1"}}
 NAMED = {"taskId": ID}
 LABEL = b"%PDF-1.7 label"
 LABELLED = {
-    **SHIPPED,
-    "_meta": {
-        EXTENSION: {
-            "downloads": [
-                {
-                    "path": "/files/label.pdf",
-                    "name": "label.pdf",
-                    "mimeType": "application/pdf",
-                    "size": len(LABEL),
-                    "credentials": "omit",
-                }
-            ]
+    "content": [
+        {
+            "type": "resource",
+            "resource": {
+                "uri": "file:///label%201.pdf",
+                "mimeType": "application/pdf",
+                "blob": base64.b64encode(LABEL).decode(),
+            },
         }
-    },
+    ]
 }
 
 
@@ -68,19 +64,13 @@ def serve(reply, log):
         meta = params.pop("_meta")[CLIENT_CAPABILITIES_META_KEY]
         declared = TASKS in meta.get("extensions", {})
         log.append((ctx.method, ctx.request.headers.get("mcp-name"), declared, params))
-        if reply.get("result") is LABELLED and EXTENSION not in meta["extensions"]:
-            return {**reply, "result": SHIPPED}
         return reply
-
-    async def label(request):
-        return Response(LABEL)
 
     server = Server("orders")
     server.middleware.insert(0, tasks)
     return server.streamable_http_app(
         stateless_http=True,
         json_response=True,
-        custom_starlette_routes=[Route("/mcp/files/label.pdf", label)],
     )
 
 
@@ -188,7 +178,7 @@ async def test_each_call_sends_one_request_and_returns_the_answer_unchanged(
 
 
 @asynchronous
-async def test_the_file_a_completed_task_returns_is_listed_and_fetched():
+async def test_the_file_a_completed_task_returns_is_listed():
     async def fetch(orders):
         completed = await orders.get_task(ID)
         [download] = downloads(completed.result)
@@ -198,4 +188,4 @@ async def test_the_file_a_completed_task_returns_is_listed_and_fetched():
         fetch, {"resultType": "complete", **task("completed", result=LABELLED)}
     )
 
-    assert fetched == ("label.pdf", LABEL)
+    assert fetched == ("label 1.pdf", LABEL)

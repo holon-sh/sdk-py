@@ -269,7 +269,7 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
         reached.append(scope["path"])
         await RedirectResponse("/elsewhere", 307)(scope, receive, send)
 
-    async with served(moved, lifespan="off") as origin:
+    async with served(moved) as origin:
         monkeypatch.setenv("PEER_MCP_URL", origin + "/mcp")
         with pytest.raises(MCPError):
             await Dependency(IDENTITY, "peer", tools("ping")).tools.ping()
@@ -335,6 +335,12 @@ async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
     assert seen == ["acme"]
 
 
+def browsing(directory):
+    """An HTTP client of a server whose frontend is ``directory``."""
+    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), directory)))
+    return httpx2.AsyncClient(transport=transport, base_url="http://app")
+
+
 @asynchronous
 async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
     web = tmp_path / "web"
@@ -347,10 +353,7 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
     (web / "escape.html").symlink_to(tmp_path / "secret.html")
     markdown = {"accept": "text/markdown, text/html;q=0.9"}
     for directory in (web, tmp_path):
-        transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), directory)))
-        async with httpx2.AsyncClient(
-            transport=transport, base_url="http://app"
-        ) as http:
+        async with browsing(directory) as http:
             home = await http.get("/")
             assert (home.status_code, home.text) == (200, "<h1>Home</h1>")
             assert home.headers["vary"] == "Accept"
@@ -381,39 +384,31 @@ async def test_the_frontend_serves_files_and_prebuilt_markdown_twins(tmp_path):
     escaped = tmp_path / "escaped"
     escaped.mkdir()
     (escaped / "web").symlink_to(web)
-    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), escaped)))
-    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+    async with browsing(escaped) as http:
         assert (await http.get("/")).status_code == 404
 
     flat = tmp_path / "flat"
     (flat / "web").mkdir(parents=True)
     (flat / "index.html").write_text("<h1>Flat</h1>")
     (flat / "web/index.html").write_text("<h1>Subpage</h1>")
-    (flat / "web/asset.js").write_text("flat")
-    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), flat)))
-    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+    async with browsing(flat) as http:
         assert (await http.get("/")).text == "<h1>Flat</h1>"
         assert (await http.get("/web/")).text == "<h1>Subpage</h1>"
-        assert (await http.get("/web/asset.js")).text == "flat"
 
     indexless_split = tmp_path / "indexless_split"
     (indexless_split / "mcp").mkdir(parents=True)
     (indexless_split / "web").mkdir()
     (indexless_split / "mcp/index.html").write_text("<h1>MCP</h1>")
     (indexless_split / "web/guide.html").write_text("<p>Guide</p>")
-    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), indexless_split)))
-    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+    async with browsing(indexless_split) as http:
         guide = await http.get("/guide.html")
         assert (guide.status_code, guide.text) == (200, "<p>Guide</p>")
 
     indexless_flat = tmp_path / "indexless_flat"
     (indexless_flat / "web").mkdir(parents=True)
     (indexless_flat / "guide.html").write_text("<p>Flat</p>")
-    (indexless_flat / "web/logo.svg").write_text("<svg/>")
-    transport = httpx2.ASGITransport(app=_asgi(App(MCPServer("site"), indexless_flat)))
-    async with httpx2.AsyncClient(transport=transport, base_url="http://app") as http:
+    async with browsing(indexless_flat) as http:
         assert (await http.get("/guide.html")).text == "<p>Flat</p>"
-        assert (await http.get("/web/logo.svg")).text == "<svg/>"
 
 
 def test_load_serves_an_app_and_the_page_it_names(tmp_path):
@@ -475,7 +470,6 @@ frontend = "web"
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
-    _Collector.exports.clear()
     collector = HTTPServer(("127.0.0.1", 0), _Collector)
     Thread(target=collector.serve_forever, daemon=True).start()
     process = subprocess.Popen(

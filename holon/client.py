@@ -66,7 +66,6 @@ from holon._generated import (
     Method,
     Output,
     definition,
-    definitions,
     named,
     validate,
 )
@@ -264,9 +263,7 @@ async def _find_tool(client: Client, name: str, timeout: float | None) -> Tool |
     seen: set[str] = set()
     with anyio.fail_after(timeout):
         for _ in range(1000):
-            params = (
-                PaginatedRequestParams(cursor=cursor) if cursor is not None else None
-            )
+            params = PaginatedRequestParams(cursor=cursor)
             page = await client.session.list_tools(params=params)
             for item in page.tools:
                 if item.name == name:
@@ -400,7 +397,6 @@ class App(Own[Tools], Generic[Tools]):
         bindings: Mapping[str, Binding] | None = None,
         *,
         annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
-        _override: _Identity | None = None,
     ) -> None: ...
     @overload
     def __init__(
@@ -411,7 +407,6 @@ class App(Own[Tools], Generic[Tools]):
         bindings: Mapping[str, Binding] | None = None,
         *,
         annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
-        _override: _Identity | None = None,
     ) -> None: ...
     def __init__(
         self,
@@ -421,7 +416,6 @@ class App(Own[Tools], Generic[Tools]):
         bindings: Mapping[str, Binding] | None = None,
         *,
         annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
-        _override: _Identity | None = None,
     ) -> None:
         resolved: type[Any] = _DynamicTools if tools is None else tools
         super().__init__(name, resolved)
@@ -429,7 +423,7 @@ class App(Own[Tools], Generic[Tools]):
         self._identity = identity
         self._bindings = bindings
         self._annotations = annotations or {}
-        self._override = _override
+        self._override: _Identity | None = None
 
     def act_as(self, subject: str, *, actor: str | None = None) -> App[Tools]:
         """Return a view of this app calling on behalf of ``subject`` (RFC 8693).
@@ -452,13 +446,11 @@ class App(Own[Tools], Generic[Tools]):
             raise TypeError(
                 "act_as and as_app are only available on environment-bound apps"
             )
-        return App(
-            self._identity,
-            self._name,
-            self.Tools,
-            annotations=self._annotations,
-            _override=override,
+        view = App(
+            self._identity, self._name, self.Tools, annotations=self._annotations
         )
+        view._override = override
+        return view
 
     def using(self, options: CallOptions) -> Tools:
         """Return the tools, called with ``options``."""
@@ -598,6 +590,7 @@ class App(Own[Tools], Generic[Tools]):
         extensions: Sequence[ClientExtension],
         decode: TypeAdapter[UploadRequiredResult | Reply],
     ) -> Reply:
+        label, timeout = f"{self._name}.{name}", options.get("timeout")
         hints = ToolAnnotations.model_validate(self._annotations.get(name, {}))
         # https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
         unsaid = hints.read_only_hint is None and hints.destructive_hint is None
@@ -605,37 +598,27 @@ class App(Own[Tools], Generic[Tools]):
             effect: _Effect = (
                 "write" if hints.destructive_hint is False else "destructive"
             )
-            _check_call(effect, f"{self._name}.{name}")
-        async with self._session(
-            options.get("timeout"), f"{self._name}.{name}", extensions
-        ) as (client, transfers):
-            listed = [
-                Tool.model_validate({"inputSchema": {"type": "object"}, **tool})
-                for tool in definitions(self.Tools)
-                if tool["name"] == name
-            ]
-            if listed:
+            _check_call(effect, label)
+        async with self._session(timeout, label, extensions) as (client, transfers):
+            tool: Tool | None = None
+            if listed := definition(self.Tools, name):
+                tool = Tool.model_validate(listed)
                 client.session._absorb_tool_listing(
-                    ListToolsResult(tools=listed), complete=True
+                    ListToolsResult(tools=[tool]), complete=True
                 )
             if holds_file(arguments):
-                tool_def = definition(self.Tools, name)
-                if tool_def is not None:
-                    schema: Mapping[str, Any] = tool_def["inputSchema"]
-                else:
-                    matched = await _find_tool(client, name, options.get("timeout"))
-                    if matched is None:
-                        raise ValueError(f"Unknown tool {self._name}.{name}.")
-                    schema = matched.input_schema
+                tool = tool or await _find_tool(client, name, timeout)
+                if tool is None:
+                    raise ValueError(f"Unknown tool {label}.")
                 arguments = await transfers.prepare(
-                    client, schema, arguments, timeout=options.get("timeout")
+                    client, tool.input_schema, arguments, timeout
                 )
             result = await _send(client, name, arguments, options, transfers, decode)
         if isinstance(result, CallToolResult):
             remember(result, transfers)
             if not result.is_error:
-                label = f"structured output from {self._name}.{name}"
-                validate(self.Tools, name, result.structured_content, label)
+                output = f"structured output from {label}"
+                validate(self.Tools, name, result.structured_content, output)
         return result
 
     async def _task(

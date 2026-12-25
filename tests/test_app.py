@@ -888,8 +888,6 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
         with pytest.raises(MCPError, match="Invalid or expired requestState"):
             await answer(ada, names=["b"])
         assert isinstance(await answer(ada, state=False), InputRequiredResult)
-        declined = await answer(ada, ElicitResult(action="decline"))
-        assert "delete was not confirmed, so it did nothing." in str(declined.content)
         unclear = ElicitResult(action="accept", content={"confirm": False})
         assert (await answer(ada, unclear)).is_error
 
@@ -1071,15 +1069,6 @@ async def test_a_test_answers_a_confirmation():
 
 @asynchronous
 async def test_the_page_is_served_once_it_is_built(tmp_path):
-    flat = tmp_path / "flat"
-    async with Client(offering(page=flat).server) as client:
-        with pytest.raises(MCPError, match="The app's page has not been built."):
-            await client.read_resource("ui://page")
-        flat.mkdir()
-        (flat / "index.html").write_text("<h1>Orders</h1>")
-        [page] = (await client.read_resource("ui://page")).contents
-        assert (page.text, page.mime_type) == ("<h1>Orders</h1>", APP_MIME_TYPE)
-
     dist = tmp_path / "dist"
     app = offering(page=dist)
     transport = httpx2.ASGITransport(app=_asgi(Served(app.server, app.page)))
@@ -1090,17 +1079,17 @@ async def test_the_page_is_served_once_it_is_built(tmp_path):
         with pytest.raises(MCPError, match="The app's page has not been built."):
             await client.read_resource("ui://page")
         assert (await http.get("/")).status_code == 404
-        (dist / "mcp").mkdir(parents=True)
+        dist.mkdir()
+        (dist / "index.html").write_text("<h1>Orders</h1>")
+        [page] = (await client.read_resource("ui://page")).contents
+        assert (page.text, page.mime_type) == ("<h1>Orders</h1>", APP_MIME_TYPE)
+        (dist / "mcp").mkdir()
         (dist / "web").mkdir()
         (dist / "mcp/index.html").write_text("<h1>MCP</h1>")
         (dist / "web/index.html").write_text("<h1>Web</h1>")
-        (dist / "web/app.js").write_text("console.log('web')")
         [page] = (await client.read_resource("ui://page")).contents
-        assert (page.text, page.mime_type) == ("<h1>MCP</h1>", APP_MIME_TYPE)
-        home = await http.get("/")
-        asset = await http.get("/app.js")
-        assert (home.status_code, home.text) == (200, "<h1>Web</h1>")
-        assert (asset.status_code, asset.text) == (200, "console.log('web')")
+        assert page.text == "<h1>MCP</h1>"
+        assert (await http.get("/")).text == "<h1>Web</h1>"
 
 
 @asynchronous

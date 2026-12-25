@@ -172,7 +172,7 @@ def _received(value: Any, info: core_schema.ValidationInfo) -> File:
 
 
 def held(value: object) -> list[File]:
-    """Return each file in validated arguments, once for each place that holds one."""
+    """Return the files in validated arguments."""
     inside: Iterable[object] = ()
     if isinstance(value, File):
         return [value]

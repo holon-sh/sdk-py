@@ -542,8 +542,8 @@ class _Function(FuncMetadata):
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         taken = {name: getattr(arguments, field) for name, field in fields}
         # A file that is an argument's default was not sent, so it has no id.
-        sent = [ids[file] for file in held(taken) if file in ids] if ids else []
-        if len({*sent}) < len(sent):
+        sent = {file: ids[file] for file in held(taken) if file in ids} if ids else {}
+        if len({*sent.values()}) < len(sent):
             shared = PydanticCustomError("shared_id", "two files share an id")
             raise ValidationError.from_exception_data(
                 self.arg_model.__name__, [{"type": shared, "loc": ("id",), "input": {}}]

@@ -6,6 +6,7 @@ import hashlib
 import os
 import socket
 from contextlib import asynccontextmanager, suppress
+from functools import cached_property
 from typing import Annotated
 from urllib.parse import quote
 
@@ -201,6 +202,13 @@ async def test_a_file_counts_wherever_the_function_holds_it():
 
     class Batch(BaseModel):
         table: Csv = Field(exclude=True)
+
+        @cached_property
+        def first(self) -> File:
+            return self.table
+
+        def model_post_init(self, context: object) -> None:
+            assert self.first.size
 
     async def peek(ctx, cover, batch, last):
         return ask(f"Import {await batch.table.read()}?")

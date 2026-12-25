@@ -88,7 +88,8 @@ def _is_time(value: object) -> bool:
 
 @cache
 def _format_checker(stock: type[Validator]) -> FormatChecker:
-    checker = FormatChecker(stock.FORMAT_CHECKER.checkers)
+    checker = FormatChecker(())
+    checker.checkers.update(stock.FORMAT_CHECKER.checkers)
     if stock is not Draft3Validator:
         checker.checks("time", raises=ValueError)(_is_time)
     return checker

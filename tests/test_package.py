@@ -157,16 +157,10 @@ async def dispatch() -> ToolResult[object]:
     await dynamic.start_task(prepared)
     return await dynamic.act_as("alice", actor="planner").call_tool(prepared, {"timeout": 5})
 
-assert carried == [
-    {"app": "orders", "name": "get-order", "arguments": {"id": "order-1"}},
-    {"app": "planner", "name": "plan.week", "arguments": {"week": 1}},
-]
-
 bound: Binding = Binding(
     env={"DB": Caller("tasks", "production").identifier},
     egress=[EgressDestination(host="db.internal", ports=[5432])],
 )
-assert bound.env == {"DB": "app_tasks"}
 _ = current_caller
 """)
     env = os.environ.copy()

@@ -34,15 +34,10 @@ def asynchronous(test):
 
 
 @asynccontextmanager
-async def served(app, *, lifespan="auto"):
+async def served(app):
     sock = socket.create_server(("127.0.0.1", 0))
     server = uvicorn.Server(
-        uvicorn.Config(
-            app,
-            lifespan=lifespan,
-            log_level="warning",
-            timeout_graceful_shutdown=0,
-        )
+        uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=0)
     )
     task = asyncio.create_task(server.serve(sockets=[sock]))
     while not server.started:

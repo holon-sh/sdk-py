@@ -6,12 +6,19 @@ import ipaddress
 import math
 import re
 import sys
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterator,
+    Mapping,
+)
 from datetime import datetime, time
 from fractions import Fraction
 from functools import cache
 from types import coroutine
-from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar
+from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar, cast
 
 from jsonschema import (
     Draft3Validator,
@@ -167,6 +174,28 @@ def _exact_validator(stock: type[Validator]) -> type[Validator]:
             if check is inexact
         },
     )
+    base_evolve = cast(Any, exact).evolve
+
+    def _evolve(self: Any, **changes: Any) -> Any:
+        schema = changes.get("schema", self.schema)
+        if not isinstance(schema, Mapping) or "$schema" not in schema:
+            return base_evolve(self, **changes)
+        selected = validator_for(schema, default=stock)
+        format_checker = changes.get(
+            "format_checker",
+            _format_checker(selected)
+            if selected is not stock and self.format_checker is not None
+            else self.format_checker,
+        )
+        return cast(Any, _exact_validator(selected))(
+            schema=schema,
+            resolver=changes.get("resolver", self._ref_resolver),
+            format_checker=format_checker,
+            registry=changes.get("registry", self._registry),
+            _resolver=changes.get("_resolver", self._resolver),
+        )
+
+    cast(Any, exact).evolve = _evolve
     return exact
 
 

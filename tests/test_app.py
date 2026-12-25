@@ -316,6 +316,15 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             str, Field(json_schema_extra={"format": "email", "minLength": 10})
         ] = "alice@example.com",
         kg: Annotated[float, Field(multiple_of=0.01)] = 4.35,
+        step: Annotated[
+            float,
+            Field(
+                multiple_of=0.1,
+                json_schema_extra={
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+            ),
+        ] = 0.3,
         ratio: int | float = 1,  # noqa: PYI041
     ) -> str:
         """Order."""
@@ -363,6 +372,7 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             {"email": "user@[999.0.0.1]"},
             {"email": "user@[IPv6:fe80::1%eth0]"},
             {"kg": 4.355},
+            {"step": 0.7000000000000001},
             {"by_id": {"12345678123456781234567812345678": "ok"}},
             {"tagged": {"bad": 1}},
             {"custom_enum": {"z": 1}},
@@ -386,7 +396,11 @@ async def test_arguments_are_what_the_schema_says_or_refused():
                 "ratio": 1.0,
             },
             {"email": "user@[192.0.2.1]", "custom_enum": {"x": 1}},
-            {"email": "user@[IPv6:2001:db8::1]", "custom_const": {"only": 1}},
+            {
+                "email": "user@[IPv6:2001:db8::1]",
+                "custom_const": {"only": 1},
+                "step": 0.3,
+            },
         ]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
     with pytest.raises(ToolError, match="Invalid arguments"):

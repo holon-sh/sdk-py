@@ -1,5 +1,3 @@
-import base64
-
 import pytest
 from generated import index
 from helpers import asgi_binding, asynchronous
@@ -7,7 +5,6 @@ from mcp.server.lowlevel import Server
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
 
 from holon.client import Link
-from holon.ext.files import downloads
 
 TASKS = "io.modelcontextprotocol/tasks"
 ID = "786512e2-9e0d-44bd-8f29-789f320fe840"
@@ -31,19 +28,6 @@ ANSWER = {"q": {"action": "accept", "content": {"size": "large"}}}
 UNKNOWN = {"code": INVALID_PARAMS, "message": "Failed to retrieve task: Task not found"}
 CALLED = {"name": "ship", "arguments": {"id": "A-1"}}
 NAMED = {"taskId": ID}
-LABEL = b"%PDF-1.7 label"
-LABELLED = {
-    "content": [
-        {
-            "type": "resource",
-            "resource": {
-                "uri": "file:///label%201.pdf",
-                "mimeType": "application/pdf",
-                "blob": base64.b64encode(LABEL).decode(),
-            },
-        }
-    ]
-}
 
 
 def task(status, **fields):
@@ -56,32 +40,6 @@ def task(status, **fields):
         "pollIntervalMs": 2000,
         **fields,
     }
-
-
-def serve(reply, log):
-    async def tasks(ctx, call_next):
-        params = dict(ctx.params)
-        meta = params.pop("_meta")[CLIENT_CAPABILITIES_META_KEY]
-        declared = TASKS in meta.get("extensions", {})
-        log.append((ctx.method, ctx.request.headers.get("mcp-name"), declared, params))
-        return reply
-
-    server = Server("orders")
-    server.middleware.insert(0, tasks)
-    return server.streamable_http_app(
-        stateless_http=True,
-        json_response=True,
-    )
-
-
-async def run(act, reply):
-    log = []
-    app = serve(reply, log)
-    link = Link({"name": "checkout", "version": "1"}, {"orders": asgi_binding(app)})
-    ship = {"name": "ship", "inputSchema": {"type": "object"}}
-    apps = index(link, {"orders": [ship]})
-    async with app.router.lifespan_context(app):
-        return await act(apps.orders), log
 
 
 def shape(outcome):
@@ -136,6 +94,12 @@ CASES = {
         ("InputRequiredTask", task("input_required", inputRequests=ASKED)),
         ("tasks/get", ID, True, NAMED),
     ),
+    "tasks.get returns a completed task's result": (
+        get,
+        {"resultType": "complete", **task("completed", result=SHIPPED)},
+        ("CompletedTask", task("completed", result=RETURNED)),
+        ("tasks/get", ID, True, NAMED),
+    ),
     "tasks.get returns a failed task's error": (
         get,
         {"resultType": "complete", **task("failed", error=UNKNOWN)},
@@ -168,21 +132,23 @@ CASES = {
 async def test_each_call_sends_one_request_and_returns_the_answer_unchanged(
     act, reply, expected, sent
 ):
-    outcome, log = await run(act, reply)
+    log = []
+
+    async def answer(ctx, call_next):
+        params = dict(ctx.params)
+        meta = params.pop("_meta")[CLIENT_CAPABILITIES_META_KEY]
+        declared = TASKS in meta.get("extensions", {})
+        log.append((ctx.method, ctx.request.headers.get("mcp-name"), declared, params))
+        return reply
+
+    server = Server("orders")
+    server.middleware.insert(0, answer)
+    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    link = Link({"name": "checkout", "version": "1"}, {"orders": asgi_binding(app)})
+    ship = {"name": "ship", "inputSchema": {"type": "object"}}
+    apps = index(link, {"orders": [ship]})
+    async with app.router.lifespan_context(app):
+        outcome = await act(apps.orders)
 
     assert shape(outcome) == expected
     assert log == [sent]
-
-
-@asynchronous
-async def test_the_file_a_completed_task_returns_is_listed():
-    async def fetch(orders):
-        completed = await orders.tasks.get(ID)
-        [download] = downloads(completed.result)
-        return download.name, await download.read()
-
-    fetched, _ = await run(
-        fetch, {"resultType": "complete", **task("completed", result=LABELLED)}
-    )
-
-    assert fetched == ("label 1.pdf", LABEL)

@@ -649,9 +649,10 @@ class _Peer:
             raise RuntimeError(
                 f"Dependency {self.name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
             )
-        if through_holon and (holon := os.environ.get("HOLON_APPS_URL")):
-            endpoint = f"{holon.rstrip('/')}/{self.name}/mcp"
         token = os.environ.get(prefix + "TOKEN") or None
+        if through_holon and (holon := os.environ.get("HOLON_APPS_URL")):
+            # The token is for the app's own endpoint.
+            endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
         auth = _HolonAuth(options.override, token)
         return {
             "endpoint": endpoint,

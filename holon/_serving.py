@@ -19,7 +19,7 @@ from mcp.server.subscriptions import (
     ServerEvent,
 )
 from mcp.shared.exceptions import MCPError
-from mcp.types import INVALID_PARAMS
+from mcp.types import INVALID_PARAMS, METHOD_NOT_FOUND
 
 from holon._errors import FAILED
 from holon._started import NOT_A_TASK, TASK
@@ -59,7 +59,7 @@ class Calls:
         if ctx.method == "tools/call":
             return await self._answer(ctx, call_next)
         if ctx.method == "tasks/cancel":
-            return self._cancel(ctx.params or {})
+            return await self._cancel(ctx, call_next)
         if ctx.method == "subscriptions/listen":
             return await _until_the_caller_expires(ctx, call_next)
         return await call_next(ctx)
@@ -88,12 +88,19 @@ class Calls:
             return {**result, "_meta": {**(result.get("_meta") or {}), FAILED: True}}
         return result
 
-    def _cancel(self, params: Mapping[str, Any]) -> HandlerResult:
-        scope = self._held.get(str(params.get("taskId")))
-        if scope is None:
-            raise MCPError(INVALID_PARAMS, "Task not found")
-        scope.cancel()
-        return {"resultType": "complete"}
+    async def _cancel(
+        self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
+    ) -> HandlerResult:
+        scope = self._held.get(str((ctx.params or {}).get("taskId")))
+        if scope is not None:
+            scope.cancel()
+            return {"resultType": "complete"}
+        try:
+            return await call_next(ctx)  # The app may keep tasks of its own.
+        except MCPError as error:
+            if error.error.code != METHOD_NOT_FOUND:
+                raise
+            raise MCPError(INVALID_PARAMS, "Task not found") from None
 
 
 async def _until_the_caller_expires(

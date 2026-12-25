@@ -66,9 +66,12 @@ def reports():
 async def test_a_started_task_is_found_again_by_its_id_and_gives_its_value(monkeypatch):
     app = reports()
     async with behind_holon(monkeypatch, reports=app) as (apps, holon):
+        monkeypatch.setenv("REPORTS_MCP_TOKEN", "for the app itself")
         ada = apps.act_as("ada")
         run = await start(ada.reports.export_orders, store="sf")
-        assert holon.seen[-1][2]["x-holon-subject"] == "ada"
+        sent = holon.seen[-1][2]
+        assert sent["x-holon-subject"] == "ada"
+        assert "authorization" not in sent
         assert await run.status() == Working(None)
         later = task(apps.reports.export_orders, run.id)
         assert later == run

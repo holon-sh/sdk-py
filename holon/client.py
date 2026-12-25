@@ -89,7 +89,7 @@ from holon._tasks import (
     WorkingTask,
 )
 from holon.context import _check_call, _Effect, _request
-from holon.ext.files._client import FILES, Transfers, holds_file
+from holon.ext.files._client import FILES, Written
 
 __all__ = [
     "App",
@@ -314,21 +314,12 @@ async def _listed(
     raise RuntimeError("tools/list pagination exceeded page limit")
 
 
-async def _find_tool(
-    client: Client, name: str, meta: RequestParamsMeta | None
-) -> Tool | None:
-    async for tool in _listed(client, meta):
-        if tool.name == name:
-            return tool
-    return None
-
-
 async def _send(
     client: Client,
+    label: str,
     name: str,
-    arguments: dict[str, Any],
+    written: Written,
     options: _Options,
-    transfers: Transfers,
     decode: TypeAdapter[Reply],
     responses: InputResponses | None,
     state: str | None,
@@ -336,8 +327,11 @@ async def _send(
     elicit = options.elicit
     answered = 0
     refreshed = False
+    ready = False
     while True:
         try:
+            if not ready:
+                arguments, ready = await written.inlined(client, label)
             result = await client.session.send_request(
                 CallToolRequest(
                     params=CallToolRequestParams(
@@ -357,7 +351,9 @@ async def _send(
                 and not refreshed
             ):
                 refreshed = True
-                await _find_tool(client, name, options.meta)
+                async for tool in _listed(client, options.meta):
+                    if tool.name == name:
+                        break
                 continue
             raise
         if not (elicit and answered < 10 and isinstance(result, InputRequiredResult)):
@@ -373,8 +369,6 @@ async def _send(
             for key, req in requests.items()
             if isinstance(req, ElicitRequest)
         }
-        if result.request_state is None:
-            await transfers.attach(client, timeout=options.timeout)
         state = result.request_state
 
 
@@ -438,27 +432,19 @@ class _Peer:
                 "write" if hints.destructive_hint is False else "destructive"
             )
             _check_call(effect, label)
-        transfers = Transfers(label)
+        written = Written(sent)
         async with self._session(extensions) as client:
-            tool: Tool | None = None
             if self.tools and (listed := definition(self.tools, name)):
                 tool = Tool.model_validate(listed)
                 client.session._absorb_tool_listing(
                     ListToolsResult(tools=[tool]), complete=True
                 )
-            if holds_file(sent):
-                tool = tool or await _find_tool(client, name, options.meta)
-                if tool is None:
-                    raise ValueError(f"Unknown tool {label}.")
-                sent = await transfers.prepare(
-                    client, tool.input_schema, sent, options.timeout
-                )
             result = await _send(
                 client,
+                label,
                 name,
-                sent,
+                written,
                 options,
-                transfers,
                 decode,
                 input_responses,
                 request_state,
@@ -654,14 +640,6 @@ class _Tasks:
         await self._peer.task("tasks/cancel", params, EmptyResult)
 
 
-class _Resources:
-    pass
-
-
-class _Events:
-    pass
-
-
 class _Client:
     def __init__(
         self, name: str, tools: type[Generated] | None, caller: Caller
@@ -708,8 +686,6 @@ class App(_Client):
         _Client.__init__(self, name, tools, peer)
         self.tools = _Tools(peer)
         self.tasks = _Tasks(peer)
-        self.resources = _Resources()
-        self.events = _Events()
 
     if not TYPE_CHECKING:
 

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import re
 from collections.abc import Mapping
-from dataclasses import fields, is_dataclass
 from typing import Any
 from urllib.parse import unquote
 
-import anyio
 from mcp import Client
 from mcp.client.extension import advertise
 from mcp.server.mcpserver.exceptions import ToolError
@@ -17,121 +17,95 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import (
     BlobResourceContents,
     CallToolResult,
+    DiscoverRequest,
     DiscoverResult,
     EmbeddedResource,
 )
-from pydantic import BaseModel
+from pydantic_core import PydanticSerializationError, to_json
 
-from holon.ext.files._file import File, described
-from holon.ext.files._wire import EXTENSION, FileRules, b64url, declared, walk_files
+from holon.ext.files._file import File, described, noted
+from holon.ext.files._wire import EXTENSION, b64url, declared
 
 FILES = advertise(EXTENSION)
 
 
-class Transfers:
-    def __init__(self, label: str) -> None:
-        self.label = label
-        self._owed: list[tuple[File, dict[str, Any], bool]] = []
+class Written:
+    """A call's arguments as the MCP SDK writes them, which finds each file they hold."""
 
-    def _fail(self, reason: str) -> ToolError:
-        return ToolError(f"{self.label} did not run: {reason}")
-
-    async def _discover(
-        self, client: Client, timeout: float | None
-    ) -> Mapping[str, Any] | None:
-        try:
-            with anyio.fail_after(timeout):
-                raw = await client.session.send_discover(client.protocol_version)
-        except MCPError as error:
-            if error.error.code in (1001, 1002):
-                return None
-            raise
-        advertised = declared(DiscoverResult.model_validate(raw).capabilities)
-        if advertised is None:
-            raise self._fail("the server does not accept file arguments")
-        return advertised
-
-    async def prepare(
-        self,
-        client: Client,
-        schema: Mapping[str, Any],
-        arguments: dict[str, Any],
-        timeout: float | None = None,
-    ) -> dict[str, Any]:
-        sent: list[tuple[File, dict[str, Any], list[FileRules]]] = []
-
-        def place(value: Any, rules: list[FileRules]) -> Any:
-            if not isinstance(value, File):
-                return None
-            entry = described(value, f"file-{len(sent) + 1}")
-            sent.append((value, entry, rules))
-            return entry
-
-        replaced: dict[str, Any] = walk_files(
-            schema, arguments, place, holds=holds_file
+    def __init__(self, arguments: Mapping[str, object]) -> None:
+        self._files: dict[str, File] = {}
+        self._json = to_json(
+            arguments,
+            by_alias=True,
+            exclude_none=True,
+            context=self._files,
+            fallback=self._note,
         )
-        if holds_file(replaced):
-            raise ValueError(
-                f"{self.label}: a File was passed where the tool takes no file, or in "
-                "a model or dataclass instead of a dict"
-            )
-        for file, entry, alternatives in sent:
-            fitting = [
-                rules
-                for rules in alternatives
-                if rules.max_size is None or file.size <= rules.max_size
-            ]
-            if not fitting:
-                raise self._fail(f"{file} is larger than the tool accepts")
-            accepting = [
-                rules for rules in fitting if rules.accepts(file.mime_type, file.name)
-            ]
-            digest = any(rules.digest for rules in accepting or fitting)
-            self._owed.append((file, entry, digest))
-        await self.attach(client, timeout)
-        return replaced
 
-    async def attach(self, client: Client, timeout: float | None = None) -> None:
-        if not self._owed:
-            return
-        settings = await self._discover(client, timeout)
-        if settings is None:
-            return
-        most = settings.get("maxInlineBytes")
-        most = most if isinstance(most, int) else 0
-        if sum(file.size for file, *_ in self._owed) > most:
-            raise self._fail(f"its files are over {most} bytes, the most the app takes")
-        for file, entry, digest in self._owed:
-            raw = await file.read()
-            if digest:
+    def _note(self, value: Any) -> dict[str, Any]:
+        if isinstance(value, File):
+            return noted(value, self._files)
+        raise PydanticSerializationError(
+            f"Unable to serialize unknown type: {type(value)}"
+        )
+
+    async def inlined(self, client: Client, label: str) -> tuple[dict[str, Any], bool]:
+        """Return the arguments, and whether their files have their bytes.
+
+        The files go without them while Holon's gateway still wants an account connected or an app
+        allowed (codes 1001 and 1002), because it asks the person only in answer to a tool call.
+        """
+        ready = True
+        if self._files:
+            try:
+                server = await client.session.send_request(
+                    DiscoverRequest(), DiscoverResult
+                )
+            except MCPError as error:
+                if error.error.code not in (1001, 1002):
+                    raise
+                ready = False
+            else:
+                self._check(declared(server.capabilities), label)
+        sent: dict[str, dict[str, Any]] = {}
+        for key, file in self._files.items():
+            sent[key] = described(file, f"file-{len(sent) + 1}")
+            if ready:
+                raw = await file.read()
                 value = b64url(hashlib.sha256(raw).digest())
-                entry["digest"] = {"algorithm": "sha-256", "value": value}
-            if raw:
-                entry["data"] = base64.b64encode(raw).decode()
-        self._owed.clear()
+                sent[key]["digest"] = {"algorithm": "sha-256", "value": value}
+                if raw:
+                    sent[key]["data"] = base64.b64encode(raw).decode()
+        arguments = json.loads(
+            self._json, object_hook=lambda value: sent.get(str(value.get("id")), value)
+        )
+        return arguments, ready
 
-
-def holds_file(value: Any) -> bool:
-    if isinstance(value, BaseModel):
-        value = dict(BaseModel.__iter__(value))
-    elif is_dataclass(value) and not isinstance(value, type):
-        value = [getattr(value, each.name) for each in fields(value)]
-    if isinstance(value, dict):
-        value = list(value.values())
-    return isinstance(value, File) or (
-        isinstance(value, list | tuple) and any(map(holds_file, value))
-    )
+    def _check(self, settings: Mapping[str, Any] | None, label: str) -> None:
+        if settings is None:
+            raise ToolError(
+                f"{label} did not run: the server does not accept file arguments"
+            )
+        most = settings.get("maxInlineBytes")
+        most = most if isinstance(most, int | float) else 0
+        if sum(file.size for file in self._files.values()) > most:
+            raise ToolError(
+                f"{label} did not run: its files are over {most} bytes, the most the app takes"
+            )
 
 
 def downloads(result: CallToolResult) -> list[File]:
     """List the files a tool returned."""
-    return [
-        File(
-            base64.b64decode(blob.blob, validate=True),
-            name=unquote(blob.uri.rsplit("/", 1)[-1]),
-            mime_type=blob.mime_type,
-        )
-        for part in result.content
-        if isinstance(part, EmbeddedResource)
-        and isinstance(blob := part.resource, BlobResourceContents)
-    ]
+    files = []
+    for part in result.content:
+        if isinstance(part, EmbeddedResource):
+            held = part.resource
+            name = unquote(re.split("[?#]", held.uri)[0])
+            if isinstance(held, BlobResourceContents):
+                # Some encoders break it into lines.
+                raw = base64.b64decode("".join(held.blob.split()), validate=True)
+                files.append(File(raw, name=name, mime_type=held.mime_type))
+            else:
+                kind = held.mime_type or "text/plain"
+                files.append(File(held.text.encode(), name=name, mime_type=kind))
+    return files

@@ -20,7 +20,7 @@ from mcp.types import (
     EmbeddedResource,
 )
 
-from holon.ext.files._file import File, base_name, described
+from holon.ext.files._file import File, described
 from holon.ext.files._wire import EXTENSION, FileRules, b64url, declared, walk_files
 
 FILES = advertise(EXTENSION)
@@ -117,11 +117,11 @@ def holds_file(value: Any) -> bool:
 
 
 def downloads(result: CallToolResult) -> list[File]:
-    """List the files a tool returned. A file's name has no folder in it."""
+    """List the files a tool returned."""
     return [
         File(
             base64.b64decode(blob.blob, validate=True),
-            name=base_name(unquote(blob.uri.rsplit("/", 1)[-1])),
+            name=unquote(blob.uri.rsplit("/", 1)[-1]),
             mime_type=blob.mime_type,
         )
         for part in result.content

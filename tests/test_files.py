@@ -197,6 +197,7 @@ async def test_a_returned_file_is_embedded_whatever_its_size():
         """Export orders."""
         return File(b"x" * size, name=name, mime_type="text/csv")
 
+    assert app.server.extensions == {}
     async with connect(app) as client:
         for name, uri in [("é 1/2.csv", "%C3%A9%201%2F2.csv"), (None, "file")]:
             result = await client.call_tool("export", {"size": size, "name": name})

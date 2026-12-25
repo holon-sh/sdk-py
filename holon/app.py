@@ -896,7 +896,7 @@ class App:
             )
             extensions.append(apps)
         lifespan, tools = self._lifespan, list(self._tools.values())
-        if any(t.output_schema is None or marks_file(t.parameters) for t in tools):
+        if any(marks_file(tool.parameters) for tool in tools):
             extensions.append(files := Files(tools))
             middleware.append(files.list_tools)
         server = _Server(

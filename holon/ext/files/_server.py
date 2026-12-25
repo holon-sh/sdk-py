@@ -123,7 +123,7 @@ class Files(Extension):
 
     def settings(self) -> dict[str, Any]:
         most = (inline_bytes(tool.parameters) for tool in self._tools.values())
-        return {"maxInlineBytes": max(most, default=0)}
+        return {"maxInlineBytes": max(most)}
 
     async def intercept_tool_call(
         self,

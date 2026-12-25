@@ -6,7 +6,7 @@ import hashlib
 import os
 import socket
 from contextlib import asynccontextmanager, suppress
-from functools import cached_property
+from dataclasses import InitVar
 from typing import Annotated
 from urllib.parse import quote
 
@@ -198,26 +198,24 @@ async def test_a_question_can_name_a_file_and_only_the_function_can_read_it():
 
 @asynchronous
 async def test_a_file_counts_wherever_the_function_holds_it():
-    app = shop()
+    app, seen = shop(), []
 
-    class Batch(BaseModel):
-        table: Csv = Field(exclude=True)
+    @dataclass
+    class Batch:
+        table: InitVar[Csv]
 
-        @cached_property
-        def first(self) -> File:
-            return self.table
-
-        def model_post_init(self, context: object) -> None:
-            assert self.first.size
+        def __post_init__(self, table: File) -> None:
+            self.first, self.whole = table, self
 
     async def peek(ctx, cover, batch, last):
-        return ask(f"Import {await batch.table.read()}?")
+        seen.append(batch.first.name)
+        return ask(f"Import {await batch.first.read()}?")
 
     @app.fn.read
     async def merge(cover: Csv, batch: Batch, last: Csv = LAST) -> str:
         """Merge tables."""
         return b"".join(
-            [await part.read() for part in (cover, batch.table, last)]
+            [await part.read() for part in (cover, batch.first, last)]
         ).decode()
 
     @app.fn(confirm=peek)
@@ -229,7 +227,7 @@ async def test_a_file_counts_wherever_the_function_holds_it():
         merged = await client.tools.call("merge", sent)
         assert merged.structured_content == {"result": "a,ba,b-"}
         pried = await client.tools.call("pry", sent)
-        assert pried.is_error
+        assert pried.is_error and seen == ["q3.csv"]
         shared = await client.tools.call("merge", {**sent, "batch": {"table": entry()}})
         assert shared.is_error
 

@@ -16,7 +16,7 @@ from mcp.types import (
     TextContent,
 )
 
-from holon.ext.files._file import File, held, marks_file
+from holon.ext.files._file import File, marks_file
 from holon.ext.files._wire import EXTENSION, declared
 
 
@@ -26,13 +26,11 @@ class _Unread:
 
 
 def unread(arguments: dict[str, Any]) -> dict[str, Any]:
-    hidden: dict[int, Any] = {
-        id(file): File(
-            _Unread(), name=file.name, mime_type=file.mime_type, size=file.size
-        )
-        for file in held(arguments)
-    }
-    return copy.deepcopy(arguments, hidden)
+    def hidden(file: File) -> File:
+        return File(_Unread(), name=file.name, mime_type=file.mime_type, size=file.size)
+
+    memo: dict[Any, Any] = {File: hidden}
+    return copy.deepcopy(arguments, memo)
 
 
 async def returned(file: Any) -> CallToolResult:

@@ -4,9 +4,8 @@ import base64
 import mimetypes
 import os
 import re
-from collections import deque
-from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
-from dataclasses import fields, is_dataclass
+from collections import Counter
+from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -62,6 +61,10 @@ class File:
         return (
             f"File(name={self.name!r}, mime_type={self.mime_type!r}, size={self.size})"
         )
+
+    def __deepcopy__(self, memo: dict[Any, Any]) -> File:
+        # ``unread`` puts in the memo what stands for each file in its copy.
+        return memo[File](self) if File in memo else self
 
     async def stream(self) -> AsyncIterator[bytes]:
         """Yield the file's bytes. Raises ``ToolError`` if there are not exactly ``size``."""
@@ -165,26 +168,21 @@ def _received(value: Any, info: core_schema.ValidationInfo) -> File:
     raw = base64.b64decode(sent.data, validate=True)
     if len(raw) != sent.size:
         raise ValueError(f"the file needs its {sent.size} bytes in data, as base64")
-    file = File(raw, name=sent.name, mime_type=sent.mimeType)
-    if info.context is not None:
-        info.context[file] = sent.id
-    return file
+    if isinstance(info.context, Counter) and info.context[sent.id] > 1:
+        raise ValueError("two files share an id")
+    return File(raw, name=sent.name, mime_type=sent.mimeType)
 
 
-def held(value: object) -> list[File]:
-    """Return the files in validated arguments."""
-    inside: Iterable[object] = ()
-    if isinstance(value, File):
-        return [value]
-    if isinstance(value, BaseModel):
-        inside = (vars(value), value.__pydantic_extra__)
-    elif is_dataclass(value):
-        inside = [getattr(value, field.name, None) for field in fields(value)]
-    elif isinstance(value, Mapping):
-        inside = value.values()
-    elif isinstance(value, list | tuple | set | frozenset | deque):
-        inside = value
-    return [file for each in inside for file in held(each)]
+def file_ids(arguments: object) -> Counter[str]:
+    """Count the files in a call's JSON arguments by id."""
+    found, nodes = Counter[str](), [arguments]
+    for node in nodes:
+        if isinstance(node, list):
+            nodes += node
+        elif isinstance(node, dict):
+            nodes += node.values()
+            found[str(node.get("id"))] += "mimeType" in node and "size" in node
+    return found
 
 
 def noted(file: File, files: dict[str, File] | None) -> dict[str, Any]:

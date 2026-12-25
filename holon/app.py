@@ -125,7 +125,7 @@ from mcp.types import (
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import PydanticCustomError, core_schema
+from pydantic_core import core_schema
 from starlette.applications import Starlette
 
 from holon._generated import RESERVED
@@ -139,7 +139,7 @@ from holon.context import (
     _Running,
     get_context,
 )
-from holon.ext.files._file import File, held, marks_file
+from holon.ext.files._file import File, file_ids, marks_file
 from holon.ext.files._server import Files, inline_bytes, returned, unread
 from holon.ext.files._wire import EXTENSION
 
@@ -520,16 +520,14 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        ids: dict[File, str] = {}
-        check = partial(
-            self.arg_model.model_validate_json,
-            strict=True,
-            extra="forbid",
-            context=ids,
-        )
-
         def read(given: dict[str, Any]) -> BaseModel:
             sent = json.dumps(given)
+            check = partial(
+                self.arg_model.model_validate_json,
+                strict=True,
+                extra="forbid",
+                context=file_ids(given),
+            )
             try:
                 return check(sent)
             except ValidationError:
@@ -540,15 +538,7 @@ class _Function(FuncMetadata):
         except ValidationError:
             arguments = read(self.pre_parse_json(arguments_to_validate))
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
-        taken = {name: getattr(arguments, field) for name, field in fields}
-        # A file that is an argument's default was not sent, so it has no id.
-        sent = {file: ids[file] for file in held(taken) if file in ids} if ids else {}
-        if len({*sent.values()}) < len(sent):
-            shared = PydanticCustomError("shared_id", "two files share an id")
-            raise ValidationError.from_exception_data(
-                self.arg_model.__name__, [{"type": shared, "loc": ("id",), "input": {}}]
-            )
-        return taken
+        return {name: getattr(arguments, field) for name, field in fields}
 
     async def call_fn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         result = await super().call_fn(fn, *args, **kwargs)

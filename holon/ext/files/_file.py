@@ -16,7 +16,7 @@ from pydantic_core import CoreSchema, core_schema
 
 _CHUNK = 1 << 16
 # Folders and Windows drives, and a name that is itself a folder.
-_FOLDER = re.compile(r"\A(.*[/\\])?(.:)*(\.\.?\Z)?", re.DOTALL)
+_FOLDER = re.compile(r"\A(.*[/\\])?([A-Za-z]:)*(\.\.?\Z)?", re.DOTALL)
 
 
 class File:

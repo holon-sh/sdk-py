@@ -242,7 +242,7 @@ async def test_a_read_function_changes_nothing_while_its_file_is_read():
         ("a/C:..", None),
         ("a/.", None),
         ("a/", None),
-        ("report: ..é.csv", "report: ..é.csv"),
+        ("9:30 ..é.csv", "9:30 ..é.csv"),
     ],
 )
 @asynchronous

@@ -46,7 +46,6 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
         asyncio.run(sell_and_remove())
 """
 
-import copy
 import dataclasses
 import functools
 import inspect
@@ -86,6 +85,8 @@ from uuid import uuid4
 import anyio.to_thread
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
 from mcp.server.apps import Apps
+from mcp.server.context import ServerMiddleware
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Elicit, Resolve
 from mcp.server.mcpserver.exceptions import (
@@ -108,6 +109,7 @@ from mcp.server.mcpserver.utilities.func_metadata import (
     func_metadata,
 )
 from mcp.server.request_state import RequestStateSecurity
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import NoBackChannelError
 from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
@@ -123,6 +125,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_mode
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
+from starlette.applications import Starlette
 
 from holon.context import (
     Caller,
@@ -134,6 +137,8 @@ from holon.context import (
     _Running,
     get_context,
 )
+from holon.ext.files._file import File, marks_file
+from holon.ext.files._server import MAX_BODY, Files, received, returned, unread
 
 __all__ = [
     "App",
@@ -359,7 +364,7 @@ def _confirmation(
         )
 
     async def prompt(**arguments: Any) -> Question | None:
-        asking = partial(confirm, get_context(), **copy.deepcopy(arguments))
+        asking = partial(confirm, get_context(), **unread(arguments))
         with _Running(f"{name}'s confirm", "read"):
             asked = await anyio.to_thread.run_sync(asking)
             if inspect.isawaitable(asked):
@@ -498,12 +503,17 @@ def _number(text: str) -> float:
 
 class _Function(FuncMetadata):
     names: list[str]
-    returns: TypeAdapter[Any]
+    returns: TypeAdapter[Any] | None
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        check = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
+        check = partial(
+            self.arg_model.model_validate_json,
+            strict=True,
+            extra="forbid",
+            context=received(),
+        )
 
         def read(given: dict[str, Any]) -> BaseModel:
             sent = json.dumps(given)
@@ -519,16 +529,20 @@ class _Function(FuncMetadata):
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 
+    async def call_fn(self, *args: Any, **kwargs: Any) -> Any:
+        result = await super().call_fn(*args, **kwargs)
+        return result if self.returns else await returned(result)
+
     def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
-        if isinstance(result, InputRequiredResult):
-            return result
-        returned = self.returns.validate_python(
+        if self.returns is None or isinstance(result, InputRequiredResult):
+            return result  # type: ignore[no-any-return]
+        checked = self.returns.validate_python(
             {"result": result} if self.wrap_output else result,
             from_attributes=True,
             by_name=True,
         )
         sent = self.returns.dump_python(
-            returned, mode="json", by_alias=True, warnings="error"
+            checked, mode="json", by_alias=True, warnings="error"
         )
         [shown] = sent.values() if self.wrap_output else [sent]
         if not isinstance(shown, str):
@@ -536,6 +550,24 @@ class _Function(FuncMetadata):
         return CallToolResult(
             content=[TextContent(type="text", text=shown)], structured_content=sent
         )
+
+
+def _output(
+    name: str, shape: Any
+) -> tuple[str, TypeAdapter[Any] | None, JsonSchemaValue | None]:
+    if shape is File:
+        return "file", None, None
+    output, returns = "object", TypeAdapter[Any](shape)
+    result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+    if marks_file(result):
+        raise TypeError("a File is returned only by itself, as -> File.")
+    root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
+    if root.get("type") != "object":
+        output, returns = "value", TypeAdapter(create_model(name, result=(shape, ...)))
+        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+        result.pop("title")
+    _stated(result, "returns")
+    return output, returns, result
 
 
 def _build(
@@ -611,21 +643,15 @@ def _build(
     if wire:
         _stated(schema, "arguments")
     schema.pop("title")
+    if marks_file(schema) and not _is_async(function):
+        raise TypeError("write async def, because reading a File is awaited.")
 
-    shape: Any = hints["return"]
-    returns: TypeAdapter[Any] = TypeAdapter(shape)
-    result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-    root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
-    if wrapped := root.get("type") != "object":
-        returns = TypeAdapter(create_model(name, result=(shape, ...)))
-        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-        result.pop("title")
-    _stated(result, "returns")
+    output, returns, result = _output(name, hints["return"])
 
     ours: dict[str, Any] = {
         "sh.holon/fn": {
             "effect": effect,
-            "output": "value" if wrapped else "object",
+            "output": output,
             "confirm": bool(confirm),
         }
     }
@@ -643,7 +669,7 @@ def _build(
             arg_model=arguments,
             names=wire,
             output_schema=result,
-            wrap_output=wrapped,
+            wrap_output=output == "value",
             returns=returns,
         ),
         is_async=_is_async(function),
@@ -661,6 +687,11 @@ def _build(
 
 class _Server(MCPServer[Any]):
     page: Path | None = None
+    max_body = DEFAULT_MAX_REQUEST_BODY_SIZE
+
+    def streamable_http_app(self, **options: Any) -> Starlette:
+        options.setdefault("max_request_body_size", self.max_body)
+        return super().streamable_http_app(**options)
 
     async def call_tool(
         self,
@@ -813,7 +844,8 @@ class App:
 
         Declare functions before using it.
         """
-        extensions: list[Apps] = []
+        extensions: list[Extension] = []
+        middleware: list[ServerMiddleware[Any]] = [_accept_without_content]
         if (page := self.page) is not None:
             built, flat = page / "mcp" / "index.html", page / "index.html"
 
@@ -823,20 +855,26 @@ class App:
                 except OSError:
                     raise ResourceError("The app's page has not been built.") from None
 
-            extensions.append(Apps())
-            extensions[0].add_resource(
+            apps = Apps()
+            apps.add_resource(
                 FunctionResource(uri=_PAGE_URI, name="Page", fn=read_page)
             )
-        lifespan = self._lifespan
+            extensions.append(apps)
+        lifespan, tools = self._lifespan, list(self._tools.values())
+        max_body = DEFAULT_MAX_REQUEST_BODY_SIZE
+        if any(t.output_schema is None or marks_file(t.parameters) for t in tools):
+            extensions.append(files := Files(tools))
+            middleware.append(files.list_tools)
+            max_body = MAX_BODY
         server = _Server(
             **self._options,
-            tools=list(self._tools.values()),
+            tools=tools,
             lifespan=None if lifespan is None else lambda _: lifespan(self),
             extensions=extensions,
-            middleware=[_accept_without_content],
+            middleware=middleware,
             request_state_security=RequestStateSecurity(
                 keys=[os.urandom(32)], bind_principal=_who
             ),
         )
-        server.page = page
+        server.page, server.max_body = page, max_body
         return server

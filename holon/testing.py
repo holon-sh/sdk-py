@@ -54,6 +54,7 @@ from holon.context import (
     _valid_app_name,
     _valid_session_name,
 )
+from holon.ext.files import File, downloads
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
@@ -113,6 +114,15 @@ def _headers(principal: Who | None, caller: Caller | None) -> dict[str, str]:
             )
         headers["x-holon-caller"] = f"{caller.session}/{caller.app}"
     return headers
+
+
+def _holding(files: Mapping[str, File], value: Any) -> Any:
+    if isinstance(value, dict):
+        file = files.get(str(value.get("id")))
+        return file or {key: _holding(files, item) for key, item in value.items()}
+    return (
+        [_holding(files, item) for item in value] if isinstance(value, list) else value
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -199,8 +209,10 @@ class Connected:
             for param, field in zip(sent, model.model_fields, strict=True)
             if param.name in bound
         }
+        files: dict[str, File] = {}
         send = partial(
             model.model_construct(**bound).model_copy(update=given).model_dump,
+            context=files,
             mode="json",
             include=set(given),
             by_alias=True,
@@ -209,13 +221,16 @@ class Connected:
         )
         arguments = send()
         with suppress(Exception):
-            model.model_validate(explicit := send(exclude_unset=True))
+            model.model_validate(explicit := send(exclude_unset=True), context=files)
             arguments = explicit
-        result = await self.call_tool(tool.name, arguments)
+        result = await self.call_tool(tool.name, _holding(files, arguments))
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
         received = result.structured_content
-        returns: TypeAdapter[Any] = tool.fn_metadata.returns  # type: ignore[attr-defined]
+        returns: TypeAdapter[Any] | None = tool.fn_metadata.returns  # type: ignore[attr-defined]
+        if returns is None:
+            [file] = downloads(result)
+            return file
         dump = partial(returns.dump_json, by_alias=True, round_trip=True)
         try:
             value = returns.validate_json(json.dumps(received))

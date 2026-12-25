@@ -70,6 +70,7 @@ from holon._generated import (
     validate,
 )
 from holon._tasks import (
+    CALLED,
     DETAILED,
     STARTED,
     TASKS,
@@ -85,14 +86,7 @@ from holon._tasks import (
     WorkingTask,
 )
 from holon.context import _check_call, _Effect, _request
-from holon.ext.files._client import (
-    FILES,
-    OutcomeUnknownError,
-    Transfers,
-    holds_file,
-    remember,
-)
-from holon.ext.files._wire import CALL_RESULT, UploadRequiredResult
+from holon.ext.files._client import FILES, Transfers, holds_file
 
 __all__ = [
     "App",
@@ -121,12 +115,10 @@ class Binding(TypedDict):
     Attributes:
         endpoint: Streamable HTTP MCP URL.
         http_client: Returns a new ``httpx2.AsyncClient`` for each call, e.g. to authenticate.
-        file_origins: The only origins file transfers may use. Any public https origin when unset.
     """
 
     endpoint: str
     http_client: NotRequired[Callable[[], httpx2.AsyncClient]]
-    file_origins: NotRequired[Sequence[str]]
 
 
 class CompleteResult(Protocol, Generic[Output]):
@@ -285,7 +277,7 @@ async def _send(
     arguments: dict[str, Any],
     options: CallOptions,
     transfers: Transfers,
-    decode: TypeAdapter[UploadRequiredResult | Reply],
+    decode: TypeAdapter[Reply],
 ) -> Reply:
     elicit = options.get("elicit")
     responses, state = options.get("input_responses"), options.get("request_state")
@@ -311,19 +303,11 @@ async def _send(
                 isinstance(error, MCPError)
                 and error.error.code == HEADER_MISMATCH
                 and not refreshed
-                and not transfers.uploaded
             ):
                 refreshed = True
                 await _find_tool(client, name, options.get("timeout"))
                 continue
-            if transfers.uploaded:
-                raise OutcomeUnknownError(
-                    f"{transfers.label}: the outcome is unknown; the call failed after its files were sent"
-                ) from error
             raise
-        if isinstance(result, UploadRequiredResult):
-            responses, state = None, await transfers.send(result)
-            continue
         if not (elicit and answered < 10 and isinstance(result, InputRequiredResult)):
             return result
         requests = result.input_requests or {}
@@ -338,7 +322,7 @@ async def _send(
             if isinstance(req, ElicitRequest)
         }
         if result.request_state is None:
-            await transfers.finish_deferred(client, timeout=options.get("timeout"))
+            await transfers.attach(client, timeout=options.get("timeout"))
         state = result.request_state
 
 
@@ -580,7 +564,7 @@ class App(Own[Tools], Generic[Tools]):
     async def _complete(
         self, name: str, options: CallOptions, arguments: dict[str, Any]
     ) -> CallToolResult | InputRequiredResult:
-        return await self._call(name, options, arguments, [FILES], CALL_RESULT)
+        return await self._call(name, options, arguments, [FILES], CALLED)
 
     async def _call(
         self,
@@ -588,7 +572,7 @@ class App(Own[Tools], Generic[Tools]):
         options: CallOptions,
         arguments: dict[str, Any],
         extensions: Sequence[ClientExtension],
-        decode: TypeAdapter[UploadRequiredResult | Reply],
+        decode: TypeAdapter[Reply],
     ) -> Reply:
         label, timeout = f"{self._name}.{name}", options.get("timeout")
         hints = ToolAnnotations.model_validate(self._annotations.get(name, {}))
@@ -599,7 +583,8 @@ class App(Own[Tools], Generic[Tools]):
                 "write" if hints.destructive_hint is False else "destructive"
             )
             _check_call(effect, label)
-        async with self._session(timeout, label, extensions) as (client, transfers):
+        transfers = Transfers(label)
+        async with self._session(timeout, extensions) as client:
             tool: Tool | None = None
             if listed := definition(self.Tools, name):
                 tool = Tool.model_validate(listed)
@@ -614,11 +599,9 @@ class App(Own[Tools], Generic[Tools]):
                     client, tool.input_schema, arguments, timeout
                 )
             result = await _send(client, name, arguments, options, transfers, decode)
-        if isinstance(result, CallToolResult):
-            remember(result, transfers)
-            if not result.is_error:
-                output = f"structured output from {label}"
-                validate(self.Tools, name, result.structured_content, output)
+        if isinstance(result, CallToolResult) and not result.is_error:
+            output = f"structured output from {label}"
+            validate(self.Tools, name, result.structured_content, output)
         return result
 
     async def _task(
@@ -627,13 +610,10 @@ class App(Own[Tools], Generic[Tools]):
         decode: TypeAdapter[Reply] | type[Reply],
         timeout: float | None,
     ) -> Reply:
-        label = f"{self._name}.{request.params.task_id}"
-        async with self._session(timeout, label, [FILES, TASKS]) as (client, transfers):
+        async with self._session(timeout, [TASKS]) as client:
             reply = await client.session.send_request(
                 request, decode, request_read_timeout_seconds=timeout
             )
-        if isinstance(reply, CompletedTask):
-            remember(reply.result, transfers)
         return reply
 
     def _binding(self, timeout: float | None) -> Binding:
@@ -664,14 +644,12 @@ class App(Own[Tools], Generic[Tools]):
     async def _session(
         self,
         timeout: float | None,
-        label: str,
         extensions: Sequence[ClientExtension],
-    ) -> AsyncIterator[tuple[Client, Transfers]]:
+    ) -> AsyncIterator[Client]:
         binding = self._binding(timeout)
         failure: Exception | None = None
         try:
             async with binding["http_client"]() as http:
-                transfers = Transfers(label, binding, http)
                 transport: Transport = streamable_http_client(
                     binding["endpoint"], http_client=http, max_sse_event_size=None
                 )
@@ -685,7 +663,7 @@ class App(Own[Tools], Generic[Tools]):
                     extensions=extensions,
                 ) as client:
                     try:
-                        yield client, transfers
+                        yield client
                     except Exception as error:  # noqa: BLE001
                         failure = error
         except Exception as error:

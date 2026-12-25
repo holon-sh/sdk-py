@@ -6,15 +6,16 @@ from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
 
 from holon.client import App, Own, ToolCall, ToolCallError
-from holon.ext.files import EXTENSION, File, file_input_schema
+from holon.ext.files import File
 from holon.testing import decline
 
 IDENTITY = {"name": "planner", "version": "1"}
+FILES = "io.modelcontextprotocol/files"
 
 
 def answering(middleware):
     server = Server("peer")
-    server.extensions[EXTENSION] = {"maxInlineBytes": 1024}
+    server.extensions[FILES] = {"maxInlineBytes": 1024}
     server.middleware.insert(0, middleware)
     return server.streamable_http_app(stateless_http=True, json_response=True)
 
@@ -71,7 +72,7 @@ async def test_a_dynamic_app_pages_to_the_tool_that_takes_a_file_and_never_hangs
     async def paged(cursor):
         if cursor is None:
             return page("health", {}, nextCursor="")
-        return page("save", {"file": file_input_schema()})
+        return page("save", {"file": {"type": "object", "x-mcp-file": {}}})
 
     async def looping(cursor):
         return page("health", {}, nextCursor="again")

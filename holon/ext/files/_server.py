@@ -1,162 +1,34 @@
-"""Server side: accept file arguments in tools/call and return files."""
-
 from __future__ import annotations
 
 import base64
-import contextvars
-import json
-import os
-import secrets
-import shutil
-import time
-from collections.abc import Callable, Mapping
-from dataclasses import replace
-from pathlib import Path
-from typing import Annotated, Any, Literal, Protocol, final
+import copy
+from collections.abc import AsyncIterator, Iterable, Mapping
+from contextvars import ContextVar
+from typing import Annotated, Any
 from urllib.parse import quote
 
-import anyio
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
-from mcp.server.request_state import (
-    AESGCMRequestStateCodec,
-    InvalidRequestState,
-    RequestStateCodec,
-    authenticated_principal,
-)
-from mcp.shared.exceptions import MCPError
+from mcp.server.extension import Extension
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.types import (
-    INVALID_PARAMS,
-    MISSING_REQUIRED_CLIENT_CAPABILITY,
     BlobResourceContents,
+    CallToolRequestParams,
     CallToolResult,
-    ClientCapabilities,
     EmbeddedResource,
-    InputRequiredResult,
-    MissingRequiredClientCapabilityErrorData,
     TextContent,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from pydantic_core import CoreSchema, core_schema
 
-from holon.ext.files._wire import (
-    EXTENSION,
-    DownloadTarget,
-    FileRules,
-    UploadTarget,
-    declared,
-    file_input_schema,
-    media_type,
-    sha256,
-    walk_files,
-    writing,
-)
+from holon.ext.files._file import File, marks_file
+from holon.ext.files._wire import EXTENSION, FileRules, declared, walk_files
 
-_STATE = "files."
-# Seconds an upload or a returned file stays valid.
-_TTL = 900.0
+MAX_INLINE = 2 * 2**20
+MAX_BODY = DEFAULT_MAX_REQUEST_BODY_SIZE + MAX_INLINE * 4 // 3
+MAX_EMBEDDED = 2**19
 
-
-@final
-class ReceivedFile:
-    """A file argument of the current call, its bytes checked against its size and any digest.
-
-    A tool takes one by declaring an argument ``ReceivedFile``. ``ReceivedFile(value)`` decodes
-    an argument's value where Pydantic does not, such as in a msgspec ``dec_hook``.
-
-    Attributes:
-        name: Client-given name. Untrusted.
-        mime_type: Client-claimed media type. Untrusted.
-        size: Size in bytes.
-        digest: Base64url SHA-256, when verified.
-
-    Raises:
-        ValueError: ``value`` is not a file argument of the current call.
-    """
-
-    __slots__ = ("_source", "digest", "mime_type", "name", "size")
-    name: str | None
-    mime_type: str
-    size: int
-    digest: str | None
-    _source: Path | bytes
-
-    def __new__(cls, value: object) -> ReceivedFile:
-        file_id = value.get("id") if isinstance(value, dict) else None
-        found = _received.get({}).get(file_id) if isinstance(file_id, str) else None
-        if found is None:
-            raise ValueError("not a file argument of this call")
-        return found
-
-    def __setattr__(self, name: str, value: object) -> None:
-        raise AttributeError(f"ReceivedFile.{name} is read-only")
-
-    @classmethod
-    def __get_pydantic_core_schema__(cls, *_: object) -> CoreSchema:
-        return core_schema.no_info_plain_validator_function(cls)
-
-    @classmethod
-    def __get_pydantic_json_schema__(cls, *_: object) -> dict[str, Any]:
-        return file_input_schema()
-
-    async def read(self) -> bytes:
-        if isinstance(self._source, bytes):
-            return self._source
-        return await anyio.Path(self._source).read_bytes()
-
-    async def save(
-        self, destination: str | os.PathLike[str], *, overwrite: bool = False
-    ) -> Path:
-        """Store the file at ``destination``.
-
-        Raises:
-            FileExistsError: ``destination`` exists and ``overwrite`` is False.
-        """
-        target = Path(destination)
-        async with writing(target, overwrite) as partial:
-            if isinstance(self._source, bytes):
-                await anyio.Path(partial).write_bytes(self._source)
-            else:
-                try:
-                    os.link(self._source, partial)
-                except OSError:
-                    await anyio.to_thread.run_sync(
-                        shutil.copyfile, self._source, partial
-                    )
-        return target
-
-
-class Storage(Protocol):
-    """Where out-of-band files are staged and returned files are served.
-
-    Times are POSIX seconds.
-    """
-
-    async def issue(
-        self, key: str, size: int, mime_type: str, expires_at: float
-    ) -> UploadTarget:
-        """Return a target accepting one write of ``size`` bytes for ``key``, kept until ``expires_at``."""
-        ...
-
-    async def confirm(self, key: str, size: int, digest: str | None) -> Path | None:
-        """Return the staged bytes if exactly ``size`` arrived (and hash to ``digest``)."""
-        ...
-
-    async def consume(self, nonce: str, expires_at: float) -> bool:
-        """Record ``nonce`` until ``expires_at``; False if it was already recorded."""
-        ...
-
-    async def publish(
-        self, source: Path | bytes, name: str | None, mime_type: str, expires_at: float
-    ) -> DownloadTarget:
-        """Return a target that serves a copy of ``source`` until ``expires_at``."""
-        ...
-
-
-class _Digest(BaseModel):
-    model_config = ConfigDict(strict=True)
-
-    algorithm: Literal["sha-256"]
-    value: str
+_received: ContextVar[Mapping[str, File]] = ContextVar("holon_files_received")
 
 
 class _FileInput(BaseModel):
@@ -166,308 +38,133 @@ class _FileInput(BaseModel):
     name: str | None = None
     mimeType: str
     size: Annotated[int, Field(ge=0)]
-    digest: _Digest | None = None
     data: str = ""
 
 
-class _Refused(Exception): ...
+class _Unread:
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        raise RuntimeError("Only the function itself can read its files.")
 
 
-def _verified(
-    file: _FileInput, digest: str | None, source: Path | bytes
-) -> ReceivedFile:
-    made = object.__new__(ReceivedFile)
-    values = (source, digest, file.mimeType, file.name, file.size)
-    for slot, value in zip(ReceivedFile.__slots__, values, strict=True):
-        object.__setattr__(made, slot, value)
-    return made
+def received() -> Mapping[str, File]:
+    return _received.get({})
 
 
-_received = contextvars.ContextVar[dict[str, ReceivedFile]]("holon_files_received")
+def unread(arguments: dict[str, Any]) -> dict[str, Any]:
+    hidden: dict[int, Any] = {
+        id(file): File(
+            _Unread(), name=file.name, mime_type=file.mime_type, size=file.size
+        )
+        for file in received().values()
+    }
+    return copy.deepcopy(arguments, hidden)
 
 
-class FileServer:
-    """Low-level server middleware that accepts file arguments in ``tools/call``.
+async def returned(file: Any) -> CallToolResult:
+    if not isinstance(file, File):
+        raise TypeError(f"returned {type(file).__name__}, not a File")
+    name = file.name or "file"
+    said = f"{name} ({file.mime_type}, {file.size} bytes)"
+    if file.size > MAX_EMBEDDED:
+        raise ToolError(
+            f"The function ran, but its file is too large to return: {said}, "
+            f"and the most is {MAX_EMBEDDED} bytes."
+        )
+    resource = BlobResourceContents(
+        uri=f"file:///{quote(name, safe='')}",
+        mime_type=file.mime_type,
+        blob=base64.b64encode(await file.read()).decode(),
+    )
+    return CallToolResult(
+        content=[
+            TextContent(type="text", text=said),
+            EmbeddedResource(type="resource", resource=resource),
+        ]
+    )
 
-    Tools declare each file argument as a ``ReceivedFile``. Insert it first::
 
-        server.extensions[EXTENSION] = files.settings()
-        server.middleware.insert(0, files)
+class Files(Extension):
+    identifier = EXTENSION
 
-    Args:
-        storage: Where uploads are staged and returned files are served.
-        tools: Returns a tool's definition by name, or None.
-        max_inline_bytes: Largest total of inline file bytes per request.
-        codec: Seals ``requestState``. Defaults to a per-process key.
-    """
-
-    def __init__(
-        self,
-        storage: Storage,
-        *,
-        tools: Callable[[str], Mapping[str, Any] | None],
-        max_inline_bytes: int = 0,
-        codec: RequestStateCodec | None = None,
-    ) -> None:
-        self._storage = storage
-        self._tools = tools
-        self._max_inline_bytes = max_inline_bytes
-        self._codec = codec or AESGCMRequestStateCodec([os.urandom(32)])
+    def __init__(self, tools: Iterable[Tool]) -> None:
+        self._tools = {tool.name: tool for tool in tools if marks_file(tool.parameters)}
 
     def settings(self) -> dict[str, Any]:
-        """The extension's settings for ``server/discover``."""
-        if self._max_inline_bytes:
-            return {"upload": {}, "maxInlineBytes": self._max_inline_bytes}
-        return {"upload": {}}
+        return {"maxInlineBytes": MAX_INLINE}
 
-    async def reply(
+    async def intercept_tool_call(
         self,
-        ctx: ServerRequestContext[Any, Any],
-        source: os.PathLike[str] | bytes,
-        *,
-        name: str | None = None,
-        mime_type: str | None = None,
-        text: str,
-    ) -> CallToolResult:
-        """Return a file: a download target if the request accepts one, else embedded bytes.
-
-        Args:
-            source: Path or bytes of the file.
-            name: Name for the client. Defaults to the path's base name.
-            mime_type: Media type. Guessed from ``name`` when omitted.
-            text: What the result says, for the model.
-        """
-        if not isinstance(source, bytes):
-            source = Path(source)
-            name = source.name if name is None else name
-        mime_type = media_type(name, mime_type)
-        said = TextContent(type="text", text=text)
-        if "download" in (declared(ctx.session.client_capabilities) or {}):
-            target = await self._storage.publish(
-                source, name, mime_type, time.time() + _TTL
-            )
-            return CallToolResult(
-                content=[said], _meta={EXTENSION: {"downloads": [target]}}
-            )
-        if isinstance(source, Path):
-            source = await anyio.Path(source).read_bytes()
-        resource = BlobResourceContents(
-            uri=f"file:///{quote(name or 'file')}",
-            mime_type=mime_type,
-            blob=base64.b64encode(source).decode(),
-        )
-        return CallToolResult(
-            content=[said, EmbeddedResource(type="resource", resource=resource)]
-        )
-
-    async def __call__(
-        self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
-    ) -> HandlerResult:
-        settings = declared(ctx.session.client_capabilities)
-        if ctx.method == "tools/list":
-            result = await call_next(ctx)
-            if settings is None and isinstance(result, dict):
-                tools = [t for t in result["tools"] if not _has_file(t["inputSchema"])]
-                result = {**result, "tools": tools}
-            return result
-        params = ctx.params or {}
-        name, arguments = params.get("name"), params.get("arguments")
-        if not (
-            ctx.method == "tools/call"
-            and isinstance(name, str)
-            and isinstance(arguments, dict)
-        ):
-            return await call_next(ctx)
-        definition = self._tools(name) or {}
-        found: list[tuple[dict[str, Any], list[FileRules]]] = []
-
-        def collect(value: Any, rules: list[FileRules]) -> Any:
-            if not isinstance(value, dict):
-                return None
-            found.append((value, rules))
-            return value
-
-        if isinstance(schema := definition.get("inputSchema"), Mapping):
-            walk_files(schema, arguments, collect)
-        if not found:
-            return await call_next(ctx)
-        state = params.get("requestState")
-        record = None
-        if isinstance(state, str) and state.startswith(_STATE):
-            # Retry steps 1 and 2: the state verifies and binds this call.
-            try:
-                record = json.loads(self._codec.unseal(state[len(_STATE) :]))
-                valid = time.time() < record["e"] and record["b"] == self._binding(
-                    ctx, name, arguments
-                )
-            except (InvalidRequestState, ValueError, KeyError, TypeError):
-                valid = False
-            if not valid:
-                raise _invalid_state()
-        try:
-            received, owed = _inspect(found, self._max_inline_bytes)
-        except _Refused as refusal:
-            return _error(str(refusal))
-        if record is None:
-            if not owed:
-                return await self._run(ctx, call_next, received)
-            if "upload" not in (settings or {}):
-                required = ClientCapabilities(extensions={EXTENSION: {"upload": {}}})
-                data = MissingRequiredClientCapabilityErrorData(
-                    required_capabilities=required
-                )
-                raise MCPError(
-                    code=MISSING_REQUIRED_CLIENT_CAPABILITY,
-                    message="This file must be uploaded; the request did not declare upload.",
-                    data=data.model_dump(by_alias=True, mode="json", exclude_none=True),
-                )
-            record = {
-                "b": self._binding(ctx, name, arguments),
-                "e": time.time() + _TTL,
-                "f": {},
-            }
-            uploads = []
-            for file, _ in owed:
-                record["f"][file.id] = key = secrets.token_hex(16)
-                target = await self._storage.issue(
-                    key, file.size, file.mimeType, record["e"]
-                )
-                uploads.append({**target, "fileId": file.id})
-            return {
-                "resultType": "upload_required",
-                "uploads": uploads,
-                "requestState": self._seal(record, None),
-            }
-        for file, digest in owed:  # Step 3: confirm the bytes.
-            key = record["f"].get(file.id)
-            path = key and await self._storage.confirm(key, file.size, digest)
-            if not path:
-                return _error(
-                    f"The bytes of file {file.name or file.id!r} did not arrive intact."
-                )
-            received[file.id] = _verified(file, digest, path)
-        annotations = definition.get("annotations") or {}
-        if annotations.get("idempotentHint") is not True and not (
-            await self._storage.consume(record["n"], record["e"])
-        ):
-            raise _invalid_state()  # Step 4: another retry used this state.
-        inner = {key: value for key, value in params.items() if key != "requestState"}
-        if record["i"] is not None:
-            inner["requestState"] = record["i"]
-        result = await self._run(replace(ctx, params=inner), call_next, received)
-        if isinstance(result, InputRequiredResult):
-            result = result.model_dump(by_alias=True, mode="json", exclude_none=True)
-        if isinstance(result, dict) and result.get("resultType") == "input_required":
-            return {
-                **result,
-                "requestState": self._seal(record, result.get("requestState")),
-            }
-        return result
-
-    async def _run(
-        self,
+        params: CallToolRequestParams,
         ctx: ServerRequestContext[Any, Any],
         call_next: CallNext,
-        received: dict[str, ReceivedFile],
     ) -> HandlerResult:
-        token = _received.set(received)
+        if (tool := self._tools.get(params.name)) is None:
+            return await call_next(ctx)
+        try:
+            files = _inspect(tool, params.arguments)
+        except ToolError as refusal:
+            text = TextContent(type="text", text=str(refusal))
+            return CallToolResult(content=[text], is_error=True)
+        token = _received.set(files)
         try:
             return await call_next(ctx)
         finally:
             _received.reset(token)
 
-    def _binding(
-        self, ctx: ServerRequestContext[Any, Any], name: str, arguments: Any
-    ) -> str:
-        bound = [name, _canonical(arguments), authenticated_principal(ctx)]
-        return sha256(json.dumps(bound, sort_keys=True, separators=(",", ":")).encode())
-
-    def _seal(self, record: dict[str, Any], inner: object) -> str:
-        sealed = {**record, "n": secrets.token_hex(16), "i": inner}
-        return _STATE + self._codec.seal(json.dumps(sealed).encode())
-
-
-def _has_file(schema: object) -> bool:
-    if isinstance(schema, dict):
-        return "x-mcp-file" in schema or _has_file(list(schema.values()))
-    return isinstance(schema, list) and any(map(_has_file, schema))
+    async def list_tools(
+        self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
+    ) -> HandlerResult:
+        result = await call_next(ctx)
+        if (
+            ctx.method != "tools/list"
+            or declared(ctx.session.client_capabilities) is not None
+            or not isinstance(result, dict)
+        ):
+            return result
+        listed = [each for each in result["tools"] if each["name"] not in self._tools]
+        return {**result, "tools": listed}
 
 
-def _invalid_state() -> MCPError:
-    return MCPError(code=INVALID_PARAMS, message="Invalid or expired requestState")
-
-
-def _error(message: str) -> CallToolResult:
-    return CallToolResult(
-        content=[TextContent(type="text", text=message)], is_error=True
-    )
-
-
-def _canonical(value: Any) -> Any:
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, list):
-        return [_canonical(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _canonical(item) for key, item in value.items()}
-    return value
-
-
-def _check(file: _FileInput, label: str, rules: FileRules) -> str | None:
-    """The digest that ``rules`` require of ``file``, if any."""
+def _refusal(file: _FileInput, label: str, rules: FileRules) -> str | None:
     if rules.max_size is not None and file.size > rules.max_size:
-        raise _Refused(
-            f"File {label} is larger than this tool accepts ({rules.max_size} bytes)."
-        )
+        return f"File {label} is over {rules.max_size} bytes, the most this function takes."
     if not rules.accepts(file.mimeType, file.name):
-        raise _Refused(f"This tool does not accept the type of file {label}.")
-    if not rules.digest:
-        return None
-    if file.digest is None:
-        raise _Refused(f"File {label} needs a SHA-256 digest.")
-    return file.digest.value
+        taken = ", ".join(each for accept in rules.accept for each in accept)
+        return f"File {label} is not of a type this function takes: {taken}."
+    return None
 
 
-def _inspect(
-    found: list[tuple[dict[str, Any], list[FileRules]]], max_inline_bytes: int
-) -> tuple[dict[str, ReceivedFile], list[tuple[_FileInput, str | None]]]:
-    received: dict[str, ReceivedFile] = {}
-    owed: list[tuple[_FileInput, str | None]] = []
-    seen: set[str] = set()
-    inline = 0
+def _inspect(tool: Tool, arguments: Any) -> dict[str, File]:
+    found: list[tuple[dict[str, Any], list[FileRules]]] = []
+
+    def collect(value: Any, rules: list[FileRules]) -> Any:
+        if not isinstance(value, dict):
+            return None
+        found.append((value, rules))
+        return value
+
+    walk_files(tool.parameters, arguments, collect)
+    files: dict[str, File] = {}
     for value, alternatives in found:
         try:
             file = _FileInput.model_validate(value)
         except ValidationError:
-            raise _Refused("A file argument is not a valid FileInput.") from None
+            raise ToolError("A file argument is not a valid FileInput.") from None
         label = repr(file.name or file.id)
-        if file.id in seen:
-            raise _Refused(f"Two file arguments share the id {file.id!r}.")
-        seen.add(file.id)
-        refusals: list[_Refused] = []
-        for rules in alternatives:
-            try:
-                digest = _check(file, label, rules)
-                break
-            except _Refused as refusal:
-                refusals.append(refusal)
-        else:
-            raise refusals[0]
-        if file.size and "data" not in file.model_fields_set:
-            owed.append((file, digest))
-            continue
+        if file.id in files:
+            raise ToolError(f"Two files share the id {file.id!r}.")
+        refusals = [_refusal(file, label, rules) for rules in alternatives]
+        if all(refusals):
+            raise ToolError(str(refusals[0]))
         try:
             raw = base64.b64decode(file.data, validate=True)
         except ValueError:
             raw = None
         if raw is None or len(raw) != file.size:
-            raise _Refused(
-                f"The inline data of file {label} is invalid or does not match its size."
+            raise ToolError(
+                f"File {label} needs its {file.size} bytes in data, as base64."
             )
-        if digest is not None and sha256(raw) != digest:
-            raise _Refused(f"File {label} does not match its digest.")
-        inline += file.size
-        received[file.id] = _verified(file, digest, raw)
-    if inline > max_inline_bytes:
-        raise _Refused("The inline file data is larger than this server accepts.")
-    return received, owed
+        files[file.id] = File(raw, name=file.name, mime_type=file.mimeType)
+    if sum(file.size for file in files.values()) > MAX_INLINE:
+        raise ToolError(f"The files of one call are over {MAX_INLINE} bytes in total.")
+    return files

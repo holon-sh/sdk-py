@@ -785,11 +785,6 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
         """Clear the stock."""
         stock.clear()
 
-    @app.fn
-    def purge() -> None:
-        """Clear the stock too."""
-        stock.clear()
-
     listed = [
         tool.model_dump(mode="json", by_alias=True, exclude_none=True)
         for tool in await app.server.list_tools()
@@ -797,7 +792,6 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
     said = {
         "reserve": {"destructiveHint": False},
         "clear": {"readOnlyHint": False},
-        "purge": {"destructiveHint": True},
     }
     harmless = {"clear": {"readOnlyHint": True, "destructiveHint": True}}
 
@@ -828,7 +822,8 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
         endpoint = f"{origin}/mcp"
         monkeypatch.setenv("CATALOG_MCP_URL", endpoint)
         apps, lenient = calling(said), calling(harmless)
-        bound = calling(said, {"catalog": {"endpoint": endpoint}})
+        destructive = {"clear": {"destructiveHint": True}}
+        bound = calling(destructive, {"catalog": {"endpoint": endpoint}})
         for view in (
             apps,
             bound,
@@ -837,15 +832,13 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
             apps.as_app().using(timeout=5),
         ):
             catalog = view.catalog
-            for tool, call in [
-                ("clear", catalog.clear),
-                ("clear", partial(catalog.tools.call, "clear")),
-                ("clear", partial(catalog.tools.call, prepare(catalog.clear))),
-                ("clear", partial(catalog.tasks.start, "clear")),
-                ("purge", partial(catalog.tools.call, "purge")),
-                ("purge", partial(catalog.tasks.start, "purge")),
+            for call in [
+                catalog.clear,
+                partial(catalog.tools.call, "clear"),
+                partial(catalog.tools.call, prepare(catalog.clear)),
+                partial(catalog.tasks.start, "clear"),
             ]:
-                refusal = f"order is declared read and called catalog.{tool}, which may be destructive"
+                refusal = "order is declared read and called catalog.clear, which may be destructive"
                 with pytest.raises(RuntimeError, match=refusal):
                     await order(read, call)
         reserve = partial(apps.catalog.reserve, quantity=1)

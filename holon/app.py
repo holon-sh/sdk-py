@@ -376,10 +376,18 @@ def _confirmation(
     prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
 
     def question(
+        ctx: McpContext[Any, Any],
         asked: Annotated[Question | None, Resolve(prompt)],
     ) -> Elicit[Any] | None:
         if asked is None:
             return None
+        declared = ctx.client_capabilities
+        if declared and f"confirm:{name}" not in (ctx.input_responses or {}):
+            modes = declared.elicitation
+            if modes is None or (modes.url and not modes.form):
+                raise ToolError(
+                    f"{name} asks its caller to confirm first, which this client cannot do."
+                )
         if asked.typed is None:
             return Elicit(asked.question, _Unfilled)
         label = Field(title=f"Type {asked.typed} to confirm")

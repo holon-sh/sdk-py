@@ -189,23 +189,13 @@ from contextlib import asynccontextmanager
 
 from orders import app, confirm_remove, price_of
 
-from holon.app import App, Confirmed
+from holon.app import App, Context
 from holon.testing import connect
 
 
 @app.fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
-def other_value(confirmed: Confirmed[str], item: str) -> str:
-    return confirmed.value
-
-
-@app.fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
-def other_argument(confirmed: Confirmed[int], thing: str) -> str:
+def other_argument(ctx: Context, thing: str) -> str:
     return thing
-
-
-@app.fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
-def no_proof(item: str) -> str:
-    return item
 
 
 @asynccontextmanager

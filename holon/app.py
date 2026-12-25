@@ -8,7 +8,7 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
     from pydantic import Field
     from typing_extensions import TypedDict
 
-    from holon.app import App, Confirmed, Context, Prompt, ToolError, ask
+    from holon.app import App, Context, Question, ToolError, ask
     from holon.testing import connect
 
     app = App("com.example/orders", version="0.1.0", description="Customer orders")
@@ -26,21 +26,20 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
             raise ToolError(f"{item} is not on sale.")
         return {"cents": PRICES[item]}
 
-    def confirm_remove(ctx: Context, item: str) -> Prompt[int]:
+    def confirm_remove(ctx: Context, item: str) -> Question:
         if ctx.principal is None:
             raise ToolError("Sign in to change what is on sale.")
-        return ask(f"Stop selling {item}?", price_of(item)["cents"])
+        return ask(f"Stop selling {item}?", typed=item)
 
     @app.fn.write(confirm=confirm_remove)
-    def remove(confirmed: Confirmed[int], item: Item) -> Price:
+    def remove(item: Item) -> Price:
         \"\"\"Stop selling an item, and say what it cost.\"\"\"
-        del PRICES[item]
-        return {"cents": confirmed.value}
+        return {"cents": PRICES.pop(item)}
 
     async def sell_and_remove() -> None:
         async with connect(app, principal={"subject": "ada"}) as ada:
             assert await ada.call(price_of, item="tea") == {"cents": 450}
-            sure = ada.confirm("Stop selling tea?")
+            sure = ada.confirm("Stop selling tea?", typed="tea")
             assert await sure.call(remove, item="tea") == {"cents": 450}
 
     def test_orders() -> None:
@@ -71,16 +70,15 @@ from typing import (
     Annotated,
     Any,
     Concatenate,
-    Generic,
     Literal,
     NoReturn,
     ParamSpec,
+    Protocol,
     TypeAlias,
     TypedDict,
     TypeVar,
     Unpack,
     get_args,
-    get_origin,
     overload,
 )
 from uuid import uuid4
@@ -119,12 +117,13 @@ from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
     CallToolResult,
+    ElicitResult,
     Icon,
     InputRequiredResult,
     TextContent,
     ToolAnnotations,
 )
-from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonRef, JsonSchemaValue
 from pydantic_core import InitErrorDetails, PydanticCustomError, core_schema
@@ -143,20 +142,18 @@ from holon.context import (
 
 __all__ = [
     "App",
-    "Confirmed",
     "Context",
-    "Prompt",
+    "Question",
     "ToolError",
     "ask",
 ]
 
 _PAGE_URI = "ui://page"
+_CONFIRMED = "sh.holon/confirmed"
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
 P = ParamSpec("P")
 R = TypeVar("R")
-T = TypeVar("T")
-T_co = TypeVar("T_co", covariant=True)
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
@@ -164,44 +161,36 @@ Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
 
 
 @dataclasses.dataclass(frozen=True)
-class Confirmed(Generic[T_co]):
-    """What a function receives once the caller accepted the question ``confirm`` asked.
-
-    ``value`` is what ``confirm`` passed to ``ask``. ``holon.context.get_context()`` says who accepted.
-    """
-
-    value: T_co
-
-
-@dataclasses.dataclass(frozen=True)
-class Prompt(Generic[T_co]):
-    """The question ``confirm`` asks, and the value the function receives once it is accepted."""
+class Question:
+    """The question ``confirm`` asks, and the text its caller has to type to accept it, if any."""
 
     question: str
-    value: T_co
+    typed: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.question.strip():
-            raise ValueError("Confirmation question must be a non-empty string.")
+        said = [self.question, *([] if self.typed is None else [self.typed])]
+        if not all(isinstance(each, str) and each.strip() for each in said):
+            raise ValueError("A question and its typed text must be non-empty strings.")
 
 
-@overload
-def ask(question: str) -> Prompt[None]: ...
-@overload
-def ask(question: str, value: T) -> Prompt[T]: ...
-def ask(question: str, value: Any = None) -> Prompt[Any]:
-    """Ask the caller ``question`` before the function runs, and hand it ``value`` as ``Confirmed.value``."""
-    return Prompt(question, value)
+def ask(question: str, *, typed: str | None = None) -> Question:
+    """Ask the caller ``question`` before the function runs. With ``typed``, the caller accepts by typing that text."""
+    return Question(question, typed)
 
 
+_Asked: TypeAlias = str | Question | None
 _Confirm: TypeAlias = Callable[
-    Concatenate[RequestContext, P], Prompt[T] | Awaitable[Prompt[T]]
+    Concatenate[RequestContext, P], _Asked | Awaitable[_Asked]
 ]
-_ConfirmText: TypeAlias = Callable[Concatenate[RequestContext, P], str | Awaitable[str]]
-_Confirming: TypeAlias = Callable[
-    [Callable[Concatenate[Confirmed[T], P], R]],
-    Callable[Concatenate[Confirmed[T], P], R],
-]
+
+
+class _Confirming(Protocol[P]):
+    @overload
+    def __call__(
+        self, function: Callable[Concatenate[RequestContext, P], R], /
+    ) -> Callable[Concatenate[RequestContext, P], R]: ...
+    @overload
+    def __call__(self, function: Callable[P, R], /) -> Callable[P, R]: ...
 
 
 class _Options(TypedDict, total=False):
@@ -319,12 +308,8 @@ class _Fn:
     def write(self, function: _F, /) -> _F: ...
     @overload
     def write(
-        self, /, *, confirm: _Confirm[P, T], **options: Unpack[_WriteOptions]
-    ) -> _Confirming[T, P, R]: ...
-    @overload
-    def write(
-        self, /, *, confirm: _ConfirmText[P], **options: Unpack[_WriteOptions]
-    ) -> _Confirming[None, P, R]: ...
+        self, /, *, confirm: _Confirm[P], **options: Unpack[_WriteOptions]
+    ) -> _Confirming[P]: ...
     @overload
     def write(
         self, /, *, confirm: Literal[False] = False, **options: Unpack[_WriteOptions]
@@ -378,28 +363,48 @@ def _confirmation(
             f"then the function's own arguments by the same names: {wire}."
         )
 
-    async def prompt(**arguments: Any) -> Any:
+    async def prompt(**arguments: Any) -> Question | None:
         asking = partial(confirm, get_context(), **copy.deepcopy(arguments))
         with _Running(f"{name}'s confirm", "read"):
             asked = await anyio.to_thread.run_sync(asking)
             if inspect.isawaitable(asked):
                 asked = await asked
-            return ask(asked) if isinstance(asked, str) else asked
+            return asked if isinstance(asked, Question | None) else ask(asked)
 
     prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
 
-    def question(asked: Annotated[Prompt[Any], Resolve(prompt)]) -> Elicit[_Unfilled]:
-        return Elicit(asked.question, _Unfilled)
+    def question(
+        asked: Annotated[Question | None, Resolve(prompt)],
+    ) -> Elicit[Any] | None:
+        if asked is None:
+            return None
+        if asked.typed is None:
+            return Elicit(asked.question, _Unfilled)
+        label = Field(title=f"Type {asked.typed} to confirm")
+        form = create_model(
+            "Confirmation", __base__=_Unfilled, confirmation=(str, label)
+        )
+        return Elicit(asked.question, form)
 
     question.__module__, question.__qualname__ = "confirm", name
+    refusal = f"{name} was not confirmed, so it did nothing."
+
+    def refused(ctx: McpContext[Any, Any]) -> None:
+        reply = (ctx.input_responses or {}).get(f"confirm:{name}")
+        if isinstance(reply, ElicitResult) and reply.action != "accept":
+            raise ToolError(refusal)
 
     def confirmed(
-        asked: Annotated[Prompt[Any], Resolve(prompt)],
-        answer: Annotated[ElicitationResult[_Unfilled], Resolve(question)],
-    ) -> Confirmed[Any]:
+        unrefused: Annotated[None, Resolve(refused)],
+        asked: Annotated[Question | None, Resolve(prompt)],
+        answer: Annotated[ElicitationResult[Any], Resolve(question)],
+    ) -> None:
+        if asked is None:
+            return
         if not isinstance(answer, AcceptedElicitation):
-            raise ToolError(f"{name} was not confirmed, so it did nothing.")
-        return Confirmed(asked.value)
+            raise ToolError(refusal)
+        if asked.typed is not None and answer.data.confirmation != asked.typed:
+            raise ToolError(f"{refusal} Type {asked.typed} to confirm.")
 
     return Resolve(confirmed)
 
@@ -509,8 +514,6 @@ class _Arguments(_Schema):
             raise TypeError(
                 "use Context to read Holon identity; do not accept it as a wire argument."
             )
-        if issubclass(schema["cls"], Confirmed):
-            raise TypeError("only confirm gives a Confirmed; callers cannot send one.")
         return _closed(super().dataclass_schema(schema))
 
 
@@ -690,20 +693,11 @@ def _build(
         raise TypeError(
             f"write the type of {', '.join(untyped)}, so callers know what to send and expect."
         )
-    proven = [
-        param
-        for param in parameters
-        if (get_origin(hints[param]) or hints[param]) is Confirmed
-    ]
-    if len(proven) != bool(confirm):
-        raise TypeError(
-            "a function takes one Confirmed[...] parameter if it sets confirm, and none otherwise."
-        )
     context = find_context_parameter(function)
     resolved = find_resolved_parameters(function)
     if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved.values()):
         raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
-    wire = [param for param in parameters if param not in (*proven, context, *resolved)]
+    wire = [param for param in parameters if param not in (context, *resolved)]
     if any(_hides_resolve(hints[param]) for param in wire):
         raise TypeError(
             "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
@@ -727,13 +721,19 @@ def _build(
     if (reason := find_invalid_x_mcp_header(schema)) is not None:
         raise TypeError(f"invalid x-mcp-header: {reason}")
     if confirm:
-        if resolved:
+        if any(marker.fn is not get_context for marker, _ in resolved.values()):
             raise TypeError(
-                "a function with confirm takes no Context or Resolve(...); "
-                "holon.context.get_context() says who called, and Confirmed.value "
-                "holds what confirm passes to ask(question, value)."
+                "a function with confirm takes no Resolve(...), which would run "
+                "before its caller accepts; Context says who called."
             )
-        resolved[proven[0]] = (_confirmation(name, confirm, wire), False)
+        resolved[_CONFIRMED] = (_confirmation(name, confirm, wire), False)
+        unconfirmed = function
+
+        @functools.wraps(unconfirmed)
+        def function(**arguments: Any) -> Any:
+            del arguments[_CONFIRMED]
+            return unconfirmed(**arguments)
+
     if wire:
         _stated(schema, "arguments")
     schema.pop("title")
@@ -894,7 +894,7 @@ class App:
         Each is the outermost decorator, and takes ``title``, ``page`` and ``meta``. A write also takes
         ``idempotent``, and ``destructive=False``, which promises that it only adds: without it callers
         are told that it may destroy something. A function in another module is offered once that module
-        is imported. One without ``confirm`` may take a ``Context`` first, which says who called.
+        is imported. It may take a ``Context`` first, which says who called.
 
         While a function runs, calling a function or another app's tool of a stronger effect is refused.
         A tool without MCP annotations is not noticed, nor is a function that changes data itself, through
@@ -902,11 +902,12 @@ class App:
 
         A write with ``confirm`` asks its caller first. ``confirm`` takes the ``Context``, then the
         function's own arguments by the same names, in the same order and with the same defaults, and
-        returns the question, or ``ask(question, value)`` to hand the function a value. Nothing else of
-        the function runs until the caller accepts. ``confirm`` runs as a read function, and may run again
-        once the caller accepts: the function receives the latest value, so name in the question whatever
-        must not change in between. A function with ``confirm`` runs only as a tool call; code it shares
-        goes in an ordinary function.
+        returns the question, ``ask(question, typed=text)`` for one the caller accepts by typing that
+        text, or ``None`` when there is nothing to ask. Nothing else of the function runs until the caller
+        accepts. ``confirm`` runs as a read function, and runs again once the caller accepts: an answer
+        counts only for the question it was given to, so name in the question whatever must not change in
+        between. A function with ``confirm`` runs only as a tool call; code it shares goes in an ordinary
+        function.
         """
         return _Fn(self._offer)
 

@@ -46,7 +46,7 @@ from typing_extensions import TypeAliasType, TypedDict
 
 from holon._generated import compile_schema
 from holon._generated import validate as validate_output
-from holon.app import App, Confirmed, Context, ToolError, ask
+from holon.app import App, Context, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import ToolCall
 from holon.context import Caller, Principal, RequestContext, get_context
@@ -217,7 +217,7 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         return name
 
     @app.fn(confirm=lambda ctx: ask("Clear?"))
-    def clear(confirmed: Confirmed[None]) -> None:
+    def clear() -> None:
         """Clear."""
 
     listed = {tool.name: tool for tool in await app.server.list_tools()}
@@ -706,13 +706,8 @@ def colliding(schema: str, field_schema: str) -> str:
     return schema
 
 
-def unasked(confirmed: Confirmed[None]) -> str:
-    """Take a proof that no question gives."""
-    return ""
-
-
-def proven(confirmed: Confirmed[None], it: str) -> str:
-    """Take a proof."""
+def kept(ctx: Context, it: str) -> str:
+    """Keep something."""
     return it
 
 
@@ -721,9 +716,7 @@ def feeding(it: Annotated[str, Resolve(offering().fn.read(giving()))]) -> str:
     return it
 
 
-def loading(
-    confirmed: Confirmed[None], it: Annotated[str, Resolve(undocumented)]
-) -> str:
+def loading(it: Annotated[str, Resolve(undocumented)]) -> str:
     """Load something before running."""
     return it
 
@@ -803,26 +796,23 @@ def bad_header(
         (lambda _: taking(Principal | None), "Holon identity"),
         (lambda _: taking(RequestContext), "Holon identity"),
         (lambda _: taking(dict[str, Caller]), "Holon identity"),
-        (lambda _: taking(Confirmed[str] | None), "only confirm gives"),
         (lambda _: returning(Iterable[str]), "read too late"),
         (lambda _: returning(list), r"returns.result\[\]: says nothing"),
         (lambda _: returning(Untyped), "returns.anything: says nothing"),
         (lambda _: returning(dict[str, datetime]), "AwareDatetime"),
         (lambda _: returning(dict[str, time]), "timezone offset"),
         (lambda _: returning(dict[int, str]), "string keys"),
-        (lambda fn: fn.read(unasked), "one Confirmed"),
-        (lambda fn: fn.write(confirm=lambda ctx: ask("?"))(giving()), "one Confirmed"),
         (
             lambda fn: fn.write(confirm=lambda ctx: ask("?"))(loading),
-            "takes no Context",
+            "takes no Resolve",
         ),
-        (lambda fn: fn.write(confirm=lambda it: ask("?"))(proven), "first positional"),
+        (lambda fn: fn.write(confirm=lambda it: ask("?"))(kept), "first positional"),
         (
-            lambda fn: fn.write(confirm=lambda *, ctx: ask("?"))(proven),
+            lambda fn: fn.write(confirm=lambda *, ctx: ask("?"))(kept),
             "first positional",
         ),
         (
-            lambda fn: fn.write(confirm=lambda ctx, *it: ask("?"))(proven),
+            lambda fn: fn.write(confirm=lambda ctx, *it: ask("?"))(kept),
             "the function's",
         ),
         (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
@@ -914,8 +904,9 @@ async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
 
 
 def test_a_question_says_something():
-    with pytest.raises(ValueError, match="non-empty"):
-        ask("  ")
+    for blank in [lambda: ask("  "), lambda: ask("?", typed=" ")]:
+        with pytest.raises(ValueError, match="non-empty"):
+            blank()
 
 
 ORDERS = {
@@ -1083,15 +1074,15 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
         reprice()
 
     @app.fn.write(confirm=confirm)
-    def remove(confirmed: Confirmed[None]) -> None:
+    def remove() -> None:
         """Remove."""
 
     @app.fn.write(destructive=False, confirm=lambda ctx: ask("Tidy?"))
-    def tidy(confirmed: Confirmed[None]) -> None:
+    def tidy() -> None:
         """Tidy."""
         wipe()
 
-    retire = declared(app.fn.write, "retire", lambda: remove(Confirmed(None)))
+    retire = declared(app.fn.write, "retire", remove)
     price_changed = "is declared read and called reprice, which may be destructive"
     rows = [
         (peek, f"peek {price_changed}"),
@@ -1199,13 +1190,13 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
         question = f"{asking['verb']} {names} on {id}?"
         names.append("changed")
         ctx.principal.actor["changed"] = True
-        return ask(question, 7)
+        return question
 
-    def delete(confirmed: Confirmed[int], names: list[str], id: str = "r1") -> Text:
+    def delete(ctx: Context, names: list[str], id: str = "r1") -> Text:
         """Delete."""
-        assert get_context().principal.actor == ACTOR
+        assert ctx.principal.actor == ACTOR
         ran.append("delete")
-        return {"value": f"{names} {id} {confirmed.value}"}
+        return {"value": f"{names} {id}"}
 
     def asked_first():
         app = offering()
@@ -1259,8 +1250,87 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
         assert ran == []
 
         done = await answer(ada, ElicitResult(action="accept"))
-        assert done.structured_content == {"value": "['a'] r1 7"}
+        assert done.structured_content == {"value": "['a'] r1"}
         assert ran == ["delete"]
+
+
+@asynchronous
+async def test_a_confirmation_asks_for_typed_text_or_nothing():
+    slugs = {"p1": "tea-shop"}
+    app = offering()
+
+    def confirm(ctx: RequestContext, id: str):
+        return ask(f"Delete {id}?", typed=slugs[id]) if id in slugs else None
+
+    @app.fn(confirm=confirm)
+    def delete(id: str) -> str:
+        """Delete."""
+        return slugs.pop(id, "nothing")
+
+    async with connect(app) as client:
+
+        async def typing(text, asked):
+            typed = ElicitResult(action="accept", content={"confirmation": text})
+            return await client.call_tool(
+                "delete",
+                {"id": "p1"},
+                input_responses={"confirm:delete": typed},
+                request_state=asked.request_state,
+            )
+
+        def form(asked):
+            return asked.input_requests["confirm:delete"].params.requested_schema
+
+        asked = await client.call_tool("delete", {"id": "p1"})
+        assert (form(asked)["properties"], form(asked)["required"]) == (
+            {"confirmation": {"title": "Type tea-shop to confirm", "type": "string"}},
+            ["confirmation"],
+        )
+        wrong = await typing("tea", asked)
+        assert wrong.content[0].text == (
+            "delete was not confirmed, so it did nothing. Type tea-shop to confirm."
+        )
+        slugs["p1"] = "tea-room"
+        for text in ("tea-shop", "tea-room"):
+            renamed = await typing(text, asked)
+            title = form(renamed)["properties"]["confirmation"]["title"]
+            assert title == "Type tea-room to confirm"
+        assert slugs == {"p1": "tea-room"}
+        sure = client.confirm("Delete p1?", typed="tea-room")
+        assert await sure.call(delete, id="p1") == "tea-room"
+        assert await client.call(delete, id="p1") == "nothing"
+
+
+@asynchronous
+async def test_a_refusal_counts_once_there_is_nothing_left_to_ask():
+    ran, asking = [], [True]
+    app = offering()
+
+    @app.fn(confirm=lambda ctx: "Delete?" if asking else None)
+    def delete() -> None:
+        """Delete."""
+        ran.append("delete")
+
+    async with connect(app) as client:
+
+        async def answer(reply):
+            return await client.call_tool(
+                "delete",
+                input_responses={"confirm:delete": reply},
+                request_state=asked.request_state,
+            )
+
+        asked = await client.call_tool("delete")
+        asking.clear()
+        for action in ("decline", "cancel"):
+            refused = await answer(ElicitResult(action=action))
+            assert refused.content[0].text == (
+                "delete was not confirmed, so it did nothing."
+            )
+        assert ran == []
+        await answer(YES)
+        await client.call(delete)
+        assert ran == ["delete", "delete"]
 
 
 @asynchronous
@@ -1269,18 +1339,20 @@ async def test_a_client_on_the_older_protocol_is_asked_once():
 
     async def answer(_, asked):
         seen.append(asked.message)
-        return YES
+        return YES if asked.message == "a?" else ElicitResult(action="decline")
 
     app = offering()
-    app.fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(proven)
+    app.fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(kept)
     async with Client(app.server, mode="legacy", elicitation_callback=answer) as client:
-        result = await client.call_tool("proven", {"it": "a"})
-    assert (result.content[0].text, seen) == ("a", ["a?"])
+        result = await client.call_tool("kept", {"it": "a"})
+        declined = await client.call_tool("kept", {"it": "b"})
+    assert (result.content[0].text, seen) == ("a", ["a?", "b?"])
+    assert "kept was not confirmed" in declined.content[0].text
     async with (
         served(_asgi(Served(app.server))) as origin,
         Client(f"{origin}/mcp", mode="legacy", elicitation_callback=answer) as client,
     ):
-        result = await client.call_tool("proven", {"it": "a"})
+        result = await client.call_tool("kept", {"it": "a"})
     assert result.is_error
     assert "cannot carry the question" in result.content[0].text
 
@@ -1292,7 +1364,6 @@ async def test_a_test_answers_a_confirmation():
 
     @app.fn.write(confirm=lambda ctx, from_: f"Remove {from_}?")
     def remove(
-        confirmed: Confirmed[None],
         *,
         to: Annotated[str, Field(alias="from_")] = "bin",
         from_: Annotated[str, Field(alias="from")],

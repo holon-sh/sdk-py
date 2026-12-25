@@ -49,7 +49,7 @@ from starlette.types import ASGIApp
 import holon.context as _holon_context
 from holon.app import App
 from holon.client import App as Peer
-from holon.client import Apps, Binding, Link, ToolCallError
+from holon.client import Binding, Link, ToolCallError, _Options
 from holon.context import (
     Caller,
     RequestContext,
@@ -127,19 +127,14 @@ def _holding(files: Mapping[str, File], value: Any) -> Any:
     )
 
 
-class _Reached(Apps):
-    def __init__(self, link: Link) -> None:
-        super().__init__(link)
-        self.app = Peer(link, "app")
-
-
 @dataclasses.dataclass(frozen=True)
 class _Tools:
     _connected: Connected
 
-    def _apps(self) -> _Reached:
+    def _app(self, elicit: Elicit | None = None) -> Peer:
         identity = {"name": "holon-testing", "version": "0"}
-        return _Reached(Link(identity, {"app": self._connected.binding}))
+        bindings = {"app": self._connected.binding}
+        return Peer(Link(identity, bindings, _options=_Options(elicit=elicit)), "app")
 
     async def call(
         self,
@@ -165,15 +160,11 @@ class _Tools:
             )
 
         elicit = self._connected._elicit if expected is None else answer
-        result = await (
-            self._apps()
-            .using(elicit=elicit)
-            .app.tools.call(
-                name,
-                arguments,
-                input_responses=input_responses,
-                request_state=request_state,
-            )
+        result = await self._app(elicit).tools.call(
+            name,
+            arguments,
+            input_responses=input_responses,
+            request_state=request_state,
         )
         ran = isinstance(result, CallToolResult) and not result.is_error
         if ran and expected is not None and not asked:
@@ -185,7 +176,7 @@ class _Tools:
 
     async def list(self) -> builtins.list[ListedTool]:
         """Return every tool the app lists."""
-        return await self._apps().app.tools.list()
+        return await self._app().tools.list()
 
 
 @dataclasses.dataclass(frozen=True)

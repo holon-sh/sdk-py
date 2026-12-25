@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import re
@@ -29,6 +30,26 @@ from holon.ext.files._wire import EXTENSION, b64url, declared
 FILES = advertise(EXTENSION)
 
 
+class _Kept(File):
+    """A file that keeps its bytes from the first time it is read."""
+
+    def __init__(self, file: File) -> None:
+        vars(self).update(vars(file))
+        self._file = file
+        self._raw: bytes | None = None
+
+    async def read(self) -> bytes:
+        if self._raw is None:
+            self._raw = await self._file.read()
+        return self._raw
+
+
+def repeatable(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of the arguments to send more than once, though a file's source may give its bytes once."""
+    memo: dict[Any, Any] = {File: _Kept}
+    return copy.deepcopy(dict(arguments), memo)
+
+
 class Written:
     """A call's arguments as the MCP SDK writes them, which finds each file they hold."""
 
@@ -48,6 +69,13 @@ class Written:
         raise PydanticSerializationError(
             f"Unable to serialize unknown type: {type(value)}"
         )
+
+    def alone(self, label: str) -> dict[str, Any]:
+        """Return the arguments for a request that carries no files."""
+        if self._files:
+            raise TypeError(f"{label} takes no File: only a call carries one.")
+        arguments: dict[str, Any] = json.loads(self._json)
+        return arguments
 
     async def inlined(self, client: Client, label: str) -> tuple[dict[str, Any], bool]:
         """Return the arguments, and whether their files have their bytes.

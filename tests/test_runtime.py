@@ -117,5 +117,5 @@ async def test_a_tool_is_called_by_its_own_name_whether_or_not_it_has_a_method()
 
 def test_a_client_leaves_every_name_but_its_namespaces_to_its_tools():
     link = Link({"name": "checkout", "version": "1"})
-    kept = ["tasks", "tools"]
+    kept = ["events", "tasks", "tools"]
     assert [name for name in dir(App(link, "any")) if name[0] != "_"] == kept

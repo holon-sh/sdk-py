@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 from starlette.authentication import AuthCredentials, UnauthenticatedUser
 from starlette.datastructures import Headers
 from starlette.responses import FileResponse, PlainTextResponse, Response
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import holon.context as _holon_context
 from holon.context import _Request, _request, _valid_app_name, _valid_session_name
@@ -48,6 +48,9 @@ _QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
 _NOSNIFF = {"x-content-type-options": "nosniff"}
 _MARKDOWN_TYPE = "text/markdown"
 _INDEX_MD = "index.md"
+_DRAIN = 50
+"""Seconds that calls in flight get to finish once the server is told to stop. Holon kills it after 60, and
+waits 5 of them before it says so."""
 _MALFORMED = PlainTextResponse(
     "Malformed Holon context\n",
     status_code=400,
@@ -102,6 +105,8 @@ async def serve(app: App) -> None:
     The MCP endpoint is at ``/mcp`` and ``/mcp/<app>``, and the frontend's files are everywhere else. With
     ``OTEL_EXPORTER_OTLP_ENDPOINT`` set (and ``OTEL_SDK_DISABLED`` not ``true``), the MCP SDK's spans for
     each request and each call to a dependency are exported there, the last of them as the server stops.
+
+    On SIGTERM it takes no new calls and finishes those in flight, for up to 50 seconds.
     """
     provider: TracerProvider | None = None
     disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
@@ -118,7 +123,7 @@ async def serve(app: App) -> None:
         access_log=False,
         proxy_headers=False,
         ws="none",
-        timeout_graceful_shutdown=1,
+        timeout_graceful_shutdown=_DRAIN,
     )
 
     class Server(uvicorn.Server):
@@ -183,13 +188,27 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
             authenticated=scope["user"].is_authenticated,
             expires_at=expires_at,
         )
+        answered = hung_up = False
+
+        async def listen() -> Message:
+            nonlocal hung_up
+            message = await receive()
+            hung_up |= message["type"] == "http.disconnect" and not answered
+            return message
+
+        async def answer(message: Message) -> None:
+            nonlocal answered
+            if message["type"] == "http.response.body":
+                answered |= not message.get("more_body", False)
+            await send(message)
+
         current = _request.set(request)
         auth_token = auth_context_var.set(user)
         active = tracing.attach(propagate.extract(Headers(scope=scope)))
         try:
-            await mcp(scope, receive, send)
+            await mcp(scope, listen, answer)
         finally:
-            request.ended = True
+            request.end(hung_up=hung_up)
             tracing.detach(active)
             auth_context_var.reset(auth_token)
             _request.reset(current)

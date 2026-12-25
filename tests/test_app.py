@@ -44,7 +44,7 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon.app import App, Context, ToolError, ask
+from holon.app import App, Context, Cursor, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import Link, prepare
 from holon.context import Caller, Principal, RequestContext, get_context
@@ -547,6 +547,9 @@ def bad_header(
         (guarded, "outermost"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
+        (lambda fn: fn.write(task=True)(giving()), "write async def for task=True"),
+        (lambda fn: fn.write(now=lambda: 1)(giving()), "now is for app.fn.read"),
+        (lambda _: taking(Cursor | None), "is the parameter since"),
     ],
 )
 def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
@@ -1164,6 +1167,7 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
         async with connect(running(body)) as client:
             result = await client.tools.call("run")
         assert result.is_error
+        assert result.meta.get("sh.holon/failed") == (None if message else True)
         said = result.content[0].text
         if message:
             assert said == message
@@ -1172,3 +1176,29 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
                 r"run failed\. .* have the cause, under [-\w]{36}\.", said
             )
             assert said in caplog.text
+
+
+@asynchronous
+async def test_a_failure_of_another_app_is_not_mistaken_for_a_refusal():
+    peer, app = offering(), offering()
+
+    @peer.fn.read
+    def look(it: str) -> str:
+        """Look."""
+        if it == "refused":
+            raise ToolError("Not yours.")
+        raise ConnectionError
+
+    @app.fn.read
+    async def relay(it: str) -> str:
+        """Relay."""
+        return str(await peers.look(it=it))
+
+    async with connect(peer) as reached, connect(app) as client:
+        listed = {"name": "look", "inputSchema": {"type": "object"}}
+        link = Link({"name": "app", "version": "1"}, {"peer": reached.binding})
+        peers = index(link, {"peer": [listed]}).peer
+        for it, marked in (("refused", None), ("lost", True)):
+            result = await client.tools.call("relay", {"it": it})
+            assert result.is_error
+            assert result.meta.get("sh.holon/failed") is marked

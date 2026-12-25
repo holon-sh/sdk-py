@@ -74,11 +74,39 @@ def _multiple_of(
         yield ValidationError(f"{instance!r} is not a multiple of {divisor}")
 
 
+def resolved(schema: dict[str, Any], within: dict[str, Any]) -> dict[str, Any]:
+    """``schema``, or what its ``$ref`` names in the ``$defs`` of ``within``."""
+    named: dict[str, Any] = within.get("$defs", {})
+    seen: set[str] = set()
+    while (ref := str(schema.get("$ref", ""))[8:]) in named and ref not in seen:
+        seen.add(ref)
+        schema = named[ref]
+    return schema
+
+
+def rows(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The schema of the items of each list that an object with the schema ``result`` holds, by property."""
+    members = {
+        name: resolved(member, result)
+        for name, member in resolved(result, result).get("properties", {}).items()
+    }
+    return {
+        name: member.get("items", {})
+        for name, member in members.items()
+        if member.get("type") == "array"
+    }
+
+
 @cache
-def _validator(listed: type[Generated], name: str) -> Validator | None:
+def _validator(
+    listed: type[Generated], name: str, *, row: bool = False
+) -> Validator | None:
     schema = (definition(listed, name) or {}).get("outputSchema")
     if schema is None:
         return None
+    if row:
+        [items] = rows(schema).values()
+        schema = {**items, "$defs": schema.get("$defs", {})}
     stock = validator_for(schema)
     stock.check_schema(schema)
     inexact = Draft202012Validator.VALIDATORS["multipleOf"]
@@ -98,7 +126,10 @@ def _validator(listed: type[Generated], name: str) -> Validator | None:
     )
 
 
-def validate(listed: type[Generated], name: str, value: Any, label: str) -> None:
-    validator = _validator(listed, name)
+def validate(
+    listed: type[Generated], name: str, value: Any, label: str, *, row: bool = False
+) -> None:
+    """Check ``value`` against the tool's output schema, or as one ``row`` of the list in it."""
+    validator = _validator(listed, name, row=row)
     if validator is not None and (error := best_match(validator.iter_errors(value))):
         raise ValueError(f"Invalid {label}: {error.message}") from error

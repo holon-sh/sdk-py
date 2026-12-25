@@ -32,6 +32,7 @@ NAMES = ["arguments", "class", "name", "options", "order-id", "self", "timeout"]
 READ = closed("id", id=STRING, limit=INTEGER, **dict.fromkeys(NAMES, STRING))
 FIND = {"type": "object", "anyOf": [READ, closed("email", email=STRING)]}
 TOTAL = closed("total", total={"type": "number"})
+ORDER = {"type": "array", "items": closed("id", id=INTEGER)}
 LISTS = {
     "billing": [tool("charge", closed("amount", amount={"type": "number"}))],
     "orders": [
@@ -41,16 +42,34 @@ LISTS = {
         tool("ping", closed()),
     ],
     "planner": [tool("plan.week", closed("week", week=INTEGER))],
+    "shop": [
+        tool("open", closed("store", store=STRING), closed("orders", orders=ORDER)),
+        tool(
+            "placed",
+            closed("store", store=STRING, since=STRING),
+            closed("result", result=ORDER),
+        ),
+        tool("export", closed("store", store=STRING), closed("url", url=STRING)),
+        tool("count", closed(), closed("total", total=INTEGER)),
+    ],
+}
+# The CLI adds these parameters to flong's methods.
+MARKS = {
+    "open": "_: ReadMark = ...",
+    "placed": "_: ReadMark = ..., _event: EventMark[OutputId] = ...",
+    "export": "_: TaskMark = ...",
+    "count": "_: ReadMark | TaskMark = ...",
 }
 APPS = """
 from collections.abc import Mapping as _Mapping
 from holon.client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own
-from . import billing as _billing, orders as _orders, planner as _planner
+from . import billing as _billing, orders as _orders, planner as _planner, shop as _shop
 
 class Apps:
     class billing(_App, _billing.Billing): ...
     class orders(_App, _orders.Orders): ...
     class planner(_Own, _planner.Planner): ...
+    class shop(_App, _shop.Shop): ...
 
 class _Apps(_Base):
     def __init__(self, link: _Link) -> None:
@@ -58,6 +77,7 @@ class _Apps(_Base):
         self.billing = Apps.billing(link, "billing", _billing.Billing, {"charge": {}})
         self.orders = Apps.orders(link, "orders", _orders.Orders, {"read": {"readOnlyHint": True}, "get-order": {}, "find": {}, "ping": {}})
         self.planner = Apps.planner("planner", _planner.Planner)
+        self.shop = Apps.shop(link, "shop", _shop.Shop, {"export": {"sh.holon/fn": {"task": True}}})
 
 class _HolonApps(_Apps):
     def act_as(self, subject: str, *, actor: str | None = None) -> _Apps:
@@ -76,7 +96,8 @@ CHECK = """from mcp.types import CallToolResult, ElicitRequestParams, ElicitResu
 from holon.apps import apps, create_apps
 from holon.apps.orders import Inputs, Outputs
 from holon.binding import Binding, EgressDestination, current_caller
-from holon.client import App, CreateTaskResult, DetailedTask, Link, ToolCall, ToolResult, prepare
+from holon.apps import shop
+from holon.client import App, CreateTaskResult, DetailedTask, Done, Event, Link, Subscription, Task, ToolCall, ToolResult, Working, prepare, start, subscribe, task, watch
 from holon.context import Caller
 
 async def ask(asked: ElicitRequestParams) -> ElicitResult:
@@ -107,6 +128,31 @@ async def run() -> float:
         answered: ToolResult[Outputs.get_order] = begun
     await create_apps({"orders": {"endpoint": "http://127.0.0.1:1"}}).orders.ping()
     return output["total"]
+
+async def run_tasks(saved: str | None) -> str:
+    started: Task[shop.Outputs.export] = await start(apps.shop.export, store="sf")
+    found: Task[shop.Outputs.export] = task(apps.shop.export, started.id)
+    match await found.status():
+        case Done(value=export):
+            return export["url"]
+        case Working(message=message):
+            said: str | None = message
+    counted: int = (await (await start(apps.shop.count)).result())["total"]
+    opened: list[int] = [order["id"] for order in (await apps.shop.open(store="sf"))["orders"]]
+    async for now in watch(apps.as_app().shop.open, store="sf"):
+        opened = [order["id"] for order in now["orders"]]
+    async for total in watch(apps.shop.count):
+        counted = total["total"]
+    async for rows in watch(apps.shop.placed, store="sf"):
+        opened = [order["id"] for order in rows["result"]]
+    placed: Subscription[shop.OutputId] = await subscribe(apps.shop.placed, store="sf", since="1")
+    async with placed:
+        async for event in placed:
+            seen: Event[shop.OutputId] = event
+            opened.append(event.data["id"])
+            saved = placed.cursor
+    call: ToolCall = prepare(apps.shop.export, store="sf")
+    return (await started.result())["url"]
 
 prepared: ToolCall = prepare(apps.planner.plan_week, week=1)
 carried: list[ToolCall] = [prepared, prepare(apps.orders.find, email="user@example.com")]
@@ -139,10 +185,20 @@ REFUSED = {
     "create_apps({}).as_app()": "attr-defined",
     "create_apps({'orders': {'endpoint': 1}})": "typeddict-item",
     "class Client(App, Clashing): pass": "misc",
+    "apps.shop.export(store='sf')": "unused-coroutine",
+    "await apps.shop.export(TaskMark(), store='sf')": "call-arg",
+    "await start(apps.shop.export)": "call-arg",
+    "await start(apps.shop.export, store=1)": "arg-type",
+    "await start(apps.shop.open, store='sf')": "arg-type",
+    "await start(apps.orders.ping)": "arg-type",
+    "task(apps.shop.open, 'id')": "arg-type",
+    "watch(apps.shop.export, store='sf')": "arg-type",
+    "await subscribe(apps.shop.open, store='sf')": "arg-type",
+    "await subscribe(apps.shop.placed, store='sf', since=1)": "arg-type",
 }
 MISUSE = """from check import dynamic, prepared
 from holon.apps import apps, create_apps
-from holon.client import App, prepare
+from holon.client import App, TaskMark, prepare, start, subscribe, task, watch
 class Clashing:
     async def tasks(self) -> None: pass
 def price_of(item: str) -> int: return 450
@@ -150,11 +206,20 @@ async def refused() -> None:
 """
 
 
+def with_marks(stub):
+    for name, marks in MARKS.items():
+        stub, changed = re.subn(rf"(def {name}\(self), /", rf"\1, {marks}, /", stub)
+        assert changed == 1
+    return f"from holon.client import EventMark, ReadMark, TaskMark\n{stub}"
+
+
 def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path):
     apps = tmp_path / "holon/apps"
     for name, tools in LISTS.items():
         (apps / name).mkdir(parents=True)
         for file, text in generate(name, tools).items():
+            if (name, file) == ("shop", "__init__.pyi"):
+                text = with_marks(text)
             (apps / name / file).write_text(text)
     (apps / "__init__.py").write_text(APPS)
     (tmp_path / "check.py").write_text(CHECK)
@@ -184,8 +249,40 @@ from contextlib import asynccontextmanager
 
 from orders import app, confirm_remove, price_of
 
-from holon.app import App, Context
+from typing_extensions import TypedDict
+
+from holon.app import App, Context, Cursor
 from holon.testing import connect
+
+
+class Sale(TypedDict):
+    id: int
+
+
+async def newest(ctx: Context, item: str) -> int | None:
+    return None
+
+
+@app.fn.read(now=lambda item: "1")
+def sold(item: str, since: Cursor | None = None) -> list[Sale]:
+    \"\"\"What was sold.\"\"\"
+    return [] if since else [{"id": 1}]
+
+
+@app.fn.read(now=newest)
+async def sold_later(item: str, since: Cursor | None = None) -> list[Sale]:
+    \"\"\"What was sold.\"\"\"
+    return []
+
+
+@app.fn.write(destructive=False, task=True)
+async def restock(item: str) -> int:
+    \"\"\"Order more of an item.\"\"\"
+    await app.changed()
+    return 1
+
+
+app.fn.write(now=newest)  # type: ignore[call-overload]
 
 
 @app.fn.write(confirm=confirm_remove)  # type: ignore[arg-type]
@@ -205,6 +302,8 @@ App()
 async def misuse() -> None:
     async with connect(app) as client:
         await client.call(price_of, item=1)  # type: ignore[call-overload]
+        sales: list[Sale] = await client.call(sold, item="tea")
+        ordered: int = await client.call(restock, item="tea")
 """
     (tmp_path / "misuse.py").write_text(misuse)
     env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}

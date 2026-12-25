@@ -95,13 +95,12 @@ async def test_a_tool_is_called_by_its_own_name_whether_or_not_it_has_a_method()
             return CallToolResult(content=[], structured_content={"total": total})
 
     tools = [{**READ, "name": name} for name in names]
-    methods = ("tools", "tasks", "events", "get_order", "get_order2")
     async with served(server.streamable_http_app(stateless_http=True)) as origin:
         link = Link(
             {"name": "checkout", "version": "1"},
             {"awkward": {"endpoint": f"{origin}/mcp"}},
         )
-        apps = index(link, {"awkward": tools}, omitted=methods)
+        apps = index(link, {"awkward": tools})
         for name in names:
             result = await apps.awkward.tools.call(name, {"id": "good"})
             assert result.structured_content == {"total": 5}

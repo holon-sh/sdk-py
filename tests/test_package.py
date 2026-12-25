@@ -47,16 +47,17 @@ from collections.abc import Mapping as _Mapping
 from holon.client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own
 from . import billing as _billing, orders as _orders, planner as _planner
 
-class _BillingClient(_App, _billing.Billing): pass
-class _OrdersClient(_App, _orders.Orders): pass
-class _PlannerClient(_Own, _planner.Planner): pass
+class Apps:
+    class billing(_App, _billing.Billing): ...
+    class orders(_App, _orders.Orders): ...
+    class planner(_Own, _planner.Planner): ...
 
 class _Apps(_Base):
     def __init__(self, link: _Link) -> None:
         super().__init__(link)
-        self.billing = _BillingClient(link, "billing", _billing.Billing, {"charge": {}})
-        self.orders = _OrdersClient(link, "orders", _orders.Orders, {"read": {"readOnlyHint": True}, "get-order": {}, "find": {}, "ping": {}})
-        self.planner = _PlannerClient("planner", _planner.Planner)
+        self.billing = Apps.billing(link, "billing", _billing.Billing, {"charge": {}})
+        self.orders = Apps.orders(link, "orders", _orders.Orders, {"read": {"readOnlyHint": True}, "get-order": {}, "find": {}, "ping": {}})
+        self.planner = Apps.planner("planner", _planner.Planner)
 
 class _HolonApps(_Apps):
     def act_as(self, subject: str, *, actor: str | None = None) -> _Apps:
@@ -153,7 +154,8 @@ def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path)
     apps = tmp_path / "holon/apps"
     for name, tools in LISTS.items():
         (apps / name).mkdir(parents=True)
-        (apps / name / "__init__.py").write_text(generate(name, tools))
+        for file, text in generate(name, tools).items():
+            (apps / name / file).write_text(text)
     (apps / "__init__.py").write_text(APPS)
     (tmp_path / "check.py").write_text(CHECK)
     (tmp_path / "misuse.py").write_text(

@@ -807,7 +807,7 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
             {**tool, "annotations": annotations.get(tool["name"], {})}
             for tool in listed
         ]
-        return index(link, {"catalog": tools}, omitted=["purge"])
+        return index(link, {"catalog": tools})
 
     async def order(declare, call):
         async def order() -> None:

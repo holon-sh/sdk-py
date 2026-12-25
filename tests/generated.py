@@ -1,18 +1,25 @@
 import json
-import re
 import subprocess
 import sys
 from itertools import count
 from types import ModuleType
 
+from holon._generated import RESERVED
 from holon.client import App, Apps
 
 numbers = count()
 
 
-def generate(name, tools, omitted=()):
-    """The module flong writes for a server's ``tools``, without the ``omitted`` methods."""
-    request = {"target": "python", "name": name, "tools": tools}
+def generate(name, tools):
+    """The files that the CLI has flong write for a server's ``tools``, by name."""
+    request = {
+        "target": "python",
+        "name": name,
+        "tools": tools,
+        "reserved": RESERVED,
+        "structured": True,
+        "fileModule": "holon.ext.files",
+    }
     answered = subprocess.run(
         ["flong", "run"],
         input=json.dumps({"generate": request}),
@@ -20,28 +27,22 @@ def generate(name, tools, omitted=()):
         text=True,
         check=True,
     )
-    module = json.loads(answered.stdout)["__init__.py"]
-    for method in omitted:
-        module, removed = re.subn(
-            rf"\n    async def {method}\(.*?(?=\n\n|\Z)", "", module, flags=re.DOTALL
-        )
-        assert removed == 1, method
-    return module
+    return json.loads(answered.stdout)
 
 
-def generated(*tools, omitted=()):
+def generated(*tools):
     """The class of the module flong writes for ``tools``."""
     module = ModuleType(f"generated_{next(numbers)}")
     sys.modules[module.__name__] = module
-    exec(generate("generated", tools, omitted), module.__dict__)  # noqa: S102
+    exec(generate("generated", tools)["__init__.py"], module.__dict__)  # noqa: S102
     return module.Generated
 
 
-def index(link, servers, omitted=()):
+def index(link, servers):
     """The apps that holon.apps declares for the tools of ``servers``, by name."""
     made = {}
     for name, tools in servers.items():
-        listed = generated(*tools, omitted=omitted)
+        listed = generated(*tools)
         client = type("Client", (App, listed), {})
         annotations = {tool["name"]: tool.get("annotations", {}) for tool in tools}
         made[name] = client, listed, annotations

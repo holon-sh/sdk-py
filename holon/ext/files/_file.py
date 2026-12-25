@@ -4,7 +4,9 @@ import base64
 import mimetypes
 import os
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from collections import deque
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -19,7 +21,7 @@ from pydantic import (
     GetJsonSchemaHandler,
 )
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import CoreSchema, core_schema, to_json
+from pydantic_core import CoreSchema, core_schema
 
 _CHUNK = 1 << 16
 # Folders and Windows drives, and a name that is itself a folder.
@@ -169,15 +171,20 @@ def _received(value: Any, info: core_schema.ValidationInfo) -> File:
     return file
 
 
-def held(arguments: Mapping[str, object]) -> list[File]:
+def held(value: object) -> list[File]:
     """Return each file in validated arguments, once for each place that holds one."""
-    files: dict[str, File] = {}
-    to_json(
-        arguments,
-        context=files,
-        fallback=lambda value: noted(value, files) if isinstance(value, File) else None,
-    )
-    return [*files.values()]
+    inside: Iterable[object] = ()
+    if isinstance(value, File):
+        return [value]
+    if isinstance(value, BaseModel):
+        inside = (vars(value), value.__pydantic_extra__)
+    elif is_dataclass(value):
+        inside = [getattr(value, field.name, None) for field in fields(value)]
+    elif isinstance(value, Mapping):
+        inside = value.values()
+    elif isinstance(value, list | tuple | set | frozenset | deque):
+        inside = value
+    return [file for each in inside for file in held(each)]
 
 
 def noted(file: File, files: dict[str, File] | None) -> dict[str, Any]:

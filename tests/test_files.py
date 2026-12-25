@@ -351,26 +351,61 @@ def test_a_body_limit_is_kept_as_set_or_refused_if_the_files_alone_reach_it():
 
 @asynchronous
 async def test_only_a_client_with_the_extension_is_shown_what_takes_a_file():
-    app = shop()
+    class Sender(BaseModel):
+        note: Note
+        asked: "list[Sender]" = []
+
+    class Sheet(BaseModel):
+        table: Csv
+
+    class Draft(BaseModel):
+        note: Note
+        sheet: Sheet
+
+    app, blank = shop(), File(b"")
 
     @app.fn.write
     async def load(table: Csv) -> None:
         """Import a table."""
 
+    @app.fn.write(title="Give feedback")
+    async def feedback(
+        sender: Sender,
+        shot: Csv = blank,
+        cover: Csv | None = None,
+        pages: Annotated[tuple[Csv, ...], Field(max_length=2)] = (),
+        draft: Draft | None = None,
+        rating: int = 5,
+    ) -> None:
+        """Say what to improve."""
+
     @app.fn.read
-    async def export() -> File:
+    async def export(like: Sheet | None = None) -> File:
         """Export orders."""
-        return File(b"")
+        return blank
 
     async def listed(*extensions):
         async with Client(app.server, extensions=extensions) as client:
             offered = client.server_capabilities.extensions
-            assert offered == {EXTENSION: {"maxInlineBytes": 16}}
+            assert offered == {EXTENSION: {"maxInlineBytes": 5 * 16}}
             return {tool.name: tool for tool in (await client.list_tools()).tools}
 
-    assert [*await listed()] == ["export"]
-    shown = await listed(advertise(EXTENSION))
-    assert [*shown] == ["load", "export"]
+    plain, shown = await listed(), await listed(advertise(EXTENSION))
+    assert [*plain] == ["feedback", "export"]
+    assert [*shown] == ["load", "feedback", "export"]
+    whole = shown["feedback"].input_schema
+    assert whole["properties"].keys() >= {"shot", "cover", "pages", "draft"}
+    rest = {name: whole["properties"][name] for name in ("sender", "rating")}
+    defs = {name: whole["$defs"][name] for name in ("Sender", "Note")}
+    schema = {**whole, "properties": rest, "$defs": defs}
+    assert plain["feedback"] == shown["feedback"].model_copy(
+        update={"input_schema": schema}
+    )
+    assert plain["export"].input_schema == {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {},
+    }
     async with connect(app) as client:
         assert [tool.name for tool in await client.tools.list()] == [*shown]
     assert shown["export"].meta["sh.holon/fn"]["output"] == "file"

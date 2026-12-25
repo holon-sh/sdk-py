@@ -26,7 +26,7 @@ from holon.ext.files import Accept, File, MaxSize, downloads
 from holon.testing import ToolCallError, accept, connect
 
 EXTENSION = "io.modelcontextprotocol/files"
-INLINE, EMBEDDED = 2 * 2**20, 2**19
+INLINE = 8 * 2**20
 
 Csv = Annotated[File, Accept("text/csv", ".csv"), MaxSize(16)]
 
@@ -182,15 +182,15 @@ async def test_a_returned_file_is_embedded_up_to_its_limit():
 
     async with connect(app) as client:
         for name, uri in [("é 1/2.csv", "%C3%A9%201%2F2.csv"), (None, "file")]:
-            result = await client.call_tool("export", {"size": EMBEDDED, "name": name})
+            result = await client.call_tool("export", {"size": INLINE, "name": name})
             [text, embedded] = result.content
-            assert text.text == f"{name or 'file'} (text/csv, {EMBEDDED} bytes)"
+            assert text.text == f"{name or 'file'} (text/csv, {INLINE} bytes)"
             assert embedded.resource.uri == f"file:///{uri}"
             assert embedded.resource.mime_type == "text/csv"
             assert result.structured_content is None
 
-        with pytest.raises(ToolCallError, match=f"{EMBEDDED + 1} bytes"):
-            await client.call(export, EMBEDDED + 1)
+        with pytest.raises(ToolCallError, match=f"{INLINE + 1} bytes"):
+            await client.call(export, INLINE + 1)
 
 
 @asynchronous
@@ -232,9 +232,10 @@ async def test_the_most_inline_data_leaves_room_for_other_arguments():
         """Measure a table and its note."""
         return table.size + len(note)
 
-    note = "x" * 3 * 2**20
+    note = "x" * (4 * 2**20 - 2048)
     async with connect(app) as client:
-        assert await client.call(measure, File(b"x" * INLINE), note) == 5 * 2**20
+        measured = await client.call(measure, File(b"x" * INLINE), note)
+    assert measured == INLINE + len(note)
 
 
 @asynchronous

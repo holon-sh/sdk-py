@@ -4,6 +4,7 @@ import base64
 import copy
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextvars import ContextVar
+from math import ceil
 from typing import Annotated, Any
 from urllib.parse import quote
 
@@ -24,9 +25,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from holon.ext.files._file import File, marks_file
 from holon.ext.files._wire import EXTENSION, FileRules, declared, walk_files
 
-MAX_INLINE = 2 * 2**20
-MAX_BODY = DEFAULT_MAX_REQUEST_BODY_SIZE + MAX_INLINE * 4 // 3
-MAX_EMBEDDED = 2**19
+MAX_INLINE = 8 * 2**20
+MAX_BODY = DEFAULT_MAX_REQUEST_BODY_SIZE + 4 * ceil(MAX_INLINE / 3)
 
 _received: ContextVar[Mapping[str, File]] = ContextVar("holon_files_received")
 
@@ -65,10 +65,10 @@ async def returned(file: Any) -> CallToolResult:
         raise TypeError(f"returned {type(file).__name__}, not a File")
     name = file.name or "file"
     said = f"{name} ({file.mime_type}, {file.size} bytes)"
-    if file.size > MAX_EMBEDDED:
+    if file.size > MAX_INLINE:
         raise ToolError(
             f"The function ran, but its file is too large to return: {said}, "
-            f"and the most is {MAX_EMBEDDED} bytes."
+            f"and the most is {MAX_INLINE} bytes."
         )
     resource = BlobResourceContents(
         uri=f"file:///{quote(name, safe='')}",

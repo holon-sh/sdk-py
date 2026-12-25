@@ -1,8 +1,11 @@
 """Files in the arguments and results of functions, sent inline."""
 
+import asyncio
 import base64
 import hashlib
 import os
+import socket
+from contextlib import asynccontextmanager, suppress
 from typing import Annotated
 
 import pytest
@@ -12,7 +15,6 @@ from mcp import Client
 from mcp.client.extension import advertise
 from mcp.client.sse import sse_client
 from mcp.server.lowlevel import Server
-from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     BlobResourceContents,
@@ -37,7 +39,7 @@ Scan = Annotated[File, MaxSize(2**19)]
 
 class Report(BaseModel):
     table: Csv
-    scans: Annotated[list[Scan], Field(max_length=2)] = []
+    scans: tuple[Scan, Scan]
 
 
 class Folder(BaseModel):
@@ -81,7 +83,7 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
             combine,
             Report(
                 table=File(b"a,b", name="q3.csv"),
-                scans=[File(tmp_path / "scan.png"), File(b"")],
+                scans=(File(tmp_path / "scan.png"), File(b"")),
             ),
             cover=File(chunks(b"co", b"ver"), size=5),
         )
@@ -235,6 +237,25 @@ def test_a_returned_file_that_is_not_base64_is_refused():
         downloads(CallToolResult(content=[embedded]))
 
 
+@asynccontextmanager
+async def running(run):
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    task = asyncio.create_task(run(port=port))
+    while not task.done():
+        with suppress(OSError):
+            _, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.close()
+            break
+        await asyncio.sleep(0.01)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
 @asynchronous
 async def test_an_app_takes_the_most_file_bytes_one_call_can_carry_however_it_is_served():
     app = shop()
@@ -242,7 +263,7 @@ async def test_an_app_takes_the_most_file_bytes_one_call_can_carry_however_it_is
     @app.fn.read
     async def measure(
         reports: Annotated[list[Report], Field(max_length=2)],
-        covers: Scan | tuple[Scan, Scan],
+        covers: Annotated[list[Scan] | dict[str, Scan], Field(max_length=2)],
         note: str,
     ) -> int:
         """Measure some reports and their covers."""
@@ -264,17 +285,32 @@ async def test_an_app_takes_the_most_file_bytes_one_call_can_carry_however_it_is
         "covers": scans("cover"),
         "note": note,
     }
-    usual = {"max_request_body_size": DEFAULT_MAX_REQUEST_BODY_SIZE}
-    for asgi, transport in [
-        (_asgi(Served(app.server)), "{}/mcp".format),
-        (app.server.streamable_http_app(**usual), "{}/mcp".format),
-        (app.server.sse_app(**usual), lambda origin: sse_client(f"{origin}/sse")),
+    server = app.server
+    for serving, transport in [
+        (served(_asgi(Served(server))), "{}/mcp".format),
+        (running(server.run_streamable_http_async), "{}/mcp".format),
+        (running(server.run_sse_async), lambda origin: sse_client(f"{origin}/sse")),
     ]:
-        async with served(asgi) as origin, Client(transport(origin)) as client:
+        async with serving as origin, Client(transport(origin)) as client:
             offered = client.server_capabilities.extensions
             measured = await client.call_tool("measure", arguments)
         assert offered == {EXTENSION: {"maxInlineBytes": most}}
         assert measured.structured_content == {"result": most + len(note)}
+
+
+def test_a_body_limit_is_kept_as_set_or_refused_if_the_files_alone_reach_it():
+    app = shop()
+
+    @app.fn.write
+    async def load(table: Annotated[File, MaxSize(100_000)]) -> None:
+        """Import a table."""
+
+    for serve in (app.server.streamable_http_app, app.server.sse_app):
+        with pytest.raises(ValueError, match="is 133336 bytes, .* take 133336 "):
+            serve(max_request_body_size=133_336)
+
+    app.server.streamable_http_app(max_request_body_size=1_000_000)
+    assert app.server.session_manager.max_request_body_size == 1_000_000
 
 
 @asynchronous

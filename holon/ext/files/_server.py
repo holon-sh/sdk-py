@@ -76,7 +76,7 @@ async def returned(file: Any) -> CallToolResult:
 def inline_bytes(schema: Mapping[str, Any]) -> int:
     defs, known = schema.get("$defs", {}), dict[str, int]()
 
-    def most(node: Any) -> int:
+    def most(node: Any, shared: int | None = None) -> int:
         if not isinstance(node, dict):
             return 0
         if "x-mcp-file" in node:
@@ -88,7 +88,8 @@ def inline_bytes(schema: Mapping[str, Any]) -> int:
             return size
         parts = [*node.get("properties", {}).values(), *node.get("prefixItems", ())]
         unions = [*node.get("anyOf", ()), *node.get("oneOf", ())]
-        total = sum(map(most, parts)) + max(map(most, unions), default=0)
+        ways = [most(each, node.get("maxLength")) for each in unions]
+        total = sum(map(most, parts)) + max(ways, default=0)
         if name := node.get("$ref", "")[8:]:
             if name not in known:
                 known[name] = 0
@@ -97,13 +98,13 @@ def inline_bytes(schema: Mapping[str, Any]) -> int:
         members = [node.get("items"), node.get("additionalProperties")]
         members += node.get("patternProperties", {}).values()
         if each := max(map(most, members)):
-            count = node.get("maxItems", node.get("maxProperties"))
-            if count is None:
+            lengths = [node.get("maxItems"), node.get("maxProperties"), shared]
+            if not (stated := [length for length in lengths if length is not None]):
                 raise TypeError(
                     "state how many files a list or dict holds at most: "
                     "Annotated[list[...], Field(max_length=...)]."
                 )
-            total += count * each
+            total += min(stated) * each
         return total
 
     total = most(schema)

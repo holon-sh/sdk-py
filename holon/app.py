@@ -705,17 +705,28 @@ class _Server(MCPServer[Any]):
     page: Path | None = None
 
     def _fitting(self, options: dict[str, Any]) -> dict[str, Any]:
-        key, usual = "max_request_body_size", DEFAULT_MAX_REQUEST_BODY_SIZE
-        if inline := self.extensions.get(EXTENSION, {}).get("maxInlineBytes"):
-            needed = usual + 4 * ceil(inline / 3)
-            options[key] = max(options.get(key, usual), needed)
+        inline = self.extensions.get(EXTENSION, {}).get("maxInlineBytes", 0)
+        needed = 4 * ceil(inline / 3)
+        usual = DEFAULT_MAX_REQUEST_BODY_SIZE + needed
+        limit = options.setdefault("max_request_body_size", usual)
+        if needed and limit <= needed:
+            raise ValueError(
+                f"max_request_body_size is {limit} bytes, but the files of one call "
+                f"alone take {needed} as base64: raise it, or lower their MaxSize."
+            )
         return options
 
     def streamable_http_app(self, **options: Any) -> Starlette:
         return super().streamable_http_app(**self._fitting(options))
 
+    async def run_streamable_http_async(self, **options: Any) -> None:
+        await super().run_streamable_http_async(**self._fitting(options))
+
     def sse_app(self, **options: Any) -> Starlette:
         return super().sse_app(**self._fitting(options))
+
+    async def run_sse_async(self, **options: Any) -> None:
+        await super().run_sse_async(**self._fitting(options))
 
     async def call_tool(
         self,

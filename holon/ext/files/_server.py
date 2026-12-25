@@ -115,11 +115,43 @@ def inline_bytes(schema: Mapping[str, Any]) -> int:
     return total
 
 
+def without_files(schema: Mapping[str, Any]) -> dict[str, Any] | None:
+    defs = schema.get("$defs", {})
+
+    def reached(node: Any) -> dict[str, Any]:
+        found, nodes = dict[str, Any](), [node]
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, list):
+                nodes += node
+            elif isinstance(node, dict):
+                nodes += node.values()
+                name = str(node.get("$ref"))[8:]
+                if name in defs and name not in found:
+                    found[name] = defs[name]
+                    nodes.append(defs[name])
+        return found
+
+    rest = dict[str, Any]()
+    for name, each in schema["properties"].items():
+        if not marks_file([each, reached(each)]):
+            rest[name] = each
+        elif name in schema.get("required", ()):
+            return None
+    left = {**schema, "properties": rest, "$defs": reached(rest)}
+    if not left["$defs"]:
+        del left["$defs"]
+    return left
+
+
 class Files(Extension):
     identifier = EXTENSION
 
     def __init__(self, tools: Iterable[Tool]) -> None:
         self._tools = {tool.name: tool for tool in tools if marks_file(tool.parameters)}
+        self._without = {
+            name: without_files(tool.parameters) for name, tool in self._tools.items()
+        }
 
     def settings(self) -> dict[str, Any]:
         most = (inline_bytes(tool.parameters) for tool in self._tools.values())
@@ -154,7 +186,11 @@ class Files(Extension):
             or not isinstance(result, dict)
         ):
             return result
-        listed = [each for each in result["tools"] if each["name"] not in self._tools]
+        listed = [
+            {**each, "inputSchema": schema}
+            for each in result["tools"]
+            if (schema := self._without.get(each["name"], each["inputSchema"]))
+        ]
         return {**result, "tools": listed}
 
 

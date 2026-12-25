@@ -7,6 +7,7 @@ import os
 import socket
 from contextlib import asynccontextmanager, suppress
 from typing import Annotated
+from urllib.parse import quote
 
 import pytest
 from generated import generated
@@ -75,7 +76,7 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
         parts = [report.table, *report.scans, *([cover] if cover else [])]
         read = b"|".join([await part.read() for part in parts])
         names = " ".join(part.name or "-" for part in parts)
-        return File(read, name=f"{names} é/1.csv")
+        return File(read, name=f"é/{names} 1.csv")
 
     (tmp_path / "scan.png").write_bytes(b"png")
     async with connect(app) as client:
@@ -89,7 +90,7 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
         )
 
     assert (made.name, made.mime_type, made.size) == (
-        "q3.csv scan.png - - é/1.csv",
+        "q3.csv scan.png - - 1.csv",
         "text/csv",
         14,
     )
@@ -229,6 +230,41 @@ async def test_a_read_function_changes_nothing_while_its_file_is_read():
     async with connect(app) as client:
         assert (await client.call_tool("export")).is_error
     assert removed == []
+
+
+@pytest.mark.parametrize(
+    "sent, name",
+    [
+        ("../../q3.csv", "q3.csv"),
+        ("..\\..\\q3.csv", "q3.csv"),
+        ("/etc/q3.csv", "q3.csv"),
+        ("C:q3.csv", "q3.csv"),
+        ("é 3.csv", "é 3.csv"),
+        ("..", None),
+        ("a/..", None),
+        (".", None),
+        ("/", None),
+        ("", None),
+    ],
+)
+@asynchronous
+async def test_a_received_file_has_no_folder_in_its_name(sent, name):
+    app = shop()
+
+    @app.fn.read
+    async def named(table: Scan) -> list[str | None]:
+        """Name a table."""
+        return [table.name]
+
+    async with connect(app) as client:
+        assert await client.call(named, File(b"", name=sent)) == [name]
+
+    uri = f"file:///{quote(sent, safe='')}"
+    embedded = EmbeddedResource(
+        type="resource", resource=BlobResourceContents(uri=uri, blob="")
+    )
+    [download] = downloads(CallToolResult(content=[embedded]))
+    assert download.name == name
 
 
 def test_a_returned_file_that_is_not_base64_is_refused():

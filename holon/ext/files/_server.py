@@ -18,9 +18,9 @@ from mcp.types import (
     EmbeddedResource,
     TextContent,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
-from holon.ext.files._file import File, marks_file
+from holon.ext.files._file import File, base_name, marks_file
 from holon.ext.files._wire import EXTENSION, FileRules, declared, walk_files
 
 _received: ContextVar[Mapping[str, File]] = ContextVar("holon_files_received")
@@ -30,7 +30,7 @@ class _FileInput(BaseModel):
     model_config = ConfigDict(strict=True)
 
     id: Annotated[str, Field(min_length=1, max_length=128)]
-    name: str | None = None
+    name: Annotated[str | None, AfterValidator(base_name)] = None
     mimeType: str
     size: Annotated[int, Field(ge=0)]
     data: str = ""

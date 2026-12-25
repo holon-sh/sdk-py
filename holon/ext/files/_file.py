@@ -3,7 +3,7 @@ from __future__ import annotations
 import mimetypes
 import os
 from collections.abc import AsyncIterable, AsyncIterator
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from uuid import uuid4
 
@@ -121,6 +121,12 @@ class File:
             },
             "required": ["id", "mimeType", "size"],
         }
+
+
+def base_name(name: str | None) -> str | None:
+    # A Windows path splits at "/", "\\" and a drive, so what is left stays in any folder it is joined to.
+    base = PureWindowsPath(name or "").name
+    return None if base in ("", "..") else base
 
 
 def described(file: File, file_id: str) -> dict[str, Any]:

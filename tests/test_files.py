@@ -7,6 +7,7 @@ import os
 import socket
 from contextlib import asynccontextmanager, suppress
 from typing import Annotated
+from urllib.parse import quote
 
 import pytest
 from generated import generated
@@ -75,7 +76,7 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
         parts = [report.table, *report.scans, *([cover] if cover else [])]
         read = b"|".join([await part.read() for part in parts])
         names = " ".join(part.name or "-" for part in parts)
-        return File(read, name=f"{names} é/1.csv")
+        return File(read, name=f"{names} é 1.csv")
 
     (tmp_path / "scan.png").write_bytes(b"png")
     async with connect(app) as client:
@@ -89,7 +90,7 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
         )
 
     assert (made.name, made.mime_type, made.size) == (
-        "q3.csv scan.png - - é/1.csv",
+        "q3.csv scan.png - - é 1.csv",
         "text/csv",
         14,
     )
@@ -199,7 +200,7 @@ async def test_a_returned_file_is_embedded_whatever_its_size():
 
     assert app.server.extensions == {}
     async with connect(app) as client:
-        for name, uri in [("é 1/2.csv", "%C3%A9%201%2F2.csv"), (None, "file")]:
+        for name, uri in [("é 1?.csv", "%C3%A9%201%3F.csv"), (None, "file")]:
             result = await client.call_tool("export", {"size": size, "name": name})
             [text, embedded] = result.content
             assert text.text == f"{name or 'file'} (text/csv, {size} bytes)"
@@ -229,6 +230,40 @@ async def test_a_read_function_changes_nothing_while_its_file_is_read():
     async with connect(app) as client:
         assert (await client.call_tool("export")).is_error
     assert removed == []
+
+
+@pytest.mark.parametrize(
+    "sent, name",
+    [
+        ("../../q3.csv", "q3.csv"),
+        ("..\\..\\q3.csv", "q3.csv"),
+        ("//share/q3.csv", "q3.csv"),
+        ("C:D:q3.csv", "q3.csv"),
+        ("a/C:..", None),
+        ("a/.", None),
+        ("a/", None),
+        ("9:30 ..é.csv", "9:30 ..é.csv"),
+    ],
+)
+@asynchronous
+async def test_a_received_file_has_no_folder_in_its_name(sent, name):
+    app = shop()
+
+    @app.fn.read
+    async def named(table: Scan) -> str:
+        """Name a table."""
+        return str(table.name)
+
+    argument = {"id": "t", "name": sent, "mimeType": "text/csv", "size": 0}
+    async with Client(app.server, extensions=[advertise(EXTENSION)]) as client:
+        result = await client.call_tool("named", {"table": argument})
+    assert result.content[0].text == str(name)
+
+    uri = f"file:///{quote(sent, safe='')}"
+    embedded = EmbeddedResource(
+        type="resource", resource=BlobResourceContents(uri=uri, blob="")
+    )
+    assert downloads(CallToolResult(content=[embedded]))[0].name == name
 
 
 def test_a_returned_file_that_is_not_base64_is_refused():

@@ -121,7 +121,7 @@ def downloads(result: CallToolResult) -> list[File]:
     return [
         File(
             base64.b64decode(blob.blob, validate=True),
-            name=unquote(blob.uri.rsplit("/", 1)[-1]) or None,
+            name=unquote(blob.uri.rsplit("/", 1)[-1]),
             mime_type=blob.mime_type,
         )
         for part in result.content

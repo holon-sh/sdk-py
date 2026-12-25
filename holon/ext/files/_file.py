@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import re
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,15 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema, core_schema
 
 _CHUNK = 1 << 16
+# Folders and Windows drives, and a name that is itself a folder.
+_FOLDER = re.compile(r"\A(.*[/\\])?([A-Za-z]:)*(\.\.?\Z)?", re.DOTALL)
 
 
 class File:
-    """A file: a path, bytes, or an async iterator of bytes with its ``size``."""
+    """A file: a path, bytes, or an async iterator of bytes with its ``size``.
+
+    Its ``name`` has no folder in it, so that it is safe to save under.
+    """
 
     def __init__(
         self,
@@ -39,7 +45,7 @@ class File:
             name = source.name if name is None else name
         guessed = mimetypes.guess_type(name)[0] if name else None
         self._source = source
-        self.name = name
+        self.name = _FOLDER.sub("", name or "") or None
         self.mime_type = mime_type or guessed or "application/octet-stream"
         self.size: int = size or 0
 

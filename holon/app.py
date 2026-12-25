@@ -58,6 +58,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Iterator,
     Mapping,
     Sequence,
@@ -108,7 +109,7 @@ from mcp.server.mcpserver.utilities.func_metadata import (
     func_metadata,
 )
 from mcp.server.request_state import RequestStateSecurity
-from mcp.shared.exceptions import NoBackChannelError
+from mcp.shared.exceptions import MCPError, NoBackChannelError
 from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
@@ -655,6 +656,7 @@ def _build(
 
 class _Server(MCPServer[Any]):
     page: Path | None = None
+    asking: Collection[str] = ()
 
     async def call_tool(
         self,
@@ -667,6 +669,13 @@ class _Server(MCPServer[Any]):
         except NoBackChannelError as error:
             raise ToolError(
                 f"{name} asks its caller first, and this connection cannot carry the question."
+            ) from error
+        except MCPError as error:
+            form: Any = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+            if name not in self.asking or error.data != form:
+                raise
+            raise ToolError(
+                f"{name} asks its caller to confirm first, which this client cannot do."
             ) from error
         except UnexpectedToolError as error:
             raise UnexpectedToolError(
@@ -833,4 +842,9 @@ class App:
             ),
         )
         server.page = page
+        server.asking = [
+            name
+            for name, tool in self._tools.items()
+            if _CONFIRMED in tool.resolved_params
+        ]
         return server

@@ -22,9 +22,13 @@ from jsonschema import validate
 from mcp import Client
 from mcp.server.apps import APP_MIME_TYPE
 from mcp.server.mcpserver import Context as McpContext
-from mcp.server.mcpserver import Resolve
+from mcp.server.mcpserver import Elicit, Resolve
 from mcp.shared.exceptions import MCPError
-from mcp.types import ElicitResult, InputRequiredResult
+from mcp.types import (
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+    ElicitResult,
+    InputRequiredResult,
+)
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -980,7 +984,7 @@ async def test_a_refusal_counts_once_there_is_nothing_left_to_ask():
 
 
 @asynchronous
-async def test_a_client_on_the_older_protocol_is_asked_once():
+async def test_a_client_is_asked_once_or_told_that_it_cannot_be():
     seen = []
 
     async def answer(_, asked):
@@ -989,6 +993,18 @@ async def test_a_client_on_the_older_protocol_is_asked_once():
 
     app = offering()
     app.fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(kept)
+
+    @app.fn
+    def sized(size: Annotated[Item, Resolve(lambda: Elicit("Which?", Item))]) -> str:
+        """Order one."""
+        return size.name
+
+    @app.fn(confirm=lambda ctx: None)
+    def relayed() -> None:
+        """Call an app that needs more of its caller."""
+        needs = {"requiredCapabilities": {"elicitation": {"url": {}}}}
+        raise MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, "Connect it.", needs)
+
     async with Client(app.server, mode="legacy", elicitation_callback=answer) as client:
         result = await client.call_tool("kept", {"it": "a"})
         declined = await client.call_tool("kept", {"it": "b"})
@@ -1001,6 +1017,16 @@ async def test_a_client_on_the_older_protocol_is_asked_once():
         result = await client.call_tool("kept", {"it": "a"})
     assert result.is_error
     assert "cannot carry the question" in result.content[0].text
+    for mode in ("legacy", "auto"):
+        async with Client(app.server, mode=mode) as client:
+            result = await client.call_tool("kept", {"it": "a"})
+            assert (result.is_error, result.content[0].text) == (
+                True,
+                "kept asks its caller to confirm first, which this client cannot do.",
+            )
+            for name in ("sized", "relayed"):
+                with pytest.raises(MCPError):
+                    await client.call_tool(name)
 
 
 @asynchronous

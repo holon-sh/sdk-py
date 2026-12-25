@@ -45,6 +45,7 @@ from pydantic_core import core_schema
 from typing_extensions import TypeAliasType, TypedDict
 
 from holon._generated import compile_schema
+from holon._generated import validate as validate_output
 from holon.app import App, Confirmed, Context, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import ToolCall
@@ -824,6 +825,23 @@ async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
         )
         for sent_at in ("12:30:00Z", offset.isoformat()):
             assert await peer.tools.schedule(at=sent_at) == {"result": sent_at}
+    draft3 = generated(
+        {
+            "name": "legacy",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {
+                "$schema": "http://json-schema.org/draft-03/schema#",
+                "type": "object",
+                "properties": {
+                    "at": {"type": "string", "format": "time"},
+                    "ip": {"type": "string", "format": "ip-address"},
+                },
+            },
+        }
+    )
+    validate_output(draft3, "legacy", {"at": "12:30:00", "ip": "127.0.0.1"}, "result")
+    with pytest.raises(ValueError, match="Invalid result"):
+        validate_output(draft3, "legacy", {"at": "12:30:00", "ip": "bad"}, "result")
 
 
 def test_a_question_says_something():

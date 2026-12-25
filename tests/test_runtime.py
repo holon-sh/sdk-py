@@ -119,9 +119,3 @@ def test_a_client_keeps_four_names_and_leaves_every_other_to_its_tools():
     link = Link({"name": "checkout", "version": "1"})
     kept = ["events", "resources", "tasks", "tools"]
     assert [name for name in dir(App(link, "any")) if name[0] != "_"] == kept
-
-    for name in kept:
-        listed = type("Generated", (), {name: lambda self: None})
-        client = type("Client", (App, listed), {})
-        with pytest.raises(TypeError, match=f"any: .* named {name}, "):
-            client(link, "any", listed, {})

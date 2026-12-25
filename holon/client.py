@@ -66,7 +66,6 @@ from typing_extensions import TypeVar
 
 import holon.context as _holon_context
 from holon._generated import (
-    RESERVED,
     Caller,
     Generated,
     definition,
@@ -668,11 +667,6 @@ class _Client:
         self, name: str, tools: type[Generated] | None, caller: Caller
     ) -> None:
         if tools is not None:
-            if taken := [word for word in RESERVED if hasattr(tools, word)]:
-                raise TypeError(
-                    f"{name}: the generated class has a method named {', '.join(taken)}, "
-                    "which every client keeps for MCP. Call that tool with tools.call."
-                )
             tools.__init__(self, caller)
         self._name = name
         self._generated = tools

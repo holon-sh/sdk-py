@@ -128,6 +128,7 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
 
+from holon._generated import RESERVED
 from holon.context import (
     Caller,
     Principal,
@@ -597,6 +598,10 @@ def _build(
     # https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
     if not (checked := validate_tool_name(name)).is_valid:
         raise TypeError(" ".join(checked.warnings))
+    if name in RESERVED:
+        raise TypeError(
+            f"every client keeps the names {', '.join(RESERVED)} for MCP; use another."
+        )
     if not (description := (inspect.getdoc(function) or "").strip()):
         raise TypeError("needs a docstring, which is what a model reads to choose it.")
 

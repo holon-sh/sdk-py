@@ -10,7 +10,7 @@ from typing import Annotated
 from urllib.parse import quote
 
 import pytest
-from generated import generated
+from generated import index
 from helpers import asgi_binding, asynchronous, served
 from mcp import Client
 from mcp.client.extension import advertise
@@ -26,7 +26,7 @@ from mcp.types import (
 from pydantic import BaseModel, Discriminator, Field, Tag
 
 from holon.app import App, ToolError, ask
-from holon.client import App as Dependency
+from holon.client import Link
 from holon.ext.files import Accept, File, MaxSize, downloads
 from holon.serve import App as Served
 from holon.serve import _asgi
@@ -148,7 +148,7 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             {"table": entry(), "more": {"a": entry()}},
             {"table": full, "more": three},
         ]:
-            refused = await client.call_tool("load", arguments)
+            refused = await client.tools.call("load", arguments)
             assert refused.is_error, arguments
 
         for arguments in [
@@ -158,7 +158,7 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             {"table": full, "more": two},
             {"table": entry(), "more": {"a": {"text": "Late."}}},
         ]:
-            asked = await client.call_tool("load", arguments)
+            asked = await client.tools.call("load", arguments)
             assert isinstance(asked, InputRequiredResult), arguments
             [question] = asked.input_requests.values()
             assert question.params.message.startswith("Import q3")
@@ -201,7 +201,7 @@ async def test_a_returned_file_is_embedded_whatever_its_size():
     assert app.server.extensions == {}
     async with connect(app) as client:
         for name, uri in [("é 1?.csv", "%C3%A9%201%3F.csv"), (None, "file")]:
-            result = await client.call_tool("export", {"size": size, "name": name})
+            result = await client.tools.call("export", {"size": size, "name": name})
             [text, embedded] = result.content
             assert text.text == f"{name or 'file'} (text/csv, {size} bytes)"
             assert embedded.resource.uri == f"file:///{uri}"
@@ -228,7 +228,7 @@ async def test_a_read_function_changes_nothing_while_its_file_is_read():
         return File(rows(), size=3)
 
     async with connect(app) as client:
-        assert (await client.call_tool("export")).is_error
+        assert (await client.tools.call("export")).is_error
     assert removed == []
 
 
@@ -371,6 +371,8 @@ async def test_only_a_client_with_the_extension_is_shown_what_takes_a_file():
     assert [*await listed()] == ["export"]
     shown = await listed(advertise(EXTENSION))
     assert [*shown] == ["load", "export"]
+    async with connect(app) as client:
+        assert [tool.name for tool in await client.tools.list()] == [*shown]
     assert shown["export"].meta["sh.holon/fn"]["output"] == "file"
     assert shown["export"].output_schema is None
     assert shown["load"].input_schema["properties"]["table"]["x-mcp-file"] == {
@@ -419,7 +421,7 @@ def test_a_function_that_cannot_carry_its_files_is_refused(function, message):
 
 
 def peer(received, *, settings=None, approved=True, **shapes):
-    """A client of another server, whose one tool takes ``shapes``."""
+    """The apps of a project that calls another server, whose one tool takes ``shapes``."""
     save = {
         "name": "save",
         "inputSchema": {"type": "object", "properties": shapes},
@@ -448,9 +450,8 @@ def peer(received, *, settings=None, approved=True, **shapes):
         server.extensions[EXTENSION] = settings
     server.middleware.insert(0, answer)
     app = server.streamable_http_app(stateless_http=True, json_response=True)
-    bindings = {"reports": asgi_binding(app)}
-    identity = {"name": "shop", "version": "1"}
-    return app, Dependency(identity, "reports", generated(save), bindings)
+    link = Link({"name": "shop", "version": "1"}, {"reports": asgi_binding(app)})
+    return app, index(link, {"reports": [save]})
 
 
 def marked(**rules):
@@ -467,7 +468,7 @@ SIGNED = {"allOf": [marked(), {"required": ["digest"]}]}
 @asynchronous
 async def test_a_file_is_sent_wherever_the_schema_of_another_server_takes_one():
     received = []
-    app, reports = peer(
+    app, apps = peer(
         received,
         settings={"maxInlineBytes": 6},
         signed=SIGNED,
@@ -501,7 +502,7 @@ async def test_a_file_is_sent_wherever_the_schema_of_another_server_takes_one():
             ({"named": {"a": text, "b": image}}, None),
             ({"named": {"a": File(b"")}}, None),
         ]:
-            result = await reports.call_tool(reports.Tools.save, **given)
+            result = await apps.reports.tools.call("save", given)
             assert not result.is_error
             if expected is not None:
                 assert received[-1] == expected
@@ -519,21 +520,21 @@ async def test_a_call_whose_file_cannot_be_sent_does_not_run():
         ({"maxInlineBytes": 9}, {"maxSize": 1}, "larger than the tool accepts"),
     ]:
         received = []
-        app, reports = peer(received, settings=settings, table=marked(**rules))
+        app, apps = peer(received, settings=settings, table=marked(**rules))
         async with app.router.lifespan_context(app):
             with pytest.raises(
                 ToolError, match=f"reports.save did not run: .*{reason}"
             ):
-                await reports.tools.save(table=File(b"hi"))
+                await apps.reports.save(table=File(b"hi"))
         assert received == []
 
 
 @asynchronous
 async def test_a_file_is_sent_once_the_approval_its_discovery_needs_is_given():
     received = []
-    app, reports = peer(
+    app, apps = peer(
         received, settings={"maxInlineBytes": 9}, approved=False, table=marked()
     )
     async with app.router.lifespan_context(app):
-        await reports.using({"elicit": accept}).save(table=File(b"hi"))
+        await apps.using(elicit=accept).reports.save(table=File(b"hi"))
     assert ["data" in each["table"] for each in received] == [False, True]

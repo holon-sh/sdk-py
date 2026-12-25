@@ -1,9 +1,11 @@
 """Consumer contracts at the generated namespace boundary."""
 
 import os
+import re
 import subprocess
 import sys
 import textwrap
+from functools import partial
 
 from generated import generate
 
@@ -42,35 +44,108 @@ LISTS = {
 }
 APPS = """
 from collections.abc import Mapping as _Mapping
+from holon.client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own
+from . import billing as _billing, orders as _orders, planner as _planner
 
-from holon.client import App as _App
-from holon.client import Binding as _Binding
-from holon.client import Own as _Own
+class _BillingClient(_App, _billing.Billing): pass
+class _OrdersClient(_App, _orders.Orders): pass
+class _PlannerClient(_Own, _planner.Planner): pass
 
-from . import billing as _billing
-from . import orders as _orders
-from . import planner as _planner
+class _Apps(_Base):
+    def __init__(self, link: _Link) -> None:
+        super().__init__(link)
+        self.billing = _BillingClient(link, "billing", _billing.Billing, {"charge": {}})
+        self.orders = _OrdersClient(link, "orders", _orders.Orders, {"read": {"readOnlyHint": True}, "get-order": {}, "find": {}, "ping": {}})
+        self.planner = _PlannerClient("planner", _planner.Planner)
 
+class _HolonApps(_Apps):
+    def act_as(self, subject: str, *, actor: str | None = None) -> _Apps:
+        return _Apps(self._link.act_as(subject, actor))
+    def as_app(self) -> _Apps:
+        return _Apps(self._link.as_app())
 
-class _Apps:
-    def __init__(self, bindings: _Mapping[str, _Binding] | None = None) -> None:
-        identity = {"name": "fixtures/planner", "version": "1"}
-        self.billing = _App(identity, "billing", _billing.Billing, bindings)
-        self.orders = _App(
-            identity,
-            "orders",
-            _orders.Orders,
-            bindings,
-            annotations={"read": {"readOnlyHint": True}},
-        )
-        self.planner = _Own("planner", _planner.Planner)
-
-
-apps = _Apps()
-
+_LINK = _Link({"name": "example.com/planner", "version": "1.2.0"})
+apps = _HolonApps(_LINK)
 
 def create_apps(bindings: _Mapping[str, _Binding]) -> _Apps:
-    return _Apps(bindings)
+    return _Apps(_Link(_LINK.identity, bindings))
+"""
+CHECK = """from mcp.types import CallToolResult, ElicitRequestParams, ElicitResult, InputRequiredResult, Tool
+
+from holon.apps import apps, create_apps
+from holon.apps.orders import Inputs, Outputs
+from holon.binding import Binding, EgressDestination, current_caller
+from holon.client import App, CreateTaskResult, DetailedTask, Link, ToolCall, ToolResult, prepare
+from holon.context import Caller
+
+async def ask(asked: ElicitRequestParams) -> ElicitResult:
+    return ElicitResult(action="decline")
+
+async def run() -> float:
+    arguments: Inputs.read = {
+        "id": "order-1", "limit": 2, "name": "n", "timeout": "t", "options": "o",
+        "self": "s", "arguments": "a", "class": "c", "order-id": "id",
+    }
+    output: Outputs.read = await apps.orders.read(**arguments)
+    await apps.act_as("bob", actor="demo").orders.read(**arguments)
+    await apps.as_app().using(timeout=5).orders.ping()
+    await apps.using(meta={"example.com/person": "theo"}, elicit=ask).billing.charge(amount=1.5)
+    whole: CallToolResult | InputRequiredResult = await apps.orders.tools.call("get-order", {"id": "1"})
+    catalog: list[Tool] = await apps.orders.tools.list()
+    result = await apps.orders.tools.call(prepare(apps.orders.read, **arguments))
+    if result.result_type == "complete" and not result.is_error:
+        total: float = result.structured_content["total"]
+    untyped: ToolResult[object] = await apps.orders.tools.call(prepare(apps.orders.ping))
+    started = await apps.orders.tasks.start("read", {"id": "order-1"})
+    if isinstance(started, CreateTaskResult):
+        task: DetailedTask = await apps.orders.tasks.get(started.task_id)
+        await apps.orders.tasks.update(started.task_id, {})
+        await apps.orders.tasks.cancel(started.task_id)
+    begun = await apps.orders.tasks.start(prepare(apps.orders.get_order, id="order-1"))
+    if not isinstance(begun, CreateTaskResult):
+        answered: ToolResult[Outputs.get_order] = begun
+    await create_apps({"orders": {"endpoint": "http://127.0.0.1:1"}}).orders.ping()
+    return output["total"]
+
+prepared: ToolCall = prepare(apps.planner.plan_week, week=1)
+carried: list[ToolCall] = [prepared, prepare(apps.orders.find, email="user@example.com")]
+dynamic = App(Link({"name": "example.com/scheduler", "version": "1"}), "planner")
+
+async def dispatch() -> ToolResult[object]:
+    return await dynamic.tools.call(prepared)
+
+bound: Binding = Binding(
+    env={"DB": Caller("tasks", "production").identifier},
+    egress=[EgressDestination(host="db.internal", ports=[5432])],
+)
+_ = current_caller
+"""
+REFUSED = {
+    "await apps.orders.read(id=1)": "arg-type",
+    "await apps.orders.read()": "call-arg",
+    "await apps.orders.find(id=1)": "call-overload",
+    "await apps.orders.missing()": "attr-defined",
+    "await apps.orders.tasks('read')": "operator",
+    "await apps.orders.tools.call(prepared, {'week': 2})": "call-overload",
+    "await apps.planner.tools.call('plan.week')": "attr-defined",
+    "await dynamic.plan_week(week=1)": "attr-defined",
+    "prepare(apps.orders.read, id=1)": "arg-type",
+    "prepare(apps.orders.read, id='1', week=1)": "call-arg",
+    "prepare(apps.orders.read)": "call-arg",
+    "prepare(price_of, item='tea')": "arg-type",
+    "apps.using(timeout='soon')": "arg-type",
+    "apps.as_app().act_as('bob')": "attr-defined",
+    "create_apps({}).as_app()": "attr-defined",
+    "create_apps({'orders': {'endpoint': 1}})": "typeddict-item",
+    "class Client(App, Clashing): pass": "misc",
+}
+MISUSE = """from check import dynamic, prepared
+from holon.apps import apps, create_apps
+from holon.client import App, prepare
+class Clashing:
+    async def tasks(self) -> None: pass
+def price_of(item: str) -> int: return 450
+async def refused() -> None:
 """
 
 
@@ -80,83 +155,23 @@ def test_generated_namespace_combines_app_types_with_installed_runtime(tmp_path)
         (apps / name).mkdir(parents=True)
         (apps / name / "__init__.py").write_text(generate(name, tools))
     (apps / "__init__.py").write_text(APPS)
-    (tmp_path / "check.py").write_text("""from holon.apps import apps, create_apps
-from holon.apps.orders import Inputs, Outputs
-from holon.binding import Binding, EgressDestination, current_caller
-from holon.client import App, CreateTaskResult, DetailedTask, ToolCall, ToolResult
-from holon.context import Caller
-
-billing, orders, planner = apps.billing, apps.orders, apps.planner
-
-async def run() -> float:
-    arguments: Inputs.read = {
-        "id": "order-1", "limit": 2, "name": "n", "timeout": "t", "options": "o",
-        "self": "s", "arguments": "a", "class": "c", "order-id": "id",
-    }
-    output: Outputs.read = await orders.tools.read(**arguments)
-    await orders.act_as("bob", actor="demo").tools.read(**arguments)
-    await orders.as_app().tools.ping()
-    await orders.using({"timeout": 5}).get_order(id="order-1")
-    await billing.tools.charge(amount=1.5)
-    result = await orders.call_tool(orders.Tools.read, {"timeout": 5}, **arguments)
-    if result.result_type == "complete" and not result.is_error:
-        total: float = result.structured_content["total"]
-    untyped: ToolResult[object] = await orders.call_tool(orders.Tools.ping)
-    await orders.call_tool(orders.Tools.find, email="user@example.com")
-    started = await orders.start_task(orders.Tools.read, {"timeout": 5}, id="order-1")
-    answered: ToolResult[Outputs.read] = started  # type: ignore[assignment]
-    if isinstance(started, CreateTaskResult):
-        task: DetailedTask = await orders.get_task(started.task_id)
-    await create_apps({"orders": {"endpoint": "http://127.0.0.1:1"}}).orders.tools.ping()
-    return output["total"]
-
-async def invalid() -> None:
-    await orders.tools.read(id=1)  # type: ignore[arg-type]
-    await orders.using({"timeout": "soon"}).ping()  # type: ignore[typeddict-item]
-    await orders.call_tool(orders.Tools.read, id=1)  # type: ignore[call-overload]
-    await orders.call_tool(orders.Tools.read)  # type: ignore[call-overload]
-    await orders.call_tool(orders.Tools.find, id=1)  # type: ignore[call-overload]
-    await orders.call_tool(orders.Tools.missing)  # type: ignore[attr-defined]
-    await orders.call_tool("read", id="order-1")  # type: ignore[call-overload]
-    await orders.call_tool(orders.tools.read, id="order-1")  # type: ignore[call-overload]
-    await orders.call_tool(billing.Tools.charge, amount=1.5)  # type: ignore[call-overload]
-    await orders.start_task(orders.Tools.read, id=1)  # type: ignore[call-overload]
-    orders.prepare(orders.Tools.read, id=1)  # type: ignore[arg-type]
-    orders.prepare(billing.Tools.charge, amount=1.5)  # type: ignore[arg-type]
-    planner.prepare(planner.Tools.plan_week, week="one")  # type: ignore[arg-type]
-    planner.tools  # type: ignore[attr-defined]
-    await dynamic.call_tool("plan.week")  # type: ignore[call-overload]
-    await dynamic.call_tool(prepared, extra=1)  # type: ignore[call-overload]
-    await dynamic.tools.plan_week(week=1)  # type: ignore[attr-defined]
-    create_apps({"orders": {"url": "http://127.0.0.1:1"}})  # type: ignore[typeddict-item]
-
-carried: list[dict[str, object]] = [
-    orders.prepare(orders.Tools.get_order, id="order-1"),
-    planner.prepare(planner.Tools.plan_week, week=1),
-]
-prepared: ToolCall = planner.prepare(planner.Tools.plan_week, week=1)
-dynamic = App({"name": "fixtures/scheduler", "version": "1"}, "planner")
-
-async def dispatch() -> ToolResult[object]:
-    await dynamic.start_task(prepared)
-    return await dynamic.act_as("alice", actor="planner").call_tool(prepared, {"timeout": 5})
-
-bound: Binding = Binding(
-    env={"DB": Caller("tasks", "production").identifier},
-    egress=[EgressDestination(host="db.internal", ports=[5432])],
-)
-_ = current_caller
-""")
-    env = os.environ.copy()
-    env.pop("MYPYPATH", None)
-    env.pop("PYTHONPATH", None)
-    subprocess.run(
-        [sys.executable, "-m", "mypy", "--strict", "check.py"],
-        cwd=tmp_path,
-        env=env,
-        check=True,
+    (tmp_path / "check.py").write_text(CHECK)
+    (tmp_path / "misuse.py").write_text(
+        MISUSE + "".join(f"    {line}\n" for line in REFUSED)
     )
-    subprocess.run([sys.executable, "check.py"], cwd=tmp_path, env=env, check=True)
+    env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}
+    run = partial(subprocess.run, cwd=tmp_path, env=env, text=True)
+    mypy = [sys.executable, "-m", "mypy", "--strict"]
+
+    run([*mypy, "check.py"], check=True)
+    run([sys.executable, "check.py"], check=True)
+
+    refused = run([*mypy, "misuse.py"], capture_output=True).stdout
+    errors = re.findall(r"^misuse.py:(\d+): error: .*\[(.+)\]$", refused, re.MULTILINE)
+    first = MISUSE.count("\n") + 1
+    assert errors == [
+        (str(line), code) for line, code in enumerate(REFUSED.values(), first)
+    ]
 
 
 def test_the_documented_app_is_typed_and_runs(tmp_path):

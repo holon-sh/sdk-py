@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from functools import partial
 from operator import attrgetter, methodcaller
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from typing import Annotated, Any, Literal
 
 import httpx2
 import pytest
-from generated import generated
+from generated import index
 from helpers import asynchronous, served
 from jsonschema import validate
 from mcp import Client
@@ -45,7 +46,7 @@ from typing_extensions import TypeAliasType, TypedDict
 
 from holon.app import App, Context, ToolError, ask
 from holon.client import App as Dependency
-from holon.client import ToolCall
+from holon.client import Link, prepare
 from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App as Served
 from holon.serve import _asgi, load
@@ -245,7 +246,7 @@ async def test_a_result_carries_only_what_the_return_type_declares():
     ]:
         app, _ = returning(annotation, value)
         async with connect(app) as client:
-            result = await client.call_tool("give")
+            result = await client.tools.call("give")
         assert not result.is_error, result
         assert "SECRET" not in result.model_dump_json()
         assert result.structured_content == content
@@ -255,7 +256,7 @@ async def test_a_result_carries_only_what_the_return_type_declares():
         assert result.content[0].text == json.dumps(shown)
     app, _ = returning(Wallet, Wallet([{"number": "4242", "secret": "SECRET"}]))
     async with connect(app) as client:
-        assert (await client.call_tool("give")).is_error
+        assert (await client.tools.call("give")).is_error
 
 
 @asynchronous
@@ -277,7 +278,7 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             {"item": {"name": "lamp", "qyt": 2}},
             {"extra": "SECRET"},
         ]:
-            refused = await client.call_tool("order", {**sent, **wrong})
+            refused = await client.tools.call("order", {**sent, **wrong})
             assert refused.is_error, wrong
             said = refused.content[0].text
             assert said.startswith(f"Invalid arguments: {next(iter(wrong))}")
@@ -288,7 +289,7 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             {"item": '{"name": "lamp", "qty": 1.0}'},
             {"wrap": "null"},
         ]:
-            assert not (await client.call_tool("order", {**sent, **right})).is_error
+            assert not (await client.tools.call("order", {**sent, **right})).is_error
     lamp = Item(name="lamp")
     assert received == [
         (10**18 + 100, lamp, "none"),
@@ -387,24 +388,20 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
             assert await client.call(who) == {"value": seen}
         shop = offering()
         eve = ada.as_({"subject": "eve"})
-        orders = Dependency(
-            {"name": "shop", "version": "1"}, "orders", bindings={"orders": eve.binding}
-        )
+        identity = {"name": "shop", "version": "1"}
+        orders = Dependency(Link(identity, {"orders": eve.binding}), "orders")
 
         @shop.fn.read
         async def relay() -> Text:
             """Ask another app who calls it."""
-            asked = await orders.call_tool(ToolCall(app="orders", name="who"))
+            asked = await orders.tools.call("who")
             return asked.structured_content
 
         async with connect(shop, principal={"subject": "bob"}) as bob:
             assert await bob.call(relay) == {"value": "eve mail"}
         monkeypatch.setenv("PEER_MCP_URL", "http://127.0.0.1:1/mcp")
         with pytest.raises(RuntimeError, match="outside an active request"):
-            ping = {"name": "ping", "inputSchema": {"type": "object"}}
-            await Dependency(
-                {"name": "app", "version": "1"}, "peer", generated(ping)
-            ).tools.ping()
+            await Dependency(Link(identity), "peer").tools.call("ping")
         with pytest.raises(ValueError, match="Holon names an app"):
             await ada.as_(None, caller=Caller("com.example/mail", "s1")).call(who)
     assert opened == [app, "closed"]
@@ -509,6 +506,10 @@ def bad_header(
         (lambda fn: fn.read(undocumented), "needs a docstring"),
         (lambda fn: fn.read(untyped), "write the type of it, return"),
         (lambda fn: fn.read(größe), "invalid characters"),
+        *(
+            (lambda fn, name=name: declared(fn.read, name, list), f"{name}: every")
+            for name in ("tools", "tasks", "resources", "events")
+        ),
         (lambda fn: fn.read(spread), "arguments by name"),
         (lambda fn: fn.read(defaulted), "Annotated"),
         (lambda fn: fn.read(colliding), "no two share"),
@@ -754,7 +755,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     async with connect(app) as client:
         for function, refusal in rows:
             caplog.clear()
-            result = await client.using(elicit=accept).call_tool(function.__name__)
+            result = await client.using(elicit=accept).tools.call(function.__name__)
             shown = f"{function.__name__} failed."
             assert [part.text.partition(" The")[0] for part in result.content] == (
                 ["null"] if function is hide else [shown]
@@ -784,18 +785,29 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
         """Clear the stock."""
         stock.clear()
 
+    @app.fn
+    def purge() -> None:
+        """Clear the stock too."""
+        stock.clear()
+
     listed = [
         tool.model_dump(mode="json", by_alias=True, exclude_none=True)
         for tool in await app.server.list_tools()
     ]
-    annotations = {
+    said = {
         "reserve": {"destructiveHint": False},
         "clear": {"readOnlyHint": False},
+        "purge": {"destructiveHint": True},
     }
-    shop, tools = {"name": "shop", "version": "1"}, generated(*listed)
-    catalog = Dependency(shop, "catalog", tools, annotations=annotations)
     harmless = {"clear": {"readOnlyHint": True, "destructiveHint": True}}
-    lenient = Dependency(shop, "catalog", tools, annotations=harmless)
+
+    def calling(annotations, bindings=None):
+        link = Link({"name": "shop", "version": "1"}, bindings)
+        tools = [
+            {**tool, "annotations": annotations.get(tool["name"], {})}
+            for tool in listed
+        ]
+        return index(link, {"catalog": tools}, omitted=["purge"])
 
     async def order(declare, call):
         async def order() -> None:
@@ -805,29 +817,54 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
         await declare(offering().fn)(order)()
 
     read, adding = attrgetter("read"), methodcaller("write", destructive=False)
-    reading = (
-        "order is declared read and called catalog.reserve, which is not read-only"
-    )
-    writing = "order is declared destructive=False and called catalog.clear, which may be destructive"
-    async with served(_asgi(Served(app.server))) as origin:
-        monkeypatch.setenv("CATALOG_MCP_URL", f"{origin}/mcp")
-        for declare, call, refusal in [
-            (read, lambda: catalog.tools.reserve(quantity=1), reading),
-            (
-                read,
-                lambda: catalog.as_app().start_task(tools.reserve, None, quantity=1),
-                reading,
-            ),
-            (adding, lambda: catalog.call_tool(tools.clear), writing),
-        ]:
-            with pytest.raises(RuntimeError, match=refusal):
-                await order(declare, call)
-        assert stock == {"lamp": 2}
+    reached, serve = [], _asgi(Served(app.server))
 
-        await order(adding, lambda: catalog.tools.reserve(quantity=1))
-        await order(read, lambda: lenient.tools.reserve(quantity=1))
+    async def recording(scope, receive, send):
+        if scope["type"] == "http":
+            reached.append(scope["path"])
+        await serve(scope, receive, send)
+
+    async with served(recording) as origin:
+        endpoint = f"{origin}/mcp"
+        monkeypatch.setenv("CATALOG_MCP_URL", endpoint)
+        apps, lenient = calling(said), calling(harmless)
+        bound = calling(said, {"catalog": {"endpoint": endpoint}})
+        for view in (
+            apps,
+            bound,
+            apps.using(timeout=5),
+            apps.act_as("ada"),
+            apps.as_app().using(timeout=5),
+        ):
+            catalog = view.catalog
+            for tool, call in [
+                ("clear", catalog.clear),
+                ("clear", partial(catalog.tools.call, "clear")),
+                ("clear", partial(catalog.tools.call, prepare(catalog.clear))),
+                ("clear", partial(catalog.tasks.start, "clear")),
+                ("purge", partial(catalog.tools.call, "purge")),
+                ("purge", partial(catalog.tasks.start, "purge")),
+            ]:
+                refusal = f"order is declared read and called catalog.{tool}, which may be destructive"
+                with pytest.raises(RuntimeError, match=refusal):
+                    await order(read, call)
+        reserve = partial(apps.catalog.reserve, quantity=1)
+        for declare, call, refusal in [
+            (read, reserve, "read and called catalog.reserve, which is not read-only"),
+            (
+                adding,
+                apps.catalog.clear,
+                "destructive=False and called catalog.clear, which may be destructive",
+            ),
+        ]:
+            with pytest.raises(RuntimeError, match=f"order is declared {refusal}"):
+                await order(declare, call)
+        assert not reached
+
+        await order(adding, reserve)
+        await order(read, partial(lenient.catalog.reserve, quantity=1))
         assert stock == {"lamp": 0}
-        await order(read, lenient.tools.clear)
+        await order(read, lenient.catalog.clear)
         assert stock == {}
 
 
@@ -858,16 +895,16 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
     async with asked_first() as ada, asked_first() as ada_at_another_app:
 
         async def answer(client, reply=YES, names=("a",), state=True):
-            return await client.call_tool(
+            return await client.tools.call(
                 "delete",
                 {"names": names},
                 input_responses={key: reply},
                 request_state=asked.request_state if state else None,
             )
 
-        anonymous = await ada.as_(None).call_tool("delete", {"names": ["a"]})
+        anonymous = await ada.as_(None).tools.call("delete", {"names": ["a"]})
         assert "Sign in." in str(anonymous.content)
-        asked = await ada.call_tool("delete", {"names": ["a"]})
+        asked = await ada.tools.call("delete", {"names": ["a"]})
         [(key, request)] = asked.input_requests.items()
         assert (key, request.params.message) == (
             "confirm:delete",
@@ -921,7 +958,7 @@ async def test_a_confirmation_asks_for_typed_text_or_nothing():
 
         async def typing(text, asked):
             typed = ElicitResult(action="accept", content={"confirmation": text})
-            return await client.call_tool(
+            return await client.tools.call(
                 "delete",
                 {"id": "p1"},
                 input_responses={"confirm:delete": typed},
@@ -931,7 +968,7 @@ async def test_a_confirmation_asks_for_typed_text_or_nothing():
         def form(asked):
             return asked.input_requests["confirm:delete"].params.requested_schema
 
-        asked = await client.call_tool("delete", {"id": "p1"})
+        asked = await client.tools.call("delete", {"id": "p1"})
         assert (form(asked)["properties"], form(asked)["required"]) == (
             {"confirmation": {"title": "Type tea-shop to confirm", "type": "string"}},
             ["confirmation"],
@@ -964,13 +1001,13 @@ async def test_a_refusal_counts_once_there_is_nothing_left_to_ask():
     async with connect(app) as client:
 
         async def answer(reply):
-            return await client.call_tool(
+            return await client.tools.call(
                 "delete",
                 input_responses={"confirm:delete": reply},
                 request_state=asked.request_state,
             )
 
-        asked = await client.call_tool("delete")
+        asked = await client.tools.call("delete")
         asking.clear()
         for action in ("decline", "cancel"):
             refused = await answer(ElicitResult(action=action))
@@ -1069,7 +1106,7 @@ async def test_a_test_answers_a_confirmation():
         for refused, error, message in [
             (client.call(remove, from_="a"), ToolCallError, "Remove a?"),
             (declining.call(remove, from_="a"), ToolCallError, "not c"),
-            (other.call_tool("remove", {"from": "a"}), AssertionError, "Remove a"),
+            (other.tools.call("remove", {"from": "a"}), AssertionError, "Remove a"),
             (client.confirm("Any?").call(give), AssertionError, "without asking"),
         ]:
             with pytest.raises(error, match=message):
@@ -1132,7 +1169,7 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
         (lambda: {"n": float("nan")}, None),
     ]:
         async with connect(running(body)) as client:
-            result = await client.call_tool("run")
+            result = await client.tools.call("run")
         assert result.is_error
         said = result.content[0].text
         if message:

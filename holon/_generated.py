@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator
+from collections.abc import Callable, Coroutine, Generator, Iterator
 from fractions import Fraction
 from functools import cache
 from types import coroutine
-from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar
+from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 from jsonschema.exceptions import best_match
@@ -17,38 +17,39 @@ from jsonschema.validators import extend, validator_for
 from mcp.types import CallToolResult
 from referencing import Registry
 
+RESERVED = ("tools", "tasks", "resources", "events")
+
 
 class Caller(Protocol):
-    def call_tool(
-        self, name: str, arguments: dict[str, Any]
-    ) -> Awaitable[CallToolResult]: ...
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> CallToolResult: ...
 
 
 class Generated(Protocol):
-    def __init__(self, caller: Caller) -> None: ...
+    def __init__(self: object, caller: Caller) -> None: ...
 
 
-Listed = TypeVar("Listed", bound=Generated)
-Arguments = ParamSpec("Arguments")
-Output = TypeVar("Output")
-Method: TypeAlias = Callable[
-    Concatenate[Listed, Arguments], Coroutine[Any, Any, Output]
-]
+@coroutine
+def _hand_over(
+    name: str, arguments: dict[str, Any]
+) -> Generator[tuple[str, dict[str, Any]], CallToolResult, CallToolResult]:
+    return (yield name, arguments)
 
 
 class _Naming:
-    @coroutine
-    def call_tool(
-        self, name: str, arguments: dict[str, Any]
-    ) -> Generator[tuple[str, dict[str, Any]], CallToolResult, CallToolResult]:
-        return (yield name, arguments)
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> CallToolResult:
+        return await _hand_over(name, arguments or {})
 
 
 def named(
-    listed: type[Listed],
-    method: Method[Listed, Arguments, object],
-    *args: Arguments.args,
-    **kwargs: Arguments.kwargs,
+    listed: type[Generated],
+    method: Callable[..., Coroutine[Any, Any, object]],
+    /,
+    *args: Any,
+    **kwargs: Any,
 ) -> tuple[str, dict[str, Any]]:
     """The name and arguments that calling ``method`` sends."""
     call = method(listed(_Naming()), *args, **kwargs)

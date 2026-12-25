@@ -14,11 +14,11 @@ import secrets
 import socket
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Generic, NotRequired, TypedDict
 from uuid import uuid4
 
 import anyio
@@ -36,7 +36,6 @@ from holon.ext.files._wire import (
     Digest,
     DownloadTarget,
     FileRules,
-    UploadForm,
     UploadRequiredResult,
     UploadTarget,
     b64url,
@@ -89,13 +88,10 @@ def _absent(value: object, key: object = None) -> object:
 
 
 @dataclass(frozen=True)
-class _Target:
+class _Target(Generic[_Kind]):
+    wire: _Kind
     location: httpx2.URL | str
-    credentials: Literal["omit", "include"]
-    headers: dict[str, str]
     expires_at: datetime | None
-    method: Literal["PUT", "POST"] = "PUT"
-    form: UploadForm | None = None
 
 
 class FileTransferError(RuntimeError):
@@ -231,9 +227,7 @@ class Transfers:
     def _listed(self, url: httpx2.URL) -> bool:
         return self.origins is not None and _origin(url) in self.origins
 
-    def parse_target(
-        self, raw: object, kind: TypeAdapter[_Kind]
-    ) -> tuple[_Kind, _Target]:
+    def parse_target(self, raw: object, kind: TypeAdapter[_Kind]) -> _Target[_Kind]:
         """Parse and validate a target against Targets rules 1-5, Credentials, and ``file_origins``."""
         try:
             checked = kind.validate_python(_absent(raw))
@@ -246,11 +240,9 @@ class Transfers:
             raise _Rejected("it needs exactly one of url and path")
         deadline: datetime | None = None
         if "expiresAt" in target:
-            try:
+            with suppress(ValueError):
                 deadline = datetime.fromisoformat(target["expiresAt"])
-            except ValueError:
-                raise _Rejected("its expiresAt is not an RFC 3339 time") from None
-            if deadline.tzinfo is None:
+            if deadline is None or deadline.tzinfo is None:
                 raise _Rejected("its expiresAt is not an RFC 3339 time")
         location: httpx2.URL | str
         if "url" in target:
@@ -306,26 +298,19 @@ class Transfers:
                 raise _Rejected("its form sets a content header")
             if form["fileField"] in {field["name"] for field in form["fields"]}:
                 raise _Rejected("a form field name is invalid")
-        parsed = _Target(
-            location,
-            target["credentials"],
-            headers,
-            deadline,
-            target.get("method", "PUT"),
-            form,
-        )
-        return checked, parsed
+        return _Target(checked, location, deadline)
 
     @asynccontextmanager
     async def exchange(
         self,
-        target: _Target,
+        target: _Target[UploadTarget] | _Target[DownloadTarget],
         method: str,
         headers: dict[str, str] | None = None,
         content: AsyncIterator[bytes] | None = None,
     ) -> AsyncIterator[httpx2.Response]:
-        headers = target.headers if headers is None else headers
-        if target.credentials == "include" and self.authorization:
+        headers = target.wire.get("headers", {}) if headers is None else headers
+        include = target.wire["credentials"] == "include"
+        if include and self.authorization:
             headers = {**headers, "Authorization": self.authorization}
         quiet = _quiet.set(True)
         try:
@@ -340,15 +325,10 @@ class Transfers:
                         content=content,
                     )
                     drop = {"authorization", "cookie", "content-type"}
-                    if target.credentials == "omit":
+                    if not include:
                         drop |= {"x-holon-context", "x-holon-subject", "x-holon-actor"}
                     for name in drop - {name.lower() for name in headers}:
                         request.headers.pop(name, None)
-                    send_auth: httpx2.Auth | httpx2._client.UseClientDefault | None = (
-                        httpx2.USE_CLIENT_DEFAULT
-                        if target.credentials == "include"
-                        else None
-                    )
                 else:
                     url = target.location
                     client = await stack.enter_async_context(
@@ -361,9 +341,11 @@ class Transfers:
                         content=content,
                         extensions={"sni_hostname": url.raw_host.decode()},
                     )
-                    send_auth = None
                 response = await client.send(
-                    request, stream=True, auth=send_auth, follow_redirects=False
+                    request,
+                    stream=True,
+                    auth=httpx2.USE_CLIENT_DEFAULT if include else None,
+                    follow_redirects=False,
                 )
                 stack.push_async_callback(response.aclose)
                 yield response
@@ -501,15 +483,15 @@ class Transfers:
         if not isinstance(state, str):
             raise self.fail("the upload request has no requestState")
         uploads = result.uploads if isinstance(result.uploads, list) else []
-        targets: dict[str | None, _Target] = {}
+        targets: dict[str | None, _Target[UploadTarget]] = {}
         for number, raw in enumerate(uploads, 1):
             try:
-                checked, parsed = self.parse_target(raw, _UPLOAD)
+                target = self.parse_target(raw, _UPLOAD)
             except _Rejected as error:
                 raise self.fail(
                     f"upload target {number} was rejected: {error}"
                 ) from None
-            targets[checked.get("fileId")] = parsed
+            targets[target.wire.get("fileId")] = target
         if (
             not self.owed
             or len(uploads) != len(targets)
@@ -528,16 +510,17 @@ class Transfers:
         return state
 
     async def _transfer(
-        self, target: _Target, file: _File, entry: dict[str, Any]
+        self, target: _Target[UploadTarget], file: _File, entry: dict[str, Any]
     ) -> None:
         reason = "it was not sent"
-        for _ in range(3 if target.method == "PUT" else 1):
+        method = target.wire.get("method", "PUT")
+        for _ in range(3 if method == "PUT" else 1):
             if target.expires_at is not None and datetime.now(UTC) >= target.expires_at:
                 reason = "its target expired before the transfer started"
                 break
             try:
                 async with self.exchange(
-                    target, target.method, *_body(target, file, entry)
+                    target, method, *_body(target.wire, file, entry)
                 ) as response:
                     status = response.status_code
             except (httpx2.HTTPError, OSError) as error:
@@ -558,13 +541,13 @@ class Transfers:
 
 
 def _body(
-    target: _Target, file: _File, entry: Mapping[str, Any]
+    target: UploadTarget, file: _File, entry: Mapping[str, Any]
 ) -> tuple[dict[str, str], AsyncIterator[bytes]]:
     size: int = entry["size"]
-    headers = dict(target.headers)
+    headers = dict(target.get("headers", {}))
     head = tail = b""
-    if target.form is not None:
-        form, boundary, mime = target.form, secrets.token_hex(16), entry["mimeType"]
+    if form := target.get("form"):
+        boundary, mime = secrets.token_hex(16), entry["mimeType"]
         parts = [
             f'--{boundary}\r\nContent-Disposition: form-data; name="{field["name"]}"'
             f"\r\n\r\n{field['value']}\r\n"
@@ -623,7 +606,7 @@ class Download:
     size: int
     digest: str | None
     expires_at: datetime | None
-    _target: _Target = field(repr=False)
+    _target: _Target[DownloadTarget] = field(repr=False)
     _call: Transfers = field(repr=False)
 
     async def read(self) -> bytes:
@@ -706,18 +689,18 @@ def downloads(result: CallToolResult) -> list[Download]:
     found = []
     for number, raw in enumerate(listed, 1):
         try:
-            target, destination = call.parse_target(raw, _DOWNLOAD)
+            target = call.parse_target(raw, _DOWNLOAD)
         except _Rejected as error:
             raise ValueError(f"download {number} was rejected: {error}") from None
-        digest = target["digest"]["value"] if "digest" in target else None
+        wire = target.wire
         found.append(
             Download(
-                target.get("name"),
-                target["mimeType"],
-                target["size"],
-                digest,
-                destination.expires_at,
-                destination,
+                wire.get("name"),
+                wire["mimeType"],
+                wire["size"],
+                wire["digest"]["value"] if "digest" in wire else None,
+                target.expires_at,
+                target,
                 call,
             )
         )

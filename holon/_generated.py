@@ -26,7 +26,8 @@ from mcp.types import CallToolResult
 from pydantic_core import SchemaError as PydanticSchemaError
 from pydantic_core import SchemaValidator, core_schema
 from pydantic_core import ValidationError as PydanticValidationError
-from referencing import Registry, Resource
+from referencing import Registry, Specification
+from referencing.jsonschema import specification_with
 
 
 class Caller(Protocol):
@@ -240,29 +241,6 @@ def _additional_properties(
         yield ValidationError(f"Additional properties are not allowed ({joined})")
 
 
-def _branch_validator(
-    validator: _DescendingValidator, sub: Any
-) -> _DescendingValidator | None:
-    if not isinstance(sub, Mapping) or "$schema" not in sub:
-        return None
-    selected = validator_for(sub, default=type(validator))
-    stripped = {k: v for k, v in sub.items() if k != "$schema"}
-    resolver = validator._resolver.in_subresource(Resource.from_contents(sub))
-    branch = cast(
-        _DescendingValidator,
-        _exact_validator(selected)(stripped, format_checker=_format_checker(selected)),
-    )
-    return branch.evolve(_resolver=resolver)
-
-
-def _is_valid_sub(
-    validator: _DescendingValidator, instance: Any, sub: Any
-) -> tuple[bool, _DescendingValidator]:
-    if (branch := _branch_validator(validator, sub)) is not None:
-        return branch.is_valid(instance), branch
-    return next(validator.descend(instance, sub), None) is None, validator
-
-
 def _evaluated_property_keys(
     validator: _DescendingValidator,
     instance: Mapping[str, Any],
@@ -287,33 +265,37 @@ def _evaluated_property_keys(
         patterns = [_compile_pattern(p) for p in pat_props]
         evaluated |= {k for k in instance if any(match(k) for match in patterns)}
     if (sub := schema.get("additionalProperties")) is not None:
+        sub_v = validator.evolve(schema=sub)
         evaluated |= {
-            k
-            for k, v in instance.items()
-            if k not in evaluated and _is_valid_sub(validator, v, sub)[0]
+            k for k, v in instance.items() if k not in evaluated and sub_v.is_valid(v)
         }
     if isinstance(dep := schema.get("dependentSchemas"), Mapping):
         for k, sub in dep.items():
             if k in instance:
-                evaluated |= _evaluated_property_keys(validator, instance, sub)
+                evaluated |= _evaluated_property_keys(
+                    validator.evolve(schema=sub), instance, sub
+                )
     for key in ("allOf", "oneOf", "anyOf"):
         for sub in schema.get(key, ()):
-            valid, sub_validator = _is_valid_sub(validator, instance, sub)
-            if valid:
-                evaluated |= _evaluated_property_keys(sub_validator, instance, sub)
+            sub_v = validator.evolve(schema=sub)
+            if sub_v.is_valid(instance):
+                evaluated |= _evaluated_property_keys(sub_v, instance, sub)
     if (cond := schema.get("if")) is not None:
-        valid, cond_validator = _is_valid_sub(validator, instance, cond)
-        if valid:
-            evaluated |= _evaluated_property_keys(cond_validator, instance, cond)
+        cond_v = validator.evolve(schema=cond)
+        if cond_v.is_valid(instance):
+            evaluated |= _evaluated_property_keys(cond_v, instance, cond)
             if (then_s := schema.get("then")) is not None:
-                evaluated |= _evaluated_property_keys(validator, instance, then_s)
+                evaluated |= _evaluated_property_keys(
+                    validator.evolve(schema=then_s), instance, then_s
+                )
         elif (else_s := schema.get("else")) is not None:
-            evaluated |= _evaluated_property_keys(validator, instance, else_s)
+            evaluated |= _evaluated_property_keys(
+                validator.evolve(schema=else_s), instance, else_s
+            )
     if include_unevaluated and (sub := schema.get("unevaluatedProperties")) is not None:
+        sub_v = validator.evolve(schema=sub)
         evaluated |= {
-            k
-            for k, v in instance.items()
-            if k not in evaluated and _is_valid_sub(validator, v, sub)[0]
+            k for k, v in instance.items() if k not in evaluated and sub_v.is_valid(v)
         }
     return evaluated
 
@@ -356,6 +338,14 @@ def _multiple_of(
 
 
 @cache
+def _specification(stock: type[Validator]) -> Specification[Any]:
+    return specification_with(
+        cast(Any, stock).ID_OF(stock.META_SCHEMA) or "urn:unknown-dialect",
+        default=Specification.OPAQUE,
+    )
+
+
+@cache
 def _exact_validator(stock: type[Validator]) -> type[Validator]:
     replacements: dict[Any, Any] = {
         Draft202012Validator.VALIDATORS["multipleOf"]: _multiple_of,
@@ -374,6 +364,40 @@ def _exact_validator(stock: type[Validator]) -> type[Validator]:
             if check in replacements
         },
     )
+    base_evolve = cast(Any, exact).evolve
+
+    def _evolve(self: Any, **changes: Any) -> Any:
+        schema = changes.get("schema", self.schema)
+        if not isinstance(schema, Mapping):
+            return base_evolve(self, **changes)
+        selected = (
+            validator_for(schema, default=stock) if "$schema" in schema else stock
+        )
+        resolver = changes.get("_resolver", self._resolver)
+        if (
+            "_resolver" not in changes
+            and "schema" in changes
+            and schema is not self.schema
+            and self._resolver is not None
+        ):
+            resolver = self._resolver.in_subresource(
+                _specification(selected).create_resource(schema)
+            )
+        format_checker = changes.get(
+            "format_checker",
+            _format_checker(selected)
+            if selected is not stock and self.format_checker is not None
+            else self.format_checker,
+        )
+        return cast(Any, _exact_validator(selected))(
+            schema=schema,
+            resolver=changes.get("resolver", self._ref_resolver),
+            format_checker=format_checker,
+            registry=changes.get("registry", self._registry),
+            _resolver=resolver,
+        )
+
+    cast(Any, exact).evolve = _evolve
     return exact
 
 
@@ -387,9 +411,13 @@ def compile_schema(
     )
     for error in meta_validator.iter_errors(schema):
         raise SchemaError.create_from(error)
-    # A subschema's validator is looked up by $schema again, which would undo the extension.
+    root = (
+        {key: value for key, value in schema.items() if key != "$schema"}
+        if draft is not None
+        else schema
+    )
     return _exact_validator(stock)(
-        {key: value for key, value in schema.items() if key != "$schema"},
+        root,
         registry=Registry(),
         format_checker=formats,
     )

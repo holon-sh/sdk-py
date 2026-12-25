@@ -326,7 +326,33 @@ async def test_arguments_are_what_the_schema_says_or_refused():
                             "type": "object",
                             "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
                         },
+                        {
+                            "$schema": "https://example.com/custom-2020-12",
+                            "type": "object",
+                            "properties": {"custom1": {"type": "integer"}},
+                        },
                     ],
+                    "unevaluatedProperties": False,
+                }
+            ),
+        ],
+        payment: Annotated[
+            dict[str, Any],
+            WithJsonSchema(
+                {
+                    "type": "object",
+                    "properties": {"amount": {"type": "number"}},
+                    "if": {
+                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                        "properties": {"amount": {"multipleOf": 0.1}},
+                    },
+                    "then": {
+                        "properties": {
+                            "memo": {"type": "string"},
+                            "currency": {"type": "string"},
+                        },
+                        "required": ["currency"],
+                    },
                     "unevaluatedProperties": False,
                 }
             ),
@@ -356,6 +382,7 @@ async def test_arguments_are_what_the_schema_says_or_refused():
         "custom_enum": {"x": 1},
         "custom_const": {"only": 1},
         "unicode_keys": {"É": 1},
+        "payment": {"amount": 0.35},
     }
     async with connect(app) as client:
         for wrong in [
@@ -394,6 +421,9 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             {"custom_enum": {"z": 1}},
             {"custom_const": {"other": 1}},
             {"unicode_keys": {"123": 1}},
+            {"unicode_keys": {"custom1": 1, "bad1": 2}},
+            {"payment": {"amount": 0.3, "memo": "sale"}},
+            {"payment": {"amount": 0.35, "memo": "sale"}},
             {"label": "123"},
         ]:
             refused = await client.call_tool("order", {**sent, **wrong})
@@ -422,7 +452,8 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             {
                 "email": "user@[IPv6:2001:db8::1]",
                 "custom_const": {"only": 1},
-                "unicode_keys": {"Å": 2},
+                "unicode_keys": {"custom1": 1},
+                "payment": {"amount": 0.3, "memo": "sale", "currency": "USD"},
             },
         ]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
@@ -459,6 +490,23 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     )
     assert list(recursive.iter_errors(deep)) == []
     assert visits < 100
+    scoped = compile_schema(
+        {
+            "type": "object",
+            "$defs": {"test": {"required": ["missing"]}},
+            "if": {
+                "$id": "local",
+                "$defs": {"test": {"properties": {"x": {"type": "integer"}}}},
+                "$ref": "#/$defs/test",
+            },
+            "then": {"properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+            "else": {"properties": {"x": {"type": "integer"}}},
+            "unevaluatedProperties": False,
+        }
+    )
+    assert list(scoped.iter_errors({"x": 1, "ok": True})) == []
+    assert list(scoped.iter_errors({"x": 1}))
+    assert list(scoped.iter_errors({"x": 1, "ok": True, "extra": 2}))
 
 
 class Warehouse:

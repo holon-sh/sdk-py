@@ -113,6 +113,7 @@ from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
     CallToolResult,
+    ElicitResult,
     Icon,
     InputRequiredResult,
     TextContent,
@@ -381,12 +382,18 @@ def _confirmation(
         return Elicit(asked.question, form)
 
     question.__module__, question.__qualname__ = "confirm", name
+    refusal = f"{name} was not confirmed, so it did nothing."
+
+    def refused(ctx: McpContext[Any, Any]) -> None:
+        reply = (ctx.input_responses or {}).get(f"confirm:{name}")
+        if isinstance(reply, ElicitResult) and reply.action != "accept":
+            raise ToolError(refusal)
 
     def confirmed(
+        unrefused: Annotated[None, Resolve(refused)],
         asked: Annotated[Question | None, Resolve(prompt)],
         answer: Annotated[ElicitationResult[Any], Resolve(question)],
     ) -> None:
-        refusal = f"{name} was not confirmed, so it did nothing."
         if asked is None:
             return
         if not isinstance(answer, AcceptedElicitation):

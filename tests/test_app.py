@@ -948,18 +948,52 @@ async def test_a_confirmation_asks_for_typed_text_or_nothing():
 
 
 @asynchronous
+async def test_a_refusal_counts_once_there_is_nothing_left_to_ask():
+    ran, asking = [], [True]
+    app = offering()
+
+    @app.fn(confirm=lambda ctx: "Delete?" if asking else None)
+    def delete() -> None:
+        """Delete."""
+        ran.append("delete")
+
+    async with connect(app) as client:
+
+        async def answer(reply):
+            return await client.call_tool(
+                "delete",
+                input_responses={"confirm:delete": reply},
+                request_state=asked.request_state,
+            )
+
+        asked = await client.call_tool("delete")
+        asking.clear()
+        for action in ("decline", "cancel"):
+            refused = await answer(ElicitResult(action=action))
+            assert refused.content[0].text == (
+                "delete was not confirmed, so it did nothing."
+            )
+        assert ran == []
+        await answer(YES)
+        await client.call(delete)
+        assert ran == ["delete", "delete"]
+
+
+@asynchronous
 async def test_a_client_on_the_older_protocol_is_asked_once():
     seen = []
 
     async def answer(_, asked):
         seen.append(asked.message)
-        return YES
+        return YES if asked.message == "a?" else ElicitResult(action="decline")
 
     app = offering()
     app.fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(kept)
     async with Client(app.server, mode="legacy", elicitation_callback=answer) as client:
         result = await client.call_tool("kept", {"it": "a"})
-    assert (result.content[0].text, seen) == ("a", ["a?"])
+        declined = await client.call_tool("kept", {"it": "b"})
+    assert (result.content[0].text, seen) == ("a", ["a?", "b?"])
+    assert "kept was not confirmed" in declined.content[0].text
     async with (
         served(_asgi(Served(app.server))) as origin,
         Client(f"{origin}/mcp", mode="legacy", elicitation_callback=answer) as client,

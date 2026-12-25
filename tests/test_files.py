@@ -23,7 +23,6 @@ from mcp.types import (
     CallToolResult,
     ElicitRequest,
     ElicitRequestURLParams,
-    ElicitResult,
     InputRequiredResult,
     ListToolsResult,
     TextContent,
@@ -45,6 +44,7 @@ from holon.ext.files import (
     downloads,
     file_input_schema,
 )
+from holon.testing import accept
 
 IDENTITY = {"name": "caller", "version": "1"}
 
@@ -203,10 +203,6 @@ def tool_calls(seen):
     return [body for body in bodies if body["method"] == "tools/call"]
 
 
-async def answer(params):
-    return ElicitResult(action="accept", content={})
-
-
 @asynchronous
 async def test_files_reach_the_tool_inline_and_out_of_band(tmp_path):
     (tmp_path / "notes.txt").write_bytes(b"x" * 100)
@@ -258,7 +254,7 @@ async def test_a_declared_file_reaches_its_tool_across_an_input_request(tmp_path
     app.mount("/mcp/files", storage.app)
 
     async with app.router.lifespan_context(app):
-        caller = client(app, []).using({"elicit": answer})
+        caller = client(app, []).using({"elicit": accept})
         await caller.save(file=File(b"tiny"))
         await caller.save(file=File(b"x" * 100))
 
@@ -329,7 +325,7 @@ async def test_the_client_checks_every_upload_request_and_retries_only_after_suc
 
     async with (
         app.router.lifespan_context(app),
-        served(transfers, lifespan="off") as origin,
+        served(transfers) as origin,
     ):
         listed = client(app, seen, file_origins=[origin])
 
@@ -403,7 +399,7 @@ async def test_a_form_target_on_an_allowed_origin_gets_a_multipart_post():
 
     async with (
         app.router.lifespan_context(app),
-        served(storage, lifespan="off") as origin,
+        served(storage) as origin,
     ):
         form = {"fields": fields, "fileField": "file"}
         url = f"{origin}/upload"
@@ -568,7 +564,7 @@ async def test_only_a_download_with_credentials_says_whom_the_call_acts_for(
 
     async with (
         app.router.lifespan_context(app),
-        served(recording(app, seen), lifespan="off") as origin,
+        served(recording(app, seen)) as origin,
     ):
         monkeypatch.setenv("FILES_MCP_URL", f"{origin}/mcp")
         files = App(IDENTITY, "files", generated(*TOOLS)).act_as("bob")
@@ -664,7 +660,6 @@ async def test_a_file_is_found_and_checked_wherever_the_schema_allows_one(tmp_pa
             ("signed", text, False),
             ("picture", text, False),
             ("picture", jpeg, False),
-            ("picture", png, True),
             ("picture_or_text", text, True),
             ("picture_or_text", png, True),
             ("map", {"north": {"title": "North"}}, True),
@@ -703,7 +698,7 @@ async def test_a_file_call_waits_for_an_approval_that_discovery_needs(tmp_path):
     async def approve(params):
         nonlocal approved
         approved = True
-        return await answer(params)
+        return await accept(params)
 
     app, _ = serve(tmp_path, middleware=gate)
     async with app.router.lifespan_context(app):

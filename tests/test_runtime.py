@@ -37,7 +37,8 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         if id == "error":
             return CallToolResult(is_error=True, content=text * 2)
         if id == "silent":
-            return CallToolResult(is_error=True, content=[])
+            blank = [TextContent(type="text", text=each) for each in ("", " ")]
+            return CallToolResult(is_error=True, content=blank)
         totals = {"good": {"total": 5}, "bad": {"total": "bad"}}
         return CallToolResult(content=text, structured_content=totals.get(id))
 

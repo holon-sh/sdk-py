@@ -204,7 +204,7 @@ class ToolCallError(ToolError, RuntimeError):
             text = "\n".join(
                 part.text for part in result.content if isinstance(part, TextContent)
             )
-            message = text or f"{app}.{tool}: tool failed"
+            message = text if text.strip() else f"{app}.{tool}: tool failed"
         super().__init__(message)
 
 

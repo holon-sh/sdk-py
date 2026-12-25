@@ -6,6 +6,7 @@ import hashlib
 import os
 import socket
 from contextlib import asynccontextmanager, suppress
+from dataclasses import InitVar
 from typing import Annotated
 from urllib.parse import quote
 
@@ -45,6 +46,9 @@ class Report(BaseModel):
     scans: tuple[Scan, Scan]
 
 
+LAST = File(b"-")
+
+
 class Folder(BaseModel):
     table: Csv
     inside: "Folder | None" = None
@@ -52,6 +56,7 @@ class Folder(BaseModel):
 
 class Note(BaseModel):
     text: str
+    about: dict[str, str | int] = {}
 
 
 def shop():
@@ -152,6 +157,7 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
         ]:
             refused = await client.tools.call("load", arguments)
             assert refused.is_error, arguments
+            assert refused.content[0].text.startswith("Invalid arguments"), arguments
 
         for arguments in [
             {"table": entry(mimeType="application/octet-stream"), "more": {}},
@@ -159,6 +165,10 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             {"table": without("data") | {"size": 0}, "more": {}},
             {"table": full, "more": two},
             {"table": entry(), "more": {"a": {"text": "Late."}}},
+            {
+                "table": entry(),
+                "more": {"a": {"text": "Late.", "about": without("data")}},
+            },
         ]:
             asked = await client.tools.call("load", arguments)
             assert isinstance(asked, InputRequiredResult), arguments
@@ -189,6 +199,42 @@ async def test_a_question_can_name_a_file_and_only_the_function_can_read_it():
         assert await sure.call(load, table) == "a,b"
         with pytest.raises(ToolCallError):
             await client.using(elicit=accept).call(pry, table)
+
+
+@asynchronous
+async def test_a_file_counts_wherever_the_function_holds_it():
+    app, seen = shop(), []
+
+    @dataclass
+    class Batch:
+        table: InitVar[Csv]
+
+        def __post_init__(self, table: File) -> None:
+            self.first, self.whole = table, self
+
+    async def peek(ctx, cover, batch, last):
+        seen.append(batch.first.name)
+        return ask(f"Import {await batch.first.read()}?")
+
+    @app.fn.read
+    async def merge(cover: Csv, batch: Batch, last: Csv = LAST) -> str:
+        """Merge tables."""
+        return b"".join(
+            [await part.read() for part in (cover, batch.first, last)]
+        ).decode()
+
+    @app.fn(confirm=peek)
+    async def pry(cover: Csv, batch: Batch, last: Csv = LAST) -> None:
+        """Merge tables."""
+
+    async with connect(app) as client:
+        sent = {"cover": entry(), "batch": {"table": entry(file_id="g")}}
+        merged = await client.tools.call("merge", sent)
+        assert merged.structured_content == {"result": "a,ba,b-"}
+        pried = await client.tools.call("pry", sent)
+        assert pried.is_error and seen == ["q3.csv"]
+        shared = await client.tools.call("merge", {**sent, "batch": {"table": entry()}})
+        assert shared.is_error
 
 
 @asynchronous

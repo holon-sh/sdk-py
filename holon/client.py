@@ -390,15 +390,6 @@ async def _listed(
     raise RuntimeError("tools/list pagination exceeded page limit")
 
 
-async def _find_tool(
-    client: Client, name: str, meta: RequestParamsMeta | None
-) -> Tool | None:
-    async for tool in _listed(client, meta):
-        if tool.name == name:
-            return tool
-    return None
-
-
 async def _send(
     client: Client,
     label: str,
@@ -440,7 +431,9 @@ async def _send(
                 and not refreshed
             ):
                 refreshed = True
-                await _find_tool(client, name, options.meta)
+                async for tool in _listed(client, options.meta):
+                    if tool.name == name:
+                        break
                 continue
             raise
         if not (elicit and answered < 10 and isinstance(result, InputRequiredResult)):
@@ -824,10 +817,6 @@ class _Tasks:
         await self._peer.task("tasks/cancel", params, EmptyResult)
 
 
-class _Resources:
-    pass
-
-
 @dataclass(frozen=True)
 class _Events:
     _peer: _Peer
@@ -895,7 +884,6 @@ class App(_Client):
         _Client.__init__(self, name, tools, peer)
         self.tools = _Tools(peer)
         self.tasks = _Tasks(peer)
-        self.resources = _Resources()
         self.events = _Events(peer)
         self._peer = peer
 

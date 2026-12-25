@@ -143,8 +143,8 @@ from holon.context import (
     _Running,
     get_context,
 )
-from holon.ext.files._file import File, marks_file
-from holon.ext.files._server import Files, inline_bytes, received, returned, unread
+from holon.ext.files._file import File, file_ids, marks_file
+from holon.ext.files._server import Files, inline_bytes, returned, unread
 from holon.ext.files._wire import EXTENSION
 
 __all__ = [
@@ -625,15 +625,14 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        check = partial(
-            self.arg_model.model_validate_json,
-            strict=True,
-            extra="forbid",
-            context=received(),
-        )
-
         def read(given: dict[str, Any]) -> BaseModel:
             sent = json.dumps(given)
+            check = partial(
+                self.arg_model.model_validate_json,
+                strict=True,
+                extra="forbid",
+                context=file_ids(given),
+            )
             try:
                 return check(sent)
             except ValidationError:

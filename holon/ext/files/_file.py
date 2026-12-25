@@ -1,16 +1,25 @@
 from __future__ import annotations
 
+import base64
+import copy
 import mimetypes
 import os
 import re
+from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from uuid import uuid4
 
 import anyio
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import GetJsonSchemaHandler
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    GetJsonSchemaHandler,
+)
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema, core_schema
 
@@ -53,6 +62,10 @@ class File:
         return (
             f"File(name={self.name!r}, mime_type={self.mime_type!r}, size={self.size})"
         )
+
+    def __deepcopy__(self, memo: dict[Any, Any]) -> File:
+        # ``unread`` puts in the memo what stands for each file in its copy.
+        return memo[File](self) if File in memo else copy.copy(self)
 
     async def stream(self) -> AsyncIterator[bytes]:
         """Yield the file's bytes. Raises ``ToolError`` if there are not exactly ``size``."""
@@ -101,8 +114,9 @@ class File:
 
     @classmethod
     def __get_pydantic_core_schema__(cls, *_: object) -> CoreSchema:
-        return core_schema.with_info_plain_validator_function(
-            _received,
+        return core_schema.json_or_python_schema(
+            core_schema.with_info_plain_validator_function(_received),
+            core_schema.is_instance_schema(cls),
             serialization=core_schema.plain_serializer_function_ser_schema(
                 _sent, info_arg=True
             ),
@@ -144,13 +158,38 @@ def marks_file(schema: object) -> bool:
     return isinstance(schema, list) and any(map(marks_file, schema))
 
 
+class _FileInput(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    id: Annotated[str, Field(min_length=1, max_length=128)]
+    name: str | None = None
+    mimeType: str
+    size: Annotated[int, Field(ge=0)]
+    data: str = ""
+
+
 def _received(value: Any, info: core_schema.ValidationInfo) -> File:
-    if isinstance(value, File):
-        return value
-    files: dict[object, File] = info.context or {}
-    if isinstance(value, dict) and (file := files.get(str(value.get("id")))):
-        return file
-    raise ValueError("not a file")
+    sent = _FileInput.model_validate(value)
+    raw = base64.b64decode(sent.data, validate=True)
+    if len(raw) != sent.size:
+        raise ValueError(f"the file needs its {sent.size} bytes in data, as base64")
+    if isinstance(info.context, Counter) and info.context[sent.id] > 1:
+        raise ValueError("two files share an id")
+    return File(raw, name=sent.name, mime_type=sent.mimeType)
+
+
+def file_ids(arguments: object) -> Counter[str]:
+    """Count the files in a call's JSON arguments by id."""
+    found, nodes = Counter[str](), [arguments]
+    for node in nodes:
+        if isinstance(node, list):
+            nodes += node
+        elif isinstance(node, dict):
+            nodes += node.values()
+            # Without data, it only describes a file, unless the file is empty.
+            sent = "data" in node or node.get("size") == 0
+            found[str(node.get("id"))] += "mimeType" in node and sent
+    return found
 
 
 def noted(file: File, files: dict[str, File] | None) -> dict[str, Any]:
@@ -167,6 +206,16 @@ def _sent(file: File, info: core_schema.SerializationInfo) -> dict[str, Any]:
 class _Rule:
     def __init__(self, keyword: str, value: object) -> None:
         self._rule = {keyword: value}
+
+    def _check(self, file: File) -> File:
+        raise NotImplementedError
+
+    def __get_pydantic_core_schema__(
+        self, source: object, handler: GetCoreSchemaHandler
+    ) -> CoreSchema:
+        return core_schema.no_info_after_validator_function(
+            self._check, handler(source)
+        )
 
     def __get_pydantic_json_schema__(
         self, schema: CoreSchema, handler: GetJsonSchemaHandler
@@ -185,6 +234,19 @@ class Accept(_Rule):
 
     def __init__(self, *types: str) -> None:
         super().__init__("accept", [*types])
+        self._types = [each.strip().lower() for each in types]
+
+    def _check(self, file: File) -> File:
+        name = (file.name or "").lower()
+        media = file.mime_type.split(";")[0].strip().lower()
+        if any(
+            name.endswith(each)
+            if each.startswith(".")
+            else each == media or (each.endswith("/*") and media.startswith(each[:-1]))
+            for each in self._types
+        ):
+            return file
+        raise ValueError(f"the file is not of a type taken: {', '.join(self._types)}")
 
 
 class MaxSize(_Rule):
@@ -192,3 +254,9 @@ class MaxSize(_Rule):
 
     def __init__(self, size: int) -> None:
         super().__init__("maxSize", size)
+        self._size = size
+
+    def _check(self, file: File) -> File:
+        if file.size > self._size:
+            raise ValueError(f"the file is over {self._size} bytes, the most taken")
+        return file

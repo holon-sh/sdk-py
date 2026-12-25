@@ -44,6 +44,7 @@ from pydantic import (
 from pydantic_core import core_schema
 from typing_extensions import TypeAliasType, TypedDict
 
+from holon._generated import compile_schema
 from holon.app import App, Confirmed, Context, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import ToolCall
@@ -310,8 +311,6 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             dict[str, Any],
             WithJsonSchema(
                 {
-                    "type": "object",
-                    "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
                     "anyOf": [
                         {
                             "type": "object",
@@ -320,9 +319,9 @@ async def test_arguments_are_what_the_schema_says_or_refused():
                                     "const": {"patternProperties": {r"^\p{L}+$": 1}}
                                 }
                             },
-                            "required": ["config1"],
                         },
                         {
+                            "$schema": "https://json-schema.org/draft/2020-12/schema",
                             "type": "object",
                             "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
                         },
@@ -438,6 +437,27 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     ]
     assert math.copysign(1.0, received[2][3]) == -1.0
     assert type(received[2][4]) is float
+
+    visits = 0
+
+    class Node(dict[str, Any]):
+        def __getitem__(self, key: str) -> Any:
+            nonlocal visits
+            visits += 1
+            return super().__getitem__(key)
+
+    deep: dict[str, Any] = Node({"É": 0})
+    for depth in range(1, 20):
+        deep = Node({"É": depth, str(depth): deep})
+    recursive = compile_schema(
+        {
+            "type": "object",
+            "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
+            "unevaluatedProperties": {"$ref": "#"},
+        }
+    )
+    assert list(recursive.iter_errors(deep)) == []
+    assert visits < 100
 
 
 class Warehouse:

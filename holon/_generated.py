@@ -11,7 +11,7 @@ from datetime import datetime, time
 from fractions import Fraction
 from functools import cache, lru_cache
 from types import coroutine
-from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar
+from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar, cast
 
 from jsonschema import (
     Draft3Validator,
@@ -26,7 +26,7 @@ from mcp.types import CallToolResult
 from pydantic_core import SchemaError as PydanticSchemaError
 from pydantic_core import SchemaValidator, core_schema
 from pydantic_core import ValidationError as PydanticValidationError
-from referencing import Registry
+from referencing import Registry, Resource
 
 
 class Caller(Protocol):
@@ -239,11 +239,35 @@ def _additional_properties(
         yield ValidationError(f"Additional properties are not allowed ({joined})")
 
 
-_STOCK_UNEVALUATED = Draft202012Validator.VALIDATORS["unevaluatedProperties"]
+def _branch_validator(
+    validator: _DescendingValidator, sub: Any
+) -> _DescendingValidator | None:
+    if not isinstance(sub, Mapping) or "$schema" not in sub:
+        return None
+    selected = validator_for(sub, default=type(validator))
+    stripped = {k: v for k, v in sub.items() if k != "$schema"}
+    resolver = validator._resolver.in_subresource(Resource.from_contents(sub))
+    branch = cast(
+        _DescendingValidator,
+        _exact_validator(selected)(stripped, format_checker=_format_checker(selected)),
+    )
+    return branch.evolve(_resolver=resolver)
+
+
+def _is_valid_sub(
+    validator: _DescendingValidator, instance: Any, sub: Any
+) -> tuple[bool, _DescendingValidator]:
+    if (branch := _branch_validator(validator, sub)) is not None:
+        return branch.is_valid(instance), branch
+    return next(validator.descend(instance, sub), None) is None, validator
 
 
 def _evaluated_property_keys(
-    validator: _DescendingValidator, instance: Mapping[str, Any], schema: Any
+    validator: _DescendingValidator,
+    instance: Mapping[str, Any],
+    schema: Any,
+    *,
+    include_unevaluated: bool = True,
 ) -> set[str]:
     if not isinstance(schema, Mapping):
         return set()
@@ -258,31 +282,38 @@ def _evaluated_property_keys(
             )
     if isinstance(props := schema.get("properties"), Mapping):
         evaluated |= props.keys() & instance.keys()
-    for key in ("additionalProperties", "unevaluatedProperties"):
-        if (sub := schema.get(key)) is not None:
-            evaluated |= {
-                k
-                for k, v in instance.items()
-                if next(validator.descend(v, sub), None) is None
-            }
     if isinstance(pat_props := schema.get("patternProperties"), Mapping):
         patterns = [_compile_pattern(p) for p in pat_props]
         evaluated |= {k for k in instance if any(match(k) for match in patterns)}
+    if (sub := schema.get("additionalProperties")) is not None:
+        evaluated |= {
+            k
+            for k, v in instance.items()
+            if k not in evaluated and _is_valid_sub(validator, v, sub)[0]
+        }
     if isinstance(dep := schema.get("dependentSchemas"), Mapping):
         for k, sub in dep.items():
             if k in instance:
                 evaluated |= _evaluated_property_keys(validator, instance, sub)
     for key in ("allOf", "oneOf", "anyOf"):
         for sub in schema.get(key, ()):
-            if next(validator.descend(instance, sub), None) is None:
-                evaluated |= _evaluated_property_keys(validator, instance, sub)
+            valid, sub_validator = _is_valid_sub(validator, instance, sub)
+            if valid:
+                evaluated |= _evaluated_property_keys(sub_validator, instance, sub)
     if (cond := schema.get("if")) is not None:
-        if validator.evolve(schema=cond).is_valid(instance):
-            evaluated |= _evaluated_property_keys(validator, instance, cond)
+        valid, cond_validator = _is_valid_sub(validator, instance, cond)
+        if valid:
+            evaluated |= _evaluated_property_keys(cond_validator, instance, cond)
             if (then_s := schema.get("then")) is not None:
                 evaluated |= _evaluated_property_keys(validator, instance, then_s)
         elif (else_s := schema.get("else")) is not None:
             evaluated |= _evaluated_property_keys(validator, instance, else_s)
+    if include_unevaluated and (sub := schema.get("unevaluatedProperties")) is not None:
+        evaluated |= {
+            k
+            for k, v in instance.items()
+            if k not in evaluated and _is_valid_sub(validator, v, sub)[0]
+        }
     return evaluated
 
 
@@ -292,27 +323,24 @@ def _unevaluated_properties(
     instance: Any,
     schema: Mapping[str, Any],
 ) -> Iterator[ValidationError]:
-    try:
-        yield from _STOCK_UNEVALUATED(validator, unevaluated, instance, schema)
-    except re.error:
-        if not validator.is_type(instance, "object"):
-            return
-        evaluated = _evaluated_property_keys(validator, instance, schema)
-        bad = [
-            key
-            for key in instance
-            if key not in evaluated
-            and next(
-                validator.descend(
-                    instance[key], unevaluated, path=key, schema_path=key
-                ),
-                None,
-            )
-            is not None
-        ]
-        if bad:
-            joined = ", ".join(repr(each) for each in sorted(bad))
-            yield ValidationError(f"Unevaluated properties are not allowed ({joined})")
+    if not validator.is_type(instance, "object"):
+        return
+    evaluated = _evaluated_property_keys(
+        validator, instance, schema, include_unevaluated=False
+    )
+    bad = [
+        key
+        for key in instance
+        if key not in evaluated
+        and next(
+            validator.descend(instance[key], unevaluated, path=key, schema_path=key),
+            None,
+        )
+        is not None
+    ]
+    if bad:
+        joined = ", ".join(repr(each) for each in sorted(bad))
+        yield ValidationError(f"Unevaluated properties are not allowed ({joined})")
 
 
 def _multiple_of(
@@ -333,7 +361,9 @@ def _exact_validator(stock: type[Validator]) -> type[Validator]:
         Draft202012Validator.VALIDATORS["pattern"]: _pattern,
         Draft202012Validator.VALIDATORS["patternProperties"]: _pattern_properties,
         Draft202012Validator.VALIDATORS["additionalProperties"]: _additional_properties,
-        _STOCK_UNEVALUATED: _unevaluated_properties,
+        Draft202012Validator.VALIDATORS["unevaluatedProperties"]: (
+            _unevaluated_properties
+        ),
     }
     exact: type[Validator] = extend(
         stock,

@@ -12,7 +12,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import (
@@ -504,8 +504,23 @@ class _Peer:
             "http_client": partial(http_client, auth=auth),
         }
 
+    def _within(self, stream: bool) -> AbstractContextManager[None]:
+        """Ties what runs inside to the request it calls as the caller of, if it calls as one."""
+        request = _request.get()
+        if request is None or self.options.override or self.link.bindings is not None:
+            return nullcontext()
+        return request.carrying(stream=stream)
+
     @asynccontextmanager
     async def _session(
+        self, extensions: Sequence[ClientExtension], *, stream: bool = False
+    ) -> AsyncIterator[Client]:
+        with self._within(stream):
+            async with self._connected(extensions) as client:
+                yield client
+
+    @asynccontextmanager
+    async def _connected(
         self, extensions: Sequence[ClientExtension]
     ) -> AsyncIterator[Client]:
         binding, identity = self._binding(), self.link.identity

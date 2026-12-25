@@ -4,10 +4,13 @@ import copy
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, TypeAlias, cast
 
+import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
 from typing_extensions import TypedDict
 
@@ -169,6 +172,28 @@ class _Request:
     authenticated: bool = False
     expires_at: float | None = None
     ended: bool = False
+    _calls: dict[anyio.CancelScope, bool] = field(default_factory=dict)
+
+    @contextmanager
+    def carrying(self, *, stream: bool) -> Iterator[None]:
+        """End what runs inside when the request's caller hangs up. A ``stream`` ends with the request."""
+        with anyio.CancelScope() as scope:
+            self._calls[scope] = stream
+            try:
+                yield
+            finally:
+                del self._calls[scope]
+        if scope.cancelled_caught:
+            raise RuntimeError(
+                "The request that this call was made for is over, so the call was ended. "
+                "Work that outlives its request must call with act_as(...) or as_app()."
+            )
+
+    def end(self, *, hung_up: bool) -> None:
+        self.ended = True
+        for scope, stream in list(self._calls.items()):
+            if hung_up or stream:
+                scope.cancel()
 
 
 _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None)

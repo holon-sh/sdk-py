@@ -357,6 +357,24 @@ async def test_arguments_are_what_the_schema_says_or_refused():
                 }
             ),
         ],
+        scoped_items: Annotated[
+            list[int],
+            WithJsonSchema(
+                {
+                    "$id": "https://example.com/arr.json",
+                    "type": "array",
+                    "$defs": {"check": {"type": "string"}},
+                    "if": {
+                        "$id": "local.json",
+                        "$defs": {"check": {"prefixItems": [{"type": "integer"}]}},
+                        "$dynamicRef": "#/$defs/check",
+                    },
+                    "then": {"minItems": 1},
+                    "else": {"prefixItems": [{"type": "integer"}]},
+                    "unevaluatedItems": False,
+                }
+            ),
+        ],
         wrap: Literal["none", "null"] = "none",
         uid: UUID = default_uid,
         at: AwareDatetime = default_at,
@@ -383,6 +401,7 @@ async def test_arguments_are_what_the_schema_says_or_refused():
         "custom_const": {"only": 1},
         "unicode_keys": {"É": 1},
         "payment": {"amount": 0.35},
+        "scoped_items": [1],
     }
     async with connect(app) as client:
         for wrong in [
@@ -424,6 +443,8 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             {"unicode_keys": {"custom1": 1, "bad1": 2}},
             {"payment": {"amount": 0.3, "memo": "sale"}},
             {"payment": {"amount": 0.35, "memo": "sale"}},
+            {"scoped_items": []},
+            {"scoped_items": [1, 2]},
             {"label": "123"},
         ]:
             refused = await client.call_tool("order", {**sent, **wrong})

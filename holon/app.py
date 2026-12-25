@@ -503,6 +503,7 @@ def _number(text: str) -> float:
 
 class _Function(FuncMetadata):
     names: list[str]
+    effect: _Effect
     returns: TypeAdapter[Any] | None
 
     def validate_arguments(
@@ -529,9 +530,12 @@ class _Function(FuncMetadata):
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 
-    async def call_fn(self, *args: Any, **kwargs: Any) -> Any:
-        result = await super().call_fn(*args, **kwargs)
-        return result if self.returns else await returned(result)
+    async def call_fn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        result = await super().call_fn(fn, *args, **kwargs)
+        if self.returns is not None:
+            return result
+        with _Running(fn.__name__, self.effect):
+            return await returned(result)
 
     def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
         if self.returns is None or isinstance(result, InputRequiredResult):
@@ -668,6 +672,7 @@ def _build(
         fn_metadata=_Function(
             arg_model=arguments,
             names=wire,
+            effect=effect,
             output_schema=result,
             wrap_output=output == "value",
             returns=returns,

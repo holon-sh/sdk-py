@@ -120,7 +120,7 @@ def downloads(result: CallToolResult) -> list[File]:
     """List the files a tool returned."""
     return [
         File(
-            base64.b64decode(blob.blob),
+            base64.b64decode(blob.blob, validate=True),
             name=unquote(blob.uri.rsplit("/", 1)[-1]) or None,
             mime_type=blob.mime_type,
         )

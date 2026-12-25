@@ -12,12 +12,17 @@ from mcp import Client
 from mcp.client.extension import advertise
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import InputRequiredResult
+from mcp.types import (
+    BlobResourceContents,
+    CallToolResult,
+    EmbeddedResource,
+    InputRequiredResult,
+)
 from pydantic import BaseModel
 
 from holon.app import App, ToolError, ask
 from holon.client import App as Dependency
-from holon.ext.files import Accept, File, MaxSize
+from holon.ext.files import Accept, File, MaxSize, downloads
 from holon.testing import ToolCallError, accept, connect
 
 EXTENSION = "io.modelcontextprotocol/files"
@@ -186,6 +191,36 @@ async def test_a_returned_file_is_embedded_up_to_its_limit():
 
         with pytest.raises(ToolCallError, match=f"{EMBEDDED + 1} bytes"):
             await client.call(export, EMBEDDED + 1)
+
+
+@asynchronous
+async def test_a_read_function_changes_nothing_while_its_file_is_read():
+    app, removed = shop(), []
+
+    @app.fn
+    def remove() -> None:
+        """Remove an order."""
+        removed.append("order")
+
+    async def rows():
+        remove()
+        yield b"a,b"
+
+    @app.fn.read
+    async def export() -> File:
+        """Export orders."""
+        return File(rows(), size=3)
+
+    async with connect(app) as client:
+        assert (await client.call_tool("export")).is_error
+    assert removed == []
+
+
+def test_a_returned_file_that_is_not_base64_is_refused():
+    blob = BlobResourceContents(uri="file:///q3.csv", blob="YSxi!")
+    embedded = EmbeddedResource(type="resource", resource=blob)
+    with pytest.raises(ValueError, match="base64"):
+        downloads(CallToolResult(content=[embedded]))
 
 
 @asynchronous

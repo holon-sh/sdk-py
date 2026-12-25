@@ -433,6 +433,44 @@ def test_load_serves_an_app_and_the_page_it_names(tmp_path):
         load(str(entry))
 
 
+@asynchronous
+async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_up(
+    monkeypatch,
+):
+    peer, app = MCPServer("peer"), MCPServer("app")
+    ended, kept = [], []
+
+    @peer.tool()
+    async def slow(name: str) -> str:
+        try:
+            await asyncio.sleep(0.6)
+        except asyncio.CancelledError:
+            ended.append(name)
+            raise
+        return name
+
+    @app.tool()
+    async def fan_out() -> None:
+        for name, reached in [("held", apps), ("own", apps.as_app())]:
+            kept.append(asyncio.create_task(reached.peer.slow(name=name)))
+        await asyncio.wait(kept)
+
+    listed = {"name": "slow", "inputSchema": {"type": "object"}}
+    apps = index(Link(IDENTITY), {"peer": [listed]})
+    monkeypatch.setenv("HOLON_PLATFORM", "1")
+    async with served(_asgi(App(peer))) as at, served(_asgi(App(app))) as origin:
+        monkeypatch.setenv("PEER_MCP_URL", f"{at}/mcp")
+        bound = {"app": {"endpoint": f"{origin}/mcp"}}
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.3):
+                await Dependency(Link(IDENTITY, bound), "app").tools.call("fan_out")
+        held, own = kept
+        with pytest.raises(RuntimeError, match="act_as"):
+            await held
+        assert (await own).structured_content == {"result": "own"}
+    assert ended == ["held"]
+
+
 class _Collector(BaseHTTPRequestHandler):
     exports: ClassVar[list[bytes]] = []
 
@@ -445,19 +483,24 @@ class _Collector(BaseHTTPRequestHandler):
         pass
 
 
-def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_spans_and_stops_on_sigterm(
+def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_spans_and_finishes_its_calls_on_sigterm(
     tmp_path,
 ):
     (tmp_path / "src").mkdir()
     (tmp_path / "web").mkdir()
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
     (tmp_path / "src/server.py").write_text(
-        """from mcp.server import MCPServer
+        """import asyncio
+from pathlib import Path
+
+from mcp.server import MCPServer
 
 server = MCPServer("large")
 
 @server.tool()
-def ping() -> str:
+async def ping() -> str:
+    Path("started").touch()
+    await asyncio.sleep(1.5)
     return "pong"
 
 frontend = "web"
@@ -500,10 +543,14 @@ frontend = "web"
             Client(origin + "/mcp", mode=LATEST_PROTOCOL_VERSION) as client,
             client.listen(tools_list_changed=True) as subscription,
         ):
-            await client.call_tool("ping", {})
+            await client.list_tools()
+            calling = asyncio.create_task(client.call_tool("ping", {}))
+            while not (tmp_path / "started").exists():
+                await asyncio.sleep(0.05)
             process.send_signal(signal.SIGTERM)
             async for _ in subscription:
                 pass
+            assert (await calling).structured_content == {"result": "pong"}
 
     try:
         asyncio.run(asyncio.wait_for(exercise(), timeout=20))

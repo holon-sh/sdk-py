@@ -61,7 +61,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from decimal import Decimal
 from functools import cached_property, partial
 from math import ceil
@@ -111,10 +111,11 @@ from mcp.server.mcpserver.utilities.func_metadata import (
 )
 from mcp.server.request_state import RequestStateSecurity
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
-from mcp.shared.exceptions import NoBackChannelError
+from mcp.shared.exceptions import MCPError, NoBackChannelError
 from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
+    INVALID_PARAMS,
     CallToolResult,
     ElicitResult,
     Icon,
@@ -128,7 +129,10 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
 
-from holon._generated import RESERVED
+from holon._errors import ToolCallError, failed
+from holon._generated import RESERVED, resolved, rows
+from holon._serving import NOW, Call, Calls, Changes
+from holon._serving import call as _call
 from holon.context import (
     Caller,
     Principal,
@@ -146,6 +150,7 @@ from holon.ext.files._wire import EXTENSION
 __all__ = [
     "App",
     "Context",
+    "Cursor",
     "Question",
     "ToolError",
     "ask",
@@ -161,6 +166,14 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 
 Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
 """Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
+
+
+class _Position:
+    pass
+
+
+Cursor: TypeAlias = Annotated[str, _Position()]
+"""Annotates the parameter ``since: Cursor | None = None``, which takes the ``id`` of the last row its caller has."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -187,6 +200,10 @@ _Confirm: TypeAlias = Callable[
 ]
 
 
+_Newest: TypeAlias = str | int | None
+_Now: TypeAlias = Callable[..., _Newest | Awaitable[_Newest]]
+
+
 class _Confirming(Protocol[P]):
     @overload
     def __call__(
@@ -200,6 +217,11 @@ class _Options(TypedDict, total=False):
     title: str | None
     page: bool
     meta: Mapping[str, Any] | None
+    task: bool
+
+
+class _ReadOptions(_Options, total=False):
+    now: _Now | None
 
 
 class _WriteOptions(_Options, total=False):
@@ -213,7 +235,18 @@ def _is_async(function: Callable[..., Any]) -> bool:
     )
 
 
-def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any]:
+@contextmanager
+def _telling(effect: _Effect, changed: Callable[[], None]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        if effect != "read":
+            changed()
+
+
+def _guarded(
+    effect: _Effect, function: Callable[..., Any], changed: Callable[[], None]
+) -> Callable[..., Any]:
     name = function.__name__
 
     def finished(result: Any) -> Any:
@@ -222,11 +255,11 @@ def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any
         return result
 
     async def awaited(*args: Any, **kwargs: Any) -> Any:
-        with _Running(name, effect):
+        with _telling(effect, changed), _Running(name, effect):
             return finished(await function(*args, **kwargs))
 
     def ran(*args: Any, **kwargs: Any) -> Any:
-        with _Running(name, effect):
+        with _telling(effect, changed), _Running(name, effect):
             return finished(function(*args, **kwargs))
 
     run = awaited if _is_async(function) else ran
@@ -258,8 +291,9 @@ def _has_decorator_above(function: Callable[..., Any]) -> bool:
 
 
 class _Fn:
-    def __init__(self, offer: Callable[..., Tool]) -> None:
+    def __init__(self, offer: Callable[..., Tool], changed: Callable[[], None]) -> None:
         self._offer = offer
+        self._changed = changed
 
     def _declare(
         self,
@@ -286,7 +320,7 @@ class _Fn:
             def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
                 _refuse(f"{name} asks its caller first, so it runs only as a tool call")
 
-            guarded = _guarded(effect, function)
+            guarded = _guarded(effect, function, self._changed)
             made: Callable[..., Any] = refuse if confirm else guarded
             made.__holon__ = self._offer(effect, guarded, confirm, **options)  # type: ignore[attr-defined]
             return made
@@ -296,12 +330,12 @@ class _Fn:
     @overload
     def read(self, function: _F, /) -> _F: ...
     @overload
-    def read(self, /, **options: Unpack[_Options]) -> Callable[[_F], _F]: ...
+    def read(self, /, **options: Unpack[_ReadOptions]) -> Callable[[_F], _F]: ...
     def read(
         self,
         function: Callable[..., Any] | None = None,
         /,
-        **options: Unpack[_Options],
+        **options: Unpack[_ReadOptions],
     ) -> Any:
         """Declare a function that changes nothing."""
         decorate = self._declare("read", False, options)
@@ -333,6 +367,71 @@ class _Fn:
         return decorate if function is None else decorate(function)
 
     __call__ = write
+
+
+class _Start:
+    """Answers where an event source stands, so that a subscriber starts from there."""
+
+    def __init__(self, name: str, now: _Now, wire: Sequence[str], rows: str) -> None:
+        read = list(inspect.signature(now, eval_str=True).parameters.values())
+        others = [each for each in wire if each != "since"]
+        contexts = (Context, RequestContext)
+        self._context = (
+            bool(read)
+            and read[0].annotation in contexts
+            and read[0].kind < inspect.Parameter.VAR_POSITIONAL
+        )
+        by_name = read[self._context :]
+        self._names = [each.name for each in by_name if each.kind in _BY_NAME]
+        if len(self._names) != len(by_name) or not {*self._names} <= {*others}:
+            raise TypeError(
+                "now takes the function's own arguments by the same names, "
+                f"without since: {others}. It can take a Context before them, by position."
+            )
+        self._name, self._now, self._rows = name, now, rows
+
+    async def __call__(self, arguments: Mapping[str, Any]) -> CallToolResult:
+        given = {name: arguments[name] for name in self._names}
+        asking = partial(self._now, *[get_context()][: self._context], **given)
+        with _Running(f"{self._name}'s now", "read"):
+            newest = await anyio.to_thread.run_sync(asking)
+            if inspect.isawaitable(newest):
+                newest = await newest
+        if isinstance(newest, bool) or not isinstance(newest, _Newest):
+            raise TypeError(f"now returned {newest!r}, not the id of a row or None.")
+        position = None if newest is None else str(newest)
+        return CallToolResult(
+            content=[TextContent(type="text", text="[]")],
+            structured_content={self._rows: []},
+            _meta={NOW: {"position": position}},
+        )
+
+
+def _is_cursor(hint: Any) -> bool:
+    marks = getattr(hint, "__metadata__", ())
+    return any(isinstance(mark, _Position) for mark in marks) or any(
+        _is_cursor(part) for part in get_args(hint)
+    )
+
+
+def _source(
+    name: str, now: _Now, wire: Sequence[str], result: JsonSchemaValue | None
+) -> _Start:
+    lists = rows(result or {})
+    if len(lists) != 1:
+        raise TypeError(
+            f"now needs a result that holds exactly one list, and this one holds {len(lists)}."
+        )
+    [(held, items)] = lists.items()
+    row = resolved(items, result or {})
+    position = resolved(row.get("properties", {}).get("id", {}), result or {})
+    if position.get("type") not in ("string", "integer") or "id" not in row.get(
+        "required", ()
+    ):
+        raise TypeError(
+            "now needs rows that each have an id, a string or a whole number."
+        )
+    return _Start(name, now, wire, held)
 
 
 def _who(_: Any) -> str:
@@ -512,10 +611,16 @@ def _number(text: str) -> float:
     return int(number) if number == number.to_integral_value() else float(text)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Answered:
+    whole: CallToolResult
+
+
 class _Function(FuncMetadata):
     names: list[str]
     effect: _Effect
     returns: TypeAdapter[Any] | None
+    start: _Start | None = None
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
@@ -540,14 +645,32 @@ class _Function(FuncMetadata):
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 
-    async def call_fn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        result = await super().call_fn(fn, *args, **kwargs)
-        if self.returns is not None:
-            return result
-        with _Running(fn.__name__, self.effect):
-            return await returned(result)
+    async def call_fn(
+        self,
+        fn: Callable[..., Any],
+        fn_is_async: bool,
+        arguments: dict[str, Any],
+        arguments_to_pass_directly: dict[str, Any] | None = None,
+    ) -> Any:
+        call = _call.get() or Call()
+        if call.now:
+            if self.start is None:
+                raise MCPError(INVALID_PARAMS, f"{fn.__name__} is not an event source.")
+            return _Answered(await self.start(arguments))
+        if not call.cancelled:
+            with call.running():
+                result = await super().call_fn(
+                    fn, fn_is_async, arguments, arguments_to_pass_directly
+                )
+                if self.returns is not None:
+                    return result
+                with _Running(fn.__name__, self.effect):
+                    return await returned(result)
+        raise ToolError(f"{fn.__name__} was cancelled.")
 
     def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
+        if isinstance(result, _Answered):
+            return result.whole
         if self.returns is None or isinstance(result, InputRequiredResult):
             return result  # type: ignore[no-any-return]
         checked = self.returns.validate_python(
@@ -592,6 +715,8 @@ def _build(
     page: bool = False,
     meta: Mapping[str, Any] | None = None,
     idempotent: bool | None = None,
+    task: bool = False,
+    now: _Now | None = None,
 ) -> Tool:
     name: str = function.__name__
     # https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
@@ -617,11 +742,25 @@ def _build(
         raise TypeError(
             f"write the type of {', '.join(untyped)}, so callers know what to send and expect."
         )
+    if task and now:
+        raise TypeError("task=True and now cannot go together.")
+    if task and not _is_async(function):
+        raise TypeError(
+            "write async def for task=True, because a def runs on a thread that "
+            "nothing can stop."
+        )
+    if now and effect != "read":
+        raise TypeError("now is for app.fn.read.")
+    if any(
+        _is_cursor(hints[each]) and (each != "since" or param.default is not None)
+        for each, param in parameters.items()
+    ):
+        raise TypeError("a Cursor is the parameter since: Cursor | None = None.")
     context = find_context_parameter(function)
-    resolved = find_resolved_parameters(function)
-    if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved.values()):
+    resolved_params = find_resolved_parameters(function)
+    if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved_params.values()):
         raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
-    wire = [param for param in parameters if param not in (context, *resolved)]
+    wire = [param for param in parameters if param not in (context, *resolved_params)]
     if any(_hides_resolve(hints[param]) for param in wire):
         raise TypeError(
             "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
@@ -645,12 +784,12 @@ def _build(
     if (reason := find_invalid_x_mcp_header(schema)) is not None:
         raise TypeError(f"invalid x-mcp-header: {reason}")
     if confirm:
-        if any(marker.fn is not get_context for marker, _ in resolved.values()):
+        if any(marker.fn is not get_context for marker, _ in resolved_params.values()):
             raise TypeError(
                 "a function with confirm takes no Resolve(...), which would run "
                 "before its caller accepts; Context says who called."
             )
-        resolved[_CONFIRMED] = (_confirmation(name, confirm, wire), False)
+        resolved_params[_CONFIRMED] = (_confirmation(name, confirm, wire), False)
         unconfirmed = function
 
         @functools.wraps(unconfirmed)
@@ -658,11 +797,26 @@ def _build(
             del arguments[_CONFIRMED]
             return unconfirmed(**arguments)
 
+    if _is_cursor(hints.get("since")):
+        if "since" not in schema["properties"]:
+            raise TypeError("a Cursor has no alias; callers send it as since.")
+        told = schema["properties"]["since"].get("description")
+        schema["properties"]["since"] = {
+            "type": "string",
+            **({"description": told} if told else {}),
+        }
+    elif now:
+        raise TypeError("now needs the parameter since: Cursor | None = None.")
     if wire:
         _stated(schema, "arguments")
     schema.pop("title")
-    if marks_file(schema) and not _is_async(function):
-        raise TypeError("write async def, because reading a File is awaited.")
+    if marks_file(schema):
+        if now:
+            raise TypeError(
+                "now cannot go with a File, because a subscription carries no File."
+            )
+        if not _is_async(function):
+            raise TypeError("write async def, because reading a File is awaited.")
     inline_bytes(schema)
 
     output, returns, result = _output(name, hints["return"])
@@ -672,6 +826,8 @@ def _build(
             "effect": effect,
             "output": output,
             "confirm": bool(confirm),
+            **({"task": True} if task else {}),
+            **({"now": True} if now else {}),
         }
     }
     if ours.keys() & (own := meta or {}).keys():
@@ -691,11 +847,12 @@ def _build(
             output_schema=result,
             wrap_output=output == "value",
             returns=returns,
+            start=_source(name, now, wire, result) if now else None,
         ),
         is_async=_is_async(function),
         context_kwarg=context,
-        resolved_params=resolved,
-        resolver_plans=build_resolver_plans(resolved, set(wire)),
+        resolved_params=resolved_params,
+        resolver_plans=build_resolver_plans(resolved_params, set(wire)),
         annotations=ToolAnnotations(
             read_only_hint=effect == "read",
             destructive_hint=None if effect == "read" else effect == "destructive",
@@ -703,6 +860,11 @@ def _build(
         ),
         meta={**own, **ours},
     )
+
+
+def _failed() -> None:
+    if (call := _call.get()) is not None:
+        call.failed = True
 
 
 class _Server(MCPServer[Any]):
@@ -745,11 +907,14 @@ class _Server(MCPServer[Any]):
                 f"{name} asks its caller first, and this connection cannot carry the question."
             ) from error
         except UnexpectedToolError as error:
+            _failed()
             raise UnexpectedToolError(
                 f"{name} failed. The app's logs have the cause, under {uuid4()}."
             ) from error
         except ToolError as error:
             cause = error.__cause__
+            if isinstance(cause, ToolCallError) and failed(cause.result):
+                _failed()
             if not isinstance(cause, ValidationError):
                 raise ToolError(str(cause or error)) from cause
             wrong = "; ".join(
@@ -831,13 +996,14 @@ class App:
         }
         self._lifespan = lifespan
         self._tools: dict[str, Tool] = {}
+        self._changes = Changes()
         self.page = page
 
     @cached_property
     def fn(self) -> _Fn:
         """Declares the functions this app offers: ``app.fn.read`` for one that changes nothing and
         ``app.fn.write`` for one that changes something; ``@app.fn`` is short for ``@app.fn.write``.
-        Each is the outermost decorator, and takes ``title``, ``page`` and ``meta``. A write also takes
+        Each is the outermost decorator, and takes ``title``, ``page``, ``meta`` and ``task``. A write also takes
         ``idempotent``, and ``destructive=False``, which promises that it only adds: without it callers
         are told that it may destroy something. A function in another module is offered once that module
         is imported. It may take a ``Context`` first, which says who called.
@@ -854,8 +1020,36 @@ class App:
         counts only for the question it was given to, so name in the question whatever must not change in
         between. A function with ``confirm`` runs only as a tool call; code it shares goes in an ordinary
         function.
+
+        Callers can start a function with ``task=True`` as a task, which goes on after they leave. Holon
+        keeps the task: the function is an ordinary ``async def`` that returns its value, runs once, and is
+        cancelled as any coroutine is, so that ``finally`` can await what it cleans up. A caller that awaits
+        it gets its value as from any other function.
+
+        Callers can subscribe to a read with ``now``, an event source. It returns one list of rows, oldest
+        first, each with an ``id`` that is its position: those after ``since``, or the first ones without
+        it. ``now`` takes the function's other arguments by the same names, and returns the ``id`` of the
+        newest row, or ``None`` when there are none. Here ``db`` is the app's own database::
+
+            @app.fn.read(now=lambda store: db.newest_order_id(store))
+            async def order_placed(store: str, since: Cursor | None = None) -> list[Order]:
+                return await db.orders_after(store, since, limit=100)
+
+        ``now`` runs as a read function, before a subscription starts, and refuses it by raising
+        ``ToolError``. Positions follow the order in which rows become visible: one that appears later
+        with a lower position is skipped.
+
+        Callers can watch every read. They read again once a function that writes has run, and after
+        :meth:`changed`.
         """
-        return _Fn(self._offer)
+        return _Fn(self._offer, self._changes.tell)
+
+    async def changed(self) -> None:
+        """Tell the callers that watch or subscribe to this app's functions to read again.
+
+        Only for a change that no function of this app made. After a function that writes, they are told.
+        """
+        self._changes.tell()
 
     def _offer(
         self, effect: _Effect, function: Callable[..., Any], *args: Any, **options: Any
@@ -884,7 +1078,7 @@ class App:
         Declare functions before using it.
         """
         extensions: list[Extension] = []
-        middleware: list[ServerMiddleware[Any]] = [_accept_without_content]
+        middleware: list[ServerMiddleware[Any]] = [_accept_without_content, Calls()]
         if (page := self.page) is not None:
             built, flat = page / "mcp" / "index.html", page / "index.html"
 
@@ -909,6 +1103,7 @@ class App:
             lifespan=None if lifespan is None else lambda _: lifespan(self),
             extensions=extensions,
             middleware=middleware,
+            subscriptions=self._changes,
             request_state_security=RequestStateSecurity(
                 keys=[os.urandom(32)], bind_principal=_who
             ),

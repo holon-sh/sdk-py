@@ -133,7 +133,7 @@ from holon._tasks import (
 )
 from holon._watch import CHANGES, watching
 from holon.context import _check_call, _Effect, _request
-from holon.ext.files._client import FILES, Written
+from holon.ext.files._client import FILES, Written, repeatable
 
 __all__ = [
     "App",
@@ -1047,9 +1047,6 @@ class _Remote(Generic[Output]):
                 f"{self.label} is not declared with {how} in the contract that holon.apps was generated from."
             )
 
-    async def call(self) -> CallToolResult:
-        return await self.peer.call_tool(self.name, self.arguments)
-
     async def start(self) -> str:
         marks = {TASK: True}
         try:
@@ -1126,7 +1123,7 @@ def watch(
     ::
 
         async for orders in watch(apps.shop.orders, store="sf"):
-            render(orders)
+            print(orders["result"])
 
     It reads again when the app says that something changed, and at least once a minute. A read that is
     refused ends it by raising, as a call would. A read that fails is tried again. Inside a tool call it
@@ -1135,7 +1132,15 @@ def watch(
     """
     remote = _Remote.of("watch", function, *args, **arguments)
     remote.needs(remote.peer.marks(remote.name).get("effect") == "read", "app.fn.read")
-    return watching(remote.call, remote.peer.changes, remote.decode)
+    sent: dict[str, Any] | None = None
+
+    async def read() -> CallToolResult:
+        nonlocal sent
+        if sent is None:
+            sent = await repeatable(remote.arguments)
+        return await remote.peer.call_tool(remote.name, sent)
+
+    return watching(read, remote.peer.changes, remote.decode)
 
 
 async def subscribe(
@@ -1148,13 +1153,15 @@ async def subscribe(
 ) -> Subscription[Row]:
     """Subscribe to the rows of another app's ``app.fn.read`` with ``now``, as events.
 
-    ``since`` takes a stored ``cursor``. Without one the subscription starts from now::
+    ``since`` takes a stored ``cursor``. Without one the subscription starts from now. Here ``load_cursor``
+    and ``save_cursor`` are functions of the calling app, which keep the cursor in its database::
 
-        placed = await subscribe(apps.as_app().shop.order_placed, store="sf", since=await saved.get())
-        await saved.set(placed.cursor)
+        cursor = await load_cursor()  # None the first time
+        placed = await subscribe(apps.as_app().shop.order_placed, store="sf", since=cursor)
+        await save_cursor(placed.cursor)
         async for event in placed:
             await reserve_stock(event.data)
-            await saved.set(placed.cursor)
+            await save_cursor(placed.cursor)
 
     An event can come again after a restart, if it was handled and its cursor was not stored.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import re
@@ -27,6 +28,21 @@ from holon.ext.files._file import File, described, noted
 from holon.ext.files._wire import EXTENSION, b64url, declared
 
 FILES = advertise(EXTENSION)
+
+
+async def repeatable(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the arguments with the bytes of their files, whose sources may give them only once."""
+    files: list[File] = []
+
+    def held(file: File) -> File:
+        files.append(copy.copy(file))
+        return files[-1]
+
+    memo: dict[Any, Any] = {File: held}
+    copied = copy.deepcopy(dict(arguments), memo)
+    for file in files:
+        file._source = await file.read()
+    return copied
 
 
 class Written:

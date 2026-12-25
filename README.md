@@ -98,72 +98,130 @@ call = prepare(apps.slack.post_message, channel=channel, text=text)
 
 ### Starting long work
 
-A plain call is held until the function returns, and ends when its caller leaves. A function declared with `task=True` can also be started as a task, which goes on by itself:
+A function declared with `task=True` can also be started as a task, which goes on after its caller leaves. Here the app `reports` declares one:
 
 ```python
-@app.fn.write(destructive=False, idempotent=True, task=True)
+# reports/server.py
+from typing_extensions import TypedDict
+
+from holon.app import App
+from orders import all_orders, upload  # reports' own code
+
+app = App()
+
+
+class Export(TypedDict):
+    url: str
+
+
+@app.fn.write(destructive=False, task=True)
 async def export_orders(store: str) -> Export:
     """Export a store's orders to a file."""
-    return await write_file(await db.all_orders(store))
+    return {"url": await upload(await all_orders(store))}
 ```
+
+`task=True` takes nothing away: a plain call still works, and is held until the function returns. The caller picks each time, as the app `admin` does here. The id that `get_export` and `stop_export` take is the one that `start_export` returned:
 
 ```python
-from holon.client import Done, Working, start, task
+# admin/server.py
+from holon.app import App
+from holon.apps import apps  # typed clients of the apps that admin requires
+from holon.client import Done, start, task
 
-run = await start(apps.reports.export_orders, store="sf")
-await db.exports.insert(store="sf", task_id=run.id)
-report = await run.result()
+app = App()
 
-run = task(apps.reports.export_orders, row.task_id)  # later, from the stored id
-match await run.status():
-    case Done(value=report):
-        show(report["url"])
-    case Working(message=message):
-        show_progress(message)
-await run.cancel()
+
+@app.fn.write(destructive=False)
+async def export_now(store: str) -> str:
+    """Export a store's orders and wait for the file."""
+    export = await apps.reports.export_orders(store=store)  # a plain call
+    return export["url"]
+
+
+@app.fn.write(destructive=False)
+async def start_export(store: str) -> str:
+    """Start an export, and return at once the id to collect it with."""
+    run = await start(apps.reports.export_orders, store=store)
+    return run.id
+
+
+@app.fn.read
+async def get_export(export_id: str) -> str | None:
+    """The file of an export, or null while it still runs."""
+    run = task(apps.reports.export_orders, export_id)
+    state = await run.status()  # asks once; `await run.result()` waits for the end
+    return state.value["url"] if isinstance(state, Done) else None
+
+
+@app.fn.write
+async def stop_export(export_id: str) -> None:
+    """Stop an export."""
+    await task(apps.reports.export_orders, export_id).cancel()
 ```
 
-Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone. A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what else became of it: `ToolCallError` when the function failed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
+The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone.
+
+A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what else became of it: `ToolCallError` when the function failed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
 
 ### Watching a read
 
-Every `app.fn.read` can be watched. `watch` gives its answer at once, and again each time the answer changes:
+Every `app.fn.read` can be watched. `watch` gives its answer at once, and again each time the answer changes. Here `orders` is a read of the app `shop` that returns a list, which arrives under `"result"` as in a plain call:
 
 ```python
+from holon.apps import apps
 from holon.client import watch
 
 async for orders in watch(apps.shop.orders, store="sf"):
-    render(orders)
+    print(orders["result"])
 ```
 
 It reads again when a function that writes has run in that app, and at least once a minute. For a change that no function of the app made, such as a payment provider's webhook, the app calls `await app.changed()`.
 
 ### Subscribing to events
 
-A read with `now` is an event source. It returns the rows after `since`, oldest first, and `now` returns the `id` of the newest one:
+A read with `now` is an event source. It returns the rows after `since`, oldest first, and `now` returns the `id` of the newest one, where a new subscriber starts:
 
 ```python
-from holon.app import Cursor
+# shop/server.py
+from typing_extensions import TypedDict
 
-@app.fn.read(now=lambda store: db.newest_order_id(store))
+from db import newest_order_id, orders_after  # shop's own database
+from holon.app import App, Cursor
+
+app = App()
+
+
+class Order(TypedDict):
+    id: int
+    item: str
+
+
+@app.fn.read(now=lambda store: newest_order_id(store))
 async def order_placed(store: str, since: Cursor | None = None) -> list[Order]:
     """Orders placed in a store, oldest first."""
-    return await db.orders_after(store, since, limit=100)
+    return await orders_after(store, since, limit=100)  # with an id above `since`
 ```
 
-Another app subscribes to the rows, from now or from the cursor it stored:
+Another app, `warehouse`, subscribes to the rows. Nobody else keeps its place, so it stores its own cursor and goes on from there after a restart:
 
 ```python
+# warehouse/reserve.py, which warehouse runs in the background from when it starts
+from db import load_cursor, reserve_stock, save_cursor  # warehouse's own database
+from holon.apps import apps
 from holon.client import subscribe
 
-placed = await subscribe(apps.as_app().shop.order_placed, store="sf", since=await saved.get())
-await saved.set(placed.cursor)
-async for event in placed:
-    await reserve_stock(event.data)
-    await saved.set(placed.cursor)
+
+async def reserve_new_orders() -> None:
+    cursor = await load_cursor("order_placed")  # None the first time
+    shop = apps.as_app().shop
+    placed = await subscribe(shop.order_placed, store="sf", since=cursor)
+    await save_cursor("order_placed", placed.cursor)
+    async for event in placed:
+        await reserve_stock(event.data)  # an order comes again if warehouse stops here
+        await save_cursor("order_placed", placed.cursor)  # the place after this order
 ```
 
-A subscription reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=...)` does the same by name.
+A subscription reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=cursor)` does the same by name.
 
 ## Acting on behalf of a user or the app
 

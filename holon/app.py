@@ -1029,7 +1029,7 @@ class App:
         Callers can subscribe to a read with ``now``, an event source. It returns one list of rows, oldest
         first, each with an ``id`` that is its position: those after ``since``, or the first ones without
         it. ``now`` takes the function's other arguments by the same names, and returns the ``id`` of the
-        newest row, or ``None`` when there are none::
+        newest row, or ``None`` when there are none. Here ``db`` is the app's own database::
 
             @app.fn.read(now=lambda store: db.newest_order_id(store))
             async def order_placed(store: str, since: Cursor | None = None) -> list[Order]:

@@ -152,6 +152,7 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
         ]:
             refused = await client.tools.call("load", arguments)
             assert refused.is_error, arguments
+            assert refused.content[0].text.startswith("Invalid arguments"), arguments
 
         for arguments in [
             {"table": entry(mimeType="application/octet-stream"), "more": {}},

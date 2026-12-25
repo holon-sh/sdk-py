@@ -4,6 +4,7 @@ import builtins
 import os
 import time
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -12,7 +13,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import (
@@ -294,16 +295,18 @@ async def _declare_elicitation(
     return ElicitResult(action="decline")
 
 
-async def _list_tools(client: Client, meta: RequestParamsMeta | None) -> list[Tool]:
-    tools: list[Tool] = []
+async def _listing(
+    client: Client, meta: RequestParamsMeta | None
+) -> AsyncGenerator[Tool]:
     cursor: str | None = None
     seen: set[str] = set()
     for _ in range(1000):
         params = PaginatedRequestParams(cursor=cursor, _meta=meta)
         page = await client.session.list_tools(params=params)
-        tools += page.tools
+        for tool in page.tools:
+            yield tool
         if page.next_cursor is None:
-            return tools
+            return
         if page.next_cursor in seen:
             raise RuntimeError(
                 f"tools/list pagination repeated cursor {page.next_cursor!r}"
@@ -311,6 +314,16 @@ async def _list_tools(client: Client, meta: RequestParamsMeta | None) -> list[To
         seen.add(page.next_cursor)
         cursor = page.next_cursor
     raise RuntimeError("tools/list pagination exceeded page limit")
+
+
+async def _find_tool(
+    client: Client, name: str, meta: RequestParamsMeta | None
+) -> Tool | None:
+    async with aclosing(_listing(client, meta)) as tools:
+        async for tool in tools:
+            if tool.name == name:
+                return tool
+    return None
 
 
 async def _send(
@@ -347,7 +360,7 @@ async def _send(
                 and not refreshed
             ):
                 refreshed = True
-                await _list_tools(client, options.meta)
+                await _find_tool(client, name, options.meta)
                 continue
             raise
         if not (elicit and answered < 10 and isinstance(result, InputRequiredResult)):
@@ -437,8 +450,7 @@ class _Peer:
                     ListToolsResult(tools=[tool]), complete=True
                 )
             if holds_file(sent):
-                known = [tool] if tool else await _list_tools(client, options.meta)
-                tool = next((each for each in known if each.name == name), None)
+                tool = tool or await _find_tool(client, name, options.meta)
                 if tool is None:
                     raise ValueError(f"Unknown tool {label}.")
                 sent = await transfers.prepare(
@@ -461,7 +473,7 @@ class _Peer:
 
     async def list_tools(self) -> list[Tool]:
         async with self._session([FILES]) as client:
-            tools = await _list_tools(client, self.options.meta)
+            tools = [tool async for tool in _listing(client, self.options.meta)]
         return tools
 
     async def task(

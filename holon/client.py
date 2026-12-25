@@ -89,7 +89,7 @@ from holon._tasks import (
     WorkingTask,
 )
 from holon.context import _check_call, _Effect, _request
-from holon.ext.files._client import FILES, Written, asked
+from holon.ext.files._client import FILES, Written
 
 __all__ = [
     "App",
@@ -325,7 +325,7 @@ async def _find_tool(
 
 async def _send(
     client: Client,
-    app: str,
+    label: str,
     name: str,
     written: Written,
     options: _Options,
@@ -336,11 +336,11 @@ async def _send(
     elicit = options.elicit
     answered = 0
     refreshed = False
-    arguments: dict[str, Any] | None = None
+    ready = False
     while True:
         try:
-            if arguments is None:
-                arguments = await written.inlined(client, app, name, options.meta)
+            if not ready:
+                arguments, ready = await written.inlined(client, label)
             result = await client.session.send_request(
                 CallToolRequest(
                     params=CallToolRequestParams(
@@ -362,10 +362,7 @@ async def _send(
                 refreshed = True
                 await _find_tool(client, name, options.meta)
                 continue
-            question = asked(error, responses) if arguments is None else None
-            if question is None:
-                raise
-            result = decode.validate_python(question)
+            raise
         if not (elicit and answered < 10 and isinstance(result, InputRequiredResult)):
             return result
         requests = result.input_requests or {}
@@ -451,7 +448,7 @@ class _Peer:
                 )
             result = await _send(
                 client,
-                self.name,
+                label,
                 name,
                 written,
                 options,

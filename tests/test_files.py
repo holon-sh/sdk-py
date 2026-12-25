@@ -478,10 +478,7 @@ def test_a_function_that_cannot_carry_its_files_is_refused(function, message):
 
 
 def peer(received, *, settings=None, approved=True, **shapes):
-    """The apps of a project that calls another server, whose one tool takes ``shapes``.
-
-    ``approved`` is None when the server asks for an approval once, and False when it always does.
-    """
+    """The apps of a project that calls another server, whose one tool takes ``shapes``."""
     save = {
         "name": "save",
         "inputSchema": {"type": "object", "properties": shapes},
@@ -489,18 +486,18 @@ def peer(received, *, settings=None, approved=True, **shapes):
 
     async def answer(ctx, call_next):
         nonlocal approved
-        if ctx.method == "tools/call":
-            received.append(ctx.params["arguments"])
-            return {"resultType": "complete", "content": []}
-        if ctx.method != "server/discover" or approved:
+        if ctx.method == "server/discover" and not approved:
+            raise MCPError(code=1002, message="Allow it?")
+        if ctx.method != "tools/call":
             return await call_next(ctx)
-        assert ctx.params["_meta"]["sh.holon/tool"] == "save"
-        approved = approved is None
+        received.append(ctx.params["arguments"])
+        if approved:
+            return {"resultType": "complete", "content": []}
+        approved = True
         url = "https://console.example/allow"
         params = {"mode": "url", "message": "Allow it?", "url": url}
         asked = {"allow": {"method": "elicitation/create", "params": params}}
-        question = {"resultType": "input_required", "inputRequests": asked}
-        raise MCPError(code=1002, message="Allow it?", data=question)
+        return {"resultType": "input_required", "inputRequests": asked}
 
     server = Server("reports")
     if settings is not None:
@@ -586,18 +583,15 @@ async def test_a_call_whose_file_cannot_be_sent_does_not_run():
 
 
 @asynchronous
-async def test_a_file_is_sent_after_the_approval_that_discovery_asks_for():
+async def test_a_file_is_sent_once_the_approval_its_discovery_needs_is_given():
     received, limits = [], {"maxInlineBytes": 9}
-    app, apps = peer(received, settings=limits, approved=None, table=marked())
+    app, apps = peer(received, settings=limits, approved=False, table=marked())
     async with app.router.lifespan_context(app):
         await apps.using(elicit=accept).reports.save(table=File(b"hi"))
-    assert [each["table"]["data"] for each in received] == ["aGk="]
+    assert ["data" in each["table"] for each in received] == [False, True]
 
     app, apps = peer(received, settings=limits, approved=False, table=marked())
     async with app.router.lifespan_context(app):
         with pytest.raises(ToolCallError, match="Allow it?.*console.example") as asked:
             await apps.reports.save(table=File(b"hi"))
-        assert isinstance(asked.value.result, InputRequiredResult)
-        with pytest.raises(MCPError, match="Allow it?"):
-            await apps.using(elicit=accept).reports.save(table=File(b"hi"))
-    assert len(received) == 1
+    assert isinstance(asked.value.result, InputRequiredResult)

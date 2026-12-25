@@ -20,7 +20,6 @@ from mcp.types import (
     DiscoverRequest,
     DiscoverResult,
     EmbeddedResource,
-    RequestParams,
 )
 from pydantic_core import PydanticSerializationError, to_json
 
@@ -50,55 +49,49 @@ class Written:
             f"Unable to serialize unknown type: {type(value)}"
         )
 
-    async def inlined(
-        self, client: Client, app: str, tool: str, meta: Mapping[str, Any] | None
-    ) -> dict[str, Any]:
-        """Return the arguments with the bytes of their files, once the server says it takes them."""
-        sent: dict[str, dict[str, Any]] = {}
+    async def inlined(self, client: Client, label: str) -> tuple[dict[str, Any], bool]:
+        """Return the arguments, and whether their files have their bytes.
+
+        The files go without them while Holon's gateway still wants an account connected or an app
+        allowed (codes 1001 and 1002), because it asks the person only in answer to a tool call.
+        """
+        ready = True
         if self._files:
-            # A gateway that reads the tool's name asks here for the approvals its call needs.
-            named = {"_meta": {**(meta or {}), "sh.holon/tool": tool}}
-            server = await client.session.send_request(
-                DiscoverRequest(params=RequestParams.model_validate(named)),
-                DiscoverResult,
-            )
-            settings = declared(server.capabilities)
-            if settings is None:
-                raise ToolError(
-                    f"{app}.{tool} did not run: the server does not accept file arguments"
+            try:
+                server = await client.session.send_request(
+                    DiscoverRequest(), DiscoverResult
                 )
-            most = settings.get("maxInlineBytes")
-            most = most if isinstance(most, int | float) else 0
-            if sum(file.size for file in self._files.values()) > most:
-                raise ToolError(
-                    f"{app}.{tool} did not run: its files are over {most} bytes, the most the app takes"
-                )
+            except MCPError as error:
+                if error.error.code not in (1001, 1002):
+                    raise
+                ready = False
+            else:
+                self._check(declared(server.capabilities), label)
+        sent: dict[str, dict[str, Any]] = {}
         for key, file in self._files.items():
-            raw = await file.read()
-            digest = b64url(hashlib.sha256(raw).digest())
-            sent[key] = {
-                **described(file, f"file-{len(sent) + 1}"),
-                "digest": {"algorithm": "sha-256", "value": digest},
-                **({"data": base64.b64encode(raw).decode()} if raw else {}),
-            }
-        arguments: dict[str, Any] = json.loads(
+            sent[key] = described(file, f"file-{len(sent) + 1}")
+            if ready:
+                raw = await file.read()
+                value = b64url(hashlib.sha256(raw).digest())
+                sent[key]["digest"] = {"algorithm": "sha-256", "value": value}
+                if raw:
+                    sent[key]["data"] = base64.b64encode(raw).decode()
+        arguments = json.loads(
             self._json, object_hook=lambda value: sent.get(str(value.get("id")), value)
         )
-        return arguments
+        return arguments, ready
 
-
-def asked(
-    error: Exception, answered: Mapping[str, object] | None
-) -> dict[str, Any] | None:
-    """Return what a server asks before it says which files it takes, such as an approval.
-
-    None for any other error, and once it was answered.
-    """
-    question = error.error.data if isinstance(error, MCPError) else None
-    if not isinstance(question, dict) or question.get("resultType") != "input_required":
-        return None
-    requests = question.get("inputRequests") or {}
-    return None if requests.keys() & (answered or {}).keys() else question
+    def _check(self, settings: Mapping[str, Any] | None, label: str) -> None:
+        if settings is None:
+            raise ToolError(
+                f"{label} did not run: the server does not accept file arguments"
+            )
+        most = settings.get("maxInlineBytes")
+        most = most if isinstance(most, int | float) else 0
+        if sum(file.size for file in self._files.values()) > most:
+            raise ToolError(
+                f"{label} did not run: its files are over {most} bytes, the most the app takes"
+            )
 
 
 def downloads(result: CallToolResult) -> list[File]:

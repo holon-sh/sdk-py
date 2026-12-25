@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import mimetypes
 import os
 import re
@@ -64,7 +65,7 @@ class File:
 
     def __deepcopy__(self, memo: dict[Any, Any]) -> File:
         # ``unread`` puts in the memo what stands for each file in its copy.
-        return memo[File](self) if File in memo else self
+        return memo[File](self) if File in memo else copy.copy(self)
 
     async def stream(self) -> AsyncIterator[bytes]:
         """Yield the file's bytes. Raises ``ToolError`` if there are not exactly ``size``."""
@@ -181,7 +182,9 @@ def file_ids(arguments: object) -> Counter[str]:
             nodes += node
         elif isinstance(node, dict):
             nodes += node.values()
-            found[str(node.get("id"))] += "mimeType" in node and "size" in node
+            # Without data, it only describes a file, unless the file is empty.
+            sent = "data" in node or node.get("size") == 0
+            found[str(node.get("id"))] += "mimeType" in node and sent
     return found
 
 

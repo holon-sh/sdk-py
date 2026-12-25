@@ -56,6 +56,7 @@ class Folder(BaseModel):
 
 class Note(BaseModel):
     text: str
+    about: dict[str, str | int] = {}
 
 
 def shop():
@@ -164,6 +165,10 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             {"table": without("data") | {"size": 0}, "more": {}},
             {"table": full, "more": two},
             {"table": entry(), "more": {"a": {"text": "Late."}}},
+            {
+                "table": entry(),
+                "more": {"a": {"text": "Late.", "about": without("data")}},
+            },
         ]:
             asked = await client.tools.call("load", arguments)
             assert isinstance(asked, InputRequiredResult), arguments

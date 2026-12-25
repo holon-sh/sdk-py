@@ -36,6 +36,7 @@ from holon.client import App as Dependency
 from holon.client import Link
 from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App, _asgi, load
+from holon.testing import connect
 
 PERSON = {"iss": "https://id.example", "sub": "ann", "client_id": "web"}
 PROFILE = {"email": "ann@example.com", "address": {"country": "US"}}
@@ -53,13 +54,13 @@ def tool(name, **properties):
     }
 
 
-async def call(url, name, headers, **answers):
+async def call(url, name, headers):
     binding = {
         "endpoint": url,
         "http_client": lambda: httpx2.AsyncClient(headers=headers),
     }
     peer = Dependency(Link(IDENTITY, {"peer": binding}), "peer")
-    return await peer.tools.call(name, **answers)
+    return await peer.tools.call(name)
 
 
 def inspector(seen):
@@ -280,10 +281,7 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
 
 
 @asynchronous
-async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_request_state(
-    monkeypatch,
-):
-    monkeypatch.setenv("HOLON_PLATFORM", "1")
+async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_request_state():
     authenticated = []
     server = MCPServer("vault")
 
@@ -298,9 +296,8 @@ async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_reque
         authenticated.append(ctx.request_context.request.user.is_authenticated)
         return "unlocked"
 
-    alpha, gamma = {CALLER: "production/alpha"}, {CALLER: "production/gamma"}
-    async with served(_asgi(App(server))) as origin:
-        asked = await call(origin + "/mcp", "unlock", alpha)
+    async with connect(server, caller=Caller("alpha", "production")) as alpha:
+        asked = await alpha.tools.call("unlock")
         [key] = asked.input_requests
         confirmed = {
             "request_state": asked.request_state,
@@ -308,10 +305,11 @@ async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_reque
                 key: ElicitResult(action="accept", content={"ok": True})
             },
         }
+        gamma = alpha.as_(None, caller=Caller("gamma", "production"))
         with pytest.raises(MCPError):
-            await call(origin + "/mcp", "unlock", gamma, **confirmed)
+            await gamma.tools.call("unlock", **confirmed)
         assert authenticated == []
-        await call(origin + "/mcp", "unlock", alpha, **confirmed)
+        await alpha.tools.call("unlock", **confirmed)
         assert authenticated == [False]
 
 

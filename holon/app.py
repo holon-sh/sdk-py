@@ -64,6 +64,7 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
 from functools import cached_property, partial
+from math import ceil
 from pathlib import Path
 from typing import (
     Annotated,
@@ -138,7 +139,8 @@ from holon.context import (
     get_context,
 )
 from holon.ext.files._file import File, marks_file
-from holon.ext.files._server import MAX_BODY, Files, received, returned, unread
+from holon.ext.files._server import Files, inline_bytes, received, returned, unread
+from holon.ext.files._wire import EXTENSION
 
 __all__ = [
     "App",
@@ -649,6 +651,7 @@ def _build(
     schema.pop("title")
     if marks_file(schema) and not _is_async(function):
         raise TypeError("write async def, because reading a File is awaited.")
+    inline_bytes(schema)
 
     output, returns, result = _output(name, hints["return"])
 
@@ -692,11 +695,19 @@ def _build(
 
 class _Server(MCPServer[Any]):
     page: Path | None = None
-    max_body = DEFAULT_MAX_REQUEST_BODY_SIZE
+
+    def _fitting(self, options: dict[str, Any]) -> dict[str, Any]:
+        key, usual = "max_request_body_size", DEFAULT_MAX_REQUEST_BODY_SIZE
+        if inline := self.extensions.get(EXTENSION, {}).get("maxInlineBytes"):
+            needed = usual + 4 * ceil(inline / 3)
+            options[key] = max(options.get(key, usual), needed)
+        return options
 
     def streamable_http_app(self, **options: Any) -> Starlette:
-        options.setdefault("max_request_body_size", self.max_body)
-        return super().streamable_http_app(**options)
+        return super().streamable_http_app(**self._fitting(options))
+
+    def sse_app(self, **options: Any) -> Starlette:
+        return super().sse_app(**self._fitting(options))
 
     async def call_tool(
         self,
@@ -866,11 +877,9 @@ class App:
             )
             extensions.append(apps)
         lifespan, tools = self._lifespan, list(self._tools.values())
-        max_body = DEFAULT_MAX_REQUEST_BODY_SIZE
         if any(t.output_schema is None or marks_file(t.parameters) for t in tools):
             extensions.append(files := Files(tools))
             middleware.append(files.list_tools)
-            max_body = MAX_BODY
         server = _Server(
             **self._options,
             tools=tools,
@@ -881,5 +890,5 @@ class App:
                 keys=[os.urandom(32)], bind_principal=_who
             ),
         )
-        server.page, server.max_body = page, max_body
+        server.page = page
         return server

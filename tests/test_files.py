@@ -7,10 +7,12 @@ from typing import Annotated
 
 import pytest
 from generated import generated
-from helpers import asgi_binding, asynchronous
+from helpers import asgi_binding, asynchronous, served
 from mcp import Client
 from mcp.client.extension import advertise
+from mcp.client.sse import sse_client
 from mcp.server.lowlevel import Server
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     BlobResourceContents,
@@ -18,22 +20,29 @@ from mcp.types import (
     EmbeddedResource,
     InputRequiredResult,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Discriminator, Field, Tag
 
 from holon.app import App, ToolError, ask
 from holon.client import App as Dependency
 from holon.ext.files import Accept, File, MaxSize, downloads
+from holon.serve import App as Served
+from holon.serve import _asgi
 from holon.testing import ToolCallError, accept, connect
 
 EXTENSION = "io.modelcontextprotocol/files"
-INLINE = 8 * 2**20
 
 Csv = Annotated[File, Accept("text/csv", ".csv"), MaxSize(16)]
+Scan = Annotated[File, MaxSize(2**19)]
 
 
 class Report(BaseModel):
     table: Csv
-    scans: list[File] = []
+    scans: Annotated[list[Scan], Field(max_length=2)] = []
+
+
+class Folder(BaseModel):
+    table: Csv
+    inside: "Folder | None" = None
 
 
 class Note(BaseModel):
@@ -59,7 +68,7 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
     app = shop()
 
     @app.fn.read
-    async def combine(report: Report, cover: File | None = None) -> File:
+    async def combine(report: Report, cover: Scan | None = None) -> File:
         """Combine a report's files."""
         parts = [report.table, *report.scans, *([cover] if cover else [])]
         read = b"|".join([await part.read() for part in parts])
@@ -113,10 +122,16 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
     app = shop()
 
     @app.fn(confirm=lambda ctx, table, more: ask(f"Import {table.name}?"))
-    async def load(table: Csv, more: dict[str, File] | dict[str, Note]) -> None:
+    async def load(
+        table: Csv,
+        more: Annotated[dict[str, Csv], Field(max_length=2)] | dict[str, Note],
+    ) -> None:
         """Import a table."""
 
-    half = b"x" * (INLINE // 2)
+    full = entry(b"x" * 16)
+    three = {each: {**full, "id": each} for each in "abc"}
+    two = {each: three[each] for each in "ab"}
+    assert app.server.extensions == {EXTENSION: {"maxInlineBytes": 3 * 16}}
     async with connect(app) as client:
         for arguments in [
             {"table": without("data"), "more": {}},
@@ -128,7 +143,7 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             {"table": entry(b"x" * 17), "more": {}},
             {"table": entry(name="q3.pdf", mimeType="application/pdf"), "more": {}},
             {"table": entry(), "more": {"a": entry()}},
-            {"table": entry(), "more": {"a": entry(half, "a"), "b": entry(half, "b")}},
+            {"table": full, "more": three},
         ]:
             refused = await client.call_tool("load", arguments)
             assert refused.is_error, arguments
@@ -137,7 +152,7 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             {"table": entry(mimeType="application/octet-stream"), "more": {}},
             {"table": entry(name="q3", mimeType="text/csv; charset=utf-8"), "more": {}},
             {"table": without("data") | {"size": 0}, "more": {}},
-            {"table": entry(), "more": {"a": entry(half, "a")}},
+            {"table": full, "more": two},
             {"table": entry(), "more": {"a": {"text": "Late."}}},
         ]:
             asked = await client.call_tool("load", arguments)
@@ -154,12 +169,12 @@ async def test_a_question_can_name_a_file_and_only_the_function_can_read_it():
         return ask(f"Import {await table.read()}?")
 
     @app.fn(confirm=lambda ctx, table: ask(f"Import {table.name}, {table.size} bytes?"))
-    async def load(table: File) -> str:
+    async def load(table: Csv) -> str:
         """Import a table."""
         return (await table.read()).decode()
 
     @app.fn(confirm=peek)
-    async def pry(table: File) -> str:
+    async def pry(table: Csv) -> str:
         """Import a table."""
         return (await table.read()).decode()
 
@@ -172,8 +187,8 @@ async def test_a_question_can_name_a_file_and_only_the_function_can_read_it():
 
 
 @asynchronous
-async def test_a_returned_file_is_embedded_up_to_its_limit():
-    app = shop()
+async def test_a_returned_file_is_embedded_whatever_its_size():
+    app, size = shop(), 9 * 2**20
 
     @app.fn.read
     async def export(size: int, name: str | None = None) -> File:
@@ -182,15 +197,12 @@ async def test_a_returned_file_is_embedded_up_to_its_limit():
 
     async with connect(app) as client:
         for name, uri in [("é 1/2.csv", "%C3%A9%201%2F2.csv"), (None, "file")]:
-            result = await client.call_tool("export", {"size": INLINE, "name": name})
+            result = await client.call_tool("export", {"size": size, "name": name})
             [text, embedded] = result.content
-            assert text.text == f"{name or 'file'} (text/csv, {INLINE} bytes)"
+            assert text.text == f"{name or 'file'} (text/csv, {size} bytes)"
             assert embedded.resource.uri == f"file:///{uri}"
             assert embedded.resource.mime_type == "text/csv"
             assert result.structured_content is None
-
-        with pytest.raises(ToolCallError, match=f"{INLINE + 1} bytes"):
-            await client.call(export, INLINE + 1)
 
 
 @asynchronous
@@ -224,18 +236,45 @@ def test_a_returned_file_that_is_not_base64_is_refused():
 
 
 @asynchronous
-async def test_the_most_inline_data_leaves_room_for_other_arguments():
+async def test_an_app_takes_the_most_file_bytes_one_call_can_carry_however_it_is_served():
     app = shop()
 
     @app.fn.read
-    async def measure(table: File, note: str) -> int:
-        """Measure a table and its note."""
-        return table.size + len(note)
+    async def measure(
+        reports: Annotated[list[Report], Field(max_length=2)],
+        covers: Scan | tuple[Scan, Scan],
+        note: str,
+    ) -> int:
+        """Measure some reports and their covers."""
+        files = [*covers, *(each for r in reports for each in (r.table, *r.scans))]
+        return sum(file.size for file in files) + len(note)
 
-    note = "x" * (4 * 2**20 - 2048)
-    async with connect(app) as client:
-        measured = await client.call(measure, File(b"x" * INLINE), note)
-    assert measured == INLINE + len(note)
+    @app.fn.write
+    async def load(table: Csv) -> None:
+        """Import a table."""
+
+    def scans(of):
+        return [entry(b"x" * 2**19, f"{of} {side}") for side in ("front", "back")]
+
+    most, note = 2 * (16 + 2 * 2**19) + 2 * 2**19, "x" * (4 * 2**20 - 4096)
+    arguments = {
+        "reports": [
+            {"table": entry(b"x" * 16, each), "scans": scans(each)} for each in "ab"
+        ],
+        "covers": scans("cover"),
+        "note": note,
+    }
+    usual = {"max_request_body_size": DEFAULT_MAX_REQUEST_BODY_SIZE}
+    for asgi, transport in [
+        (_asgi(Served(app.server)), "{}/mcp".format),
+        (app.server.streamable_http_app(**usual), "{}/mcp".format),
+        (app.server.sse_app(**usual), lambda origin: sse_client(f"{origin}/sse")),
+    ]:
+        async with served(asgi) as origin, Client(transport(origin)) as client:
+            offered = client.server_capabilities.extensions
+            measured = await client.call_tool("measure", arguments)
+        assert offered == {EXTENSION: {"maxInlineBytes": most}}
+        assert measured.structured_content == {"result": most + len(note)}
 
 
 @asynchronous
@@ -254,7 +293,7 @@ async def test_only_a_client_with_the_extension_is_shown_what_takes_a_file():
     async def listed(*extensions):
         async with Client(app.server, extensions=extensions) as client:
             offered = client.server_capabilities.extensions
-            assert offered == {EXTENSION: {"maxInlineBytes": INLINE}}
+            assert offered == {EXTENSION: {"maxInlineBytes": 16}}
             return {tool.name: tool for tool in (await client.list_tools()).tools}
 
     assert [*await listed()] == ["export"]
@@ -268,7 +307,13 @@ async def test_only_a_client_with_the_extension_is_shown_what_takes_a_file():
     }
 
 
-def blocking(table: File) -> str:
+LETTERS = Annotated[str, Field(pattern="^[a-z]+$")]
+EITHER = Annotated[
+    Annotated[Csv, Tag("one")] | Annotated[list[Csv], Tag("many")], Discriminator(str)
+]
+
+
+def blocking(table: Csv) -> str:
     """Import a table."""
 
 
@@ -276,8 +321,12 @@ def nested() -> list[File]:
     """Export tables."""
 
 
-async def misplaced(tables: Annotated[list[File], MaxSize(16)]) -> str:
-    """Import tables."""
+def taking(hint):
+    async def load(tables) -> str:
+        """Import tables."""
+
+    load.__annotations__["tables"] = hint
+    return load
 
 
 @pytest.mark.parametrize(
@@ -285,7 +334,11 @@ async def misplaced(tables: Annotated[list[File], MaxSize(16)]) -> str:
     [
         (blocking, "blocking: write async def"),
         (nested, "nested: a File is returned only by itself"),
-        (misplaced, "misplaced: MaxSize goes on File itself"),
+        (taking(Annotated[list[File], MaxSize(16)]), "MaxSize goes on File itself"),
+        (taking(Annotated[File, Accept(".csv")] | None), "largest size of a File"),
+        (taking(EITHER), "how many files a list or dict holds"),
+        (taking(dict[LETTERS, Csv]), "how many files a list or dict holds"),
+        (taking(Folder), "a type that holds itself"),
     ],
 )
 def test_a_function_that_cannot_carry_its_files_is_refused(function, message):

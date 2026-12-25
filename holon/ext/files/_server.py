@@ -4,7 +4,6 @@ import base64
 import copy
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextvars import ContextVar
-from math import ceil
 from typing import Annotated, Any
 from urllib.parse import quote
 
@@ -12,7 +11,6 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.extension import Extension
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools import Tool
-from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.types import (
     BlobResourceContents,
     CallToolRequestParams,
@@ -24,9 +22,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from holon.ext.files._file import File, marks_file
 from holon.ext.files._wire import EXTENSION, FileRules, declared, walk_files
-
-MAX_INLINE = 8 * 2**20
-MAX_BODY = DEFAULT_MAX_REQUEST_BODY_SIZE + 4 * ceil(MAX_INLINE / 3)
 
 _received: ContextVar[Mapping[str, File]] = ContextVar("holon_files_received")
 
@@ -65,11 +60,6 @@ async def returned(file: Any) -> CallToolResult:
         raise TypeError(f"returned {type(file).__name__}, not a File")
     name = file.name or "file"
     said = f"{name} ({file.mime_type}, {file.size} bytes)"
-    if file.size > MAX_INLINE:
-        raise ToolError(
-            f"The function ran, but its file is too large to return: {said}, "
-            f"and the most is {MAX_INLINE} bytes."
-        )
     resource = BlobResourceContents(
         uri=f"file:///{quote(name, safe='')}",
         mime_type=file.mime_type,
@@ -83,6 +73,47 @@ async def returned(file: Any) -> CallToolResult:
     )
 
 
+def inline_bytes(schema: Mapping[str, Any]) -> int:
+    defs, known = schema.get("$defs", {}), dict[str, int]()
+
+    def most(node: Any) -> int:
+        if not isinstance(node, dict):
+            return 0
+        if "x-mcp-file" in node:
+            size: int | None = node["x-mcp-file"].get("maxSize")
+            if size is None:
+                raise TypeError(
+                    "state the largest size of a File: Annotated[File, MaxSize(...)]."
+                )
+            return size
+        parts = [*node.get("properties", {}).values(), *node.get("prefixItems", ())]
+        unions = [*node.get("anyOf", ()), *node.get("oneOf", ())]
+        total = sum(map(most, parts)) + max(map(most, unions), default=0)
+        if name := node.get("$ref", "")[8:]:
+            if name not in known:
+                known[name] = 0
+                known[name] = most(defs[name])
+            total += known[name]
+        members = [node.get("items"), node.get("additionalProperties")]
+        members += node.get("patternProperties", {}).values()
+        if each := max(map(most, members)):
+            count = node.get("maxItems", node.get("maxProperties"))
+            if count is None:
+                raise TypeError(
+                    "state how many files a list or dict holds at most: "
+                    "Annotated[list[...], Field(max_length=...)]."
+                )
+            total += count * each
+        return total
+
+    total = most(schema)
+    if any(most(defs[name]) != size for name, size in known.items()):
+        raise TypeError(
+            "a type that holds itself can hold any number of files; take a list."
+        )
+    return total
+
+
 class Files(Extension):
     identifier = EXTENSION
 
@@ -90,7 +121,8 @@ class Files(Extension):
         self._tools = {tool.name: tool for tool in tools if marks_file(tool.parameters)}
 
     def settings(self) -> dict[str, Any]:
-        return {"maxInlineBytes": MAX_INLINE}
+        most = (inline_bytes(tool.parameters) for tool in self._tools.values())
+        return {"maxInlineBytes": max(most, default=0)}
 
     async def intercept_tool_call(
         self,
@@ -165,6 +197,4 @@ def _inspect(tool: Tool, arguments: Any) -> dict[str, File]:
                 f"File {label} needs its {file.size} bytes in data, as base64."
             )
         files[file.id] = File(raw, name=file.name, mime_type=file.mimeType)
-    if sum(file.size for file in files.values()) > MAX_INLINE:
-        raise ToolError(f"The files of one call are over {MAX_INLINE} bytes in total.")
     return files

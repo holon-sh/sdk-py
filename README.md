@@ -96,6 +96,75 @@ from holon.client import prepare
 call = prepare(apps.slack.post_message, channel=channel, text=text)
 ```
 
+### Starting long work
+
+A plain call is held until the function returns, and ends when its caller leaves. A function declared with `task=True` can also be started as a task, which goes on by itself:
+
+```python
+@app.fn.write(destructive=False, idempotent=True, task=True)
+async def export_orders(store: str) -> Export:
+    """Export a store's orders to a file."""
+    return await write_file(await db.all_orders(store))
+```
+
+```python
+from holon.client import Done, Working, start, task
+
+run = await start(apps.reports.export_orders, store="sf")
+await db.exports.insert(store="sf", task_id=run.id)
+report = await run.result()
+
+run = task(apps.reports.export_orders, row.task_id)  # later, from the stored id
+match await run.status():
+    case Done(value=report):
+        show(report["url"])
+    case Working(message=message):
+        show_progress(message)
+await run.cancel()
+```
+
+Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone. A task runs once and is never run again. `result` and `status` raise what else became of it: `ToolCallError` when the function failed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
+
+### Watching a read
+
+Every `app.fn.read` can be watched. `watch` gives its answer at once, and again each time the answer changes:
+
+```python
+from holon.client import watch
+
+async for orders in watch(apps.shop.orders, store="sf"):
+    render(orders)
+```
+
+It reads again when a function that writes has run in that app, and at least once a minute. For a change that no function of the app made, such as a payment provider's webhook, the app calls `await app.changed()`.
+
+### Subscribing to events
+
+A read with `now` is an event source. It returns the rows after `since`, oldest first, and `now` returns the `id` of the newest one:
+
+```python
+from holon.app import Cursor
+
+@app.fn.read(now=lambda store: db.newest_order_id(store))
+async def order_placed(store: str, since: Cursor | None = None) -> list[Order]:
+    """Orders placed in a store, oldest first."""
+    return await db.orders_after(store, since, limit=100)
+```
+
+Another app subscribes to the rows, from now or from the cursor it stored:
+
+```python
+from holon.client import subscribe
+
+placed = await subscribe(apps.as_app().shop.order_placed, store="sf", since=await saved.get())
+await saved.set(placed.cursor)
+async for event in placed:
+    await reserve_stock(event.data)
+    await saved.set(placed.cursor)
+```
+
+A subscription reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=...)` does the same by name.
+
 ## Acting on behalf of a user or the app
 
 Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, say so on the set of apps:

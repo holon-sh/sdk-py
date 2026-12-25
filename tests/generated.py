@@ -6,6 +6,7 @@ from types import ModuleType
 
 from holon._generated import RESERVED
 from holon.client import App, Apps
+from holon.testing import connect
 
 numbers = count()
 
@@ -28,6 +29,21 @@ def generate(name, tools):
         check=True,
     )
     return json.loads(answered.stdout)
+
+
+async def contract(app):
+    """The app's tools as the CLI writes them, with what ``app.fn`` says of each beside its annotations."""
+    async with connect(app) as client:
+        listed = await client.tools.list()
+    tools = []
+    for each in listed:
+        tool = each.model_dump(by_alias=True, exclude_none=True)
+        told = tool.pop("_meta")["sh.holon/fn"]
+        if told["effect"] == "read" or "task" in told:
+            marks = {key: told[key] for key in ("effect", "task", "now") if key in told}
+            tool["annotations"]["sh.holon/fn"] = marks
+        tools.append(tool)
+    return tools
 
 
 def generated(*tools):

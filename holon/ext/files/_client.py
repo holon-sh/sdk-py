@@ -19,6 +19,7 @@ from mcp.types import (
     DiscoverResult,
     EmbeddedResource,
 )
+from pydantic import BaseModel
 
 from holon.ext.files._file import File, described
 from holon.ext.files._wire import EXTENSION, FileRules, b64url, declared, walk_files
@@ -70,7 +71,8 @@ class Transfers:
         )
         if holds_file(replaced):
             raise ValueError(
-                f"{self.label}: a File was passed where the tool takes no file"
+                f"{self.label}: a File was passed in a model, or where the tool "
+                "takes no file"
             )
         for file, entry, alternatives in sent:
             fitting = [
@@ -109,6 +111,8 @@ class Transfers:
 
 
 def holds_file(value: Any) -> bool:
+    if isinstance(value, BaseModel):
+        value = dict(value)
     if isinstance(value, dict):
         value = list(value.values())
     return isinstance(value, File) or (

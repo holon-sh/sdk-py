@@ -4,6 +4,7 @@ import enum
 import functools
 import importlib
 import json
+import math
 import re
 import tempfile
 from collections import Counter, OrderedDict
@@ -306,11 +307,26 @@ async def test_arguments_are_what_the_schema_says_or_refused():
         custom_enum: dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
         custom_const: dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
         unicode_keys: Annotated[
-            dict[str, int],
+            dict[str, Any],
             WithJsonSchema(
                 {
                     "type": "object",
                     "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "config1": {
+                                    "const": {"patternProperties": {r"^\p{L}+$": 1}}
+                                }
+                            },
+                            "required": ["config1"],
+                        },
+                        {
+                            "type": "object",
+                            "patternProperties": {r"^\p{L}+$": {"type": "integer"}},
+                        },
+                    ],
                     "unevaluatedProperties": False,
                 }
             ),
@@ -324,10 +340,11 @@ async def test_arguments_are_what_the_schema_says_or_refused():
             str, Field(json_schema_extra={"format": "email", "minLength": 10})
         ] = "alice@example.com",
         kg: Annotated[float, Field(multiple_of=0.01)] = 4.35,
+        ratio: int | float = 1,  # noqa: PYI041
         label: Annotated[str, Field(pattern=r"^\p{L}+$")] = "André",
     ) -> str:
         """Order."""
-        received.append((n, item, wrap))
+        received.append((n, item, wrap, kg, ratio))
         return "ordered"
 
     sent = {
@@ -393,23 +410,34 @@ async def test_arguments_are_what_the_schema_says_or_refused():
                 "at": "2024-02-29T12:00:00.25+02:00",
                 "clock": "12:00:00.25+02:00",
                 "email": '"a b"@example.com',
-                "unicode_keys": {"É": 1},
+                "kg": -0.0,
+                "ratio": 1.0,
+                "unicode_keys": {
+                    "É": 1,
+                    "config1": {"patternProperties": {r"^\p{L}+$": 1}},
+                },
                 "label": "Zoë",
             },
             {"email": "user@[192.0.2.1]", "custom_enum": {"x": 1}},
-            {"email": "user@[IPv6:2001:db8::1]", "custom_const": {"only": 1}},
+            {
+                "email": "user@[IPv6:2001:db8::1]",
+                "custom_const": {"only": 1},
+                "unicode_keys": {"Å": 2},
+            },
         ]:
             assert not (await client.call_tool("order", {**sent, **right})).is_error
     with pytest.raises(ToolError, match="Invalid arguments"):
         await app.server.call_tool("order", {**sent, "kg": float("inf")})
     lamp = Item(name="lamp")
-    assert received == [
+    assert [(n, it, w) for n, it, w, _, _ in received] == [
         (10**18 + 100, lamp, "none"),
         (7, lamp, "none"),
         (7, lamp, "null"),
         (7, lamp, "none"),
         (7, lamp, "none"),
     ]
+    assert math.copysign(1.0, received[2][3]) == -1.0
+    assert type(received[2][4]) is float
 
 
 class Warehouse:

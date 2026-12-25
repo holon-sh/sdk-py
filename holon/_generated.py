@@ -9,7 +9,7 @@ import sys
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping
 from datetime import datetime, time
 from fractions import Fraction
-from functools import cache
+from functools import cache, lru_cache
 from types import coroutine
 from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar
 
@@ -96,7 +96,7 @@ _RE_DOMAIN_LABEL = re.compile(
 )
 
 
-@cache
+@lru_cache(maxsize=512)
 def _compile_pattern(pattern: str) -> Callable[[str], bool]:
     try:
         compiled = re.compile(pattern)
@@ -183,6 +183,8 @@ def find_additional_properties(
 
 
 class _DescendingValidator(Validator, Protocol):
+    _resolver: Any
+
     def descend(
         self,
         instance: Any,
@@ -190,6 +192,8 @@ class _DescendingValidator(Validator, Protocol):
         path: Any = None,
         schema_path: Any = None,
     ) -> Iterator[ValidationError]: ...
+
+    def evolve(self, **kwargs: Any) -> _DescendingValidator: ...
 
 
 def _pattern(
@@ -235,80 +239,80 @@ def _additional_properties(
         yield ValidationError(f"Additional properties are not allowed ({joined})")
 
 
-def _is_python_regex(pattern: str) -> bool:
-    try:
-        re.compile(pattern)
-    except re.error:
-        return False
-    return True
+_STOCK_UNEVALUATED = Draft202012Validator.VALIDATORS["unevaluatedProperties"]
 
 
-def _has_non_python_pattern_props(node: Any) -> bool:
-    if isinstance(node, list):
-        return any(_has_non_python_pattern_props(item) for item in node)
-    if not isinstance(node, Mapping):
-        return False
-    pp = node.get("patternProperties")
-    return (
-        isinstance(pp, Mapping) and any(not _is_python_regex(pat) for pat in pp)
-    ) or any(_has_non_python_pattern_props(value) for value in node.values())
-
-
-def _object_keys(value: Any) -> set[str]:
-    if isinstance(value, list):
-        return {k for item in value for k in _object_keys(item)}
-    if not isinstance(value, Mapping):
+def _evaluated_property_keys(
+    validator: _DescendingValidator, instance: Mapping[str, Any], schema: Any
+) -> set[str]:
+    if not isinstance(schema, Mapping):
         return set()
-    return {k for k in value if isinstance(k, str)} | {
-        k for v in value.values() for k in _object_keys(v)
-    }
+    evaluated: set[str] = set()
+    for ref_key in ("$ref", "$dynamicRef"):
+        if (ref := schema.get(ref_key)) is not None:
+            resolved = validator._resolver.lookup(ref)
+            evaluated |= _evaluated_property_keys(
+                validator.evolve(schema=resolved.contents, _resolver=resolved.resolver),
+                instance,
+                resolved.contents,
+            )
+    if isinstance(props := schema.get("properties"), Mapping):
+        evaluated |= props.keys() & instance.keys()
+    for key in ("additionalProperties", "unevaluatedProperties"):
+        if (sub := schema.get(key)) is not None:
+            evaluated |= {
+                k
+                for k, v in instance.items()
+                if next(validator.descend(v, sub), None) is None
+            }
+    if isinstance(pat_props := schema.get("patternProperties"), Mapping):
+        patterns = [_compile_pattern(p) for p in pat_props]
+        evaluated |= {k for k in instance if any(match(k) for match in patterns)}
+    if isinstance(dep := schema.get("dependentSchemas"), Mapping):
+        for k, sub in dep.items():
+            if k in instance:
+                evaluated |= _evaluated_property_keys(validator, instance, sub)
+    for key in ("allOf", "oneOf", "anyOf"):
+        for sub in schema.get(key, ()):
+            if next(validator.descend(instance, sub), None) is None:
+                evaluated |= _evaluated_property_keys(validator, instance, sub)
+    if (cond := schema.get("if")) is not None:
+        if validator.evolve(schema=cond).is_valid(instance):
+            evaluated |= _evaluated_property_keys(validator, instance, cond)
+            if (then_s := schema.get("then")) is not None:
+                evaluated |= _evaluated_property_keys(validator, instance, then_s)
+        elif (else_s := schema.get("else")) is not None:
+            evaluated |= _evaluated_property_keys(validator, instance, else_s)
+    return evaluated
 
 
-def _rewrite_pattern_props(node: Any, keys: set[str]) -> Any:
-    if isinstance(node, list):
-        return [_rewrite_pattern_props(item, keys) for item in node]
-    if not isinstance(node, Mapping):
-        return node
-    out = {k: _rewrite_pattern_props(v, keys) for k, v in node.items()}
-    if isinstance(pp := out.get("patternProperties"), Mapping):
-        rewritten: dict[str, Any] = {}
-        for i, (pat, sub) in enumerate(pp.items()):
-            if _is_python_regex(pat):
-                rewritten[pat] = sub
-            else:
-                matched = [re.escape(k) for k in keys if _compile_pattern(pat)(k)]
-                expr = rf"\A(?:{'|'.join(matched)})\Z" if matched else "(?!)"
-                rewritten[f"(?#{i}){expr}"] = sub
-        out["patternProperties"] = rewritten
-    return out
-
-
-def _unevaluated_with_unicode(
-    root: dict[str, Any], exact: type[Validator], formats: FormatChecker
-) -> Any:
-    stock = Draft202012Validator.VALIDATORS["unevaluatedProperties"]
-
-    def check(
-        validator: Validator,
-        unevaluated: Any,
-        instance: Any,
-        schema: Mapping[str, Any],
-    ) -> Iterator[ValidationError]:
-        try:
-            yield from stock(validator, unevaluated, instance, schema)
-        except re.error:
-            if not validator.is_type(instance, "object"):
-                return
-            keys = _object_keys(instance)
-            rewritten = _rewrite_pattern_props(schema, keys)
-            rebuilt = exact(
-                _rewrite_pattern_props(root, keys),
-                registry=Registry(),
-                format_checker=formats,
-            ).evolve(schema=rewritten)
-            yield from stock(rebuilt, unevaluated, instance, rewritten)
-
-    return check
+def _unevaluated_properties(
+    validator: _DescendingValidator,
+    unevaluated: Any,
+    instance: Any,
+    schema: Mapping[str, Any],
+) -> Iterator[ValidationError]:
+    try:
+        yield from _STOCK_UNEVALUATED(validator, unevaluated, instance, schema)
+    except re.error:
+        if not validator.is_type(instance, "object"):
+            return
+        evaluated = _evaluated_property_keys(validator, instance, schema)
+        bad = [
+            key
+            for key in instance
+            if key not in evaluated
+            and next(
+                validator.descend(
+                    instance[key], unevaluated, path=key, schema_path=key
+                ),
+                None,
+            )
+            is not None
+        ]
+        if bad:
+            joined = ", ".join(repr(each) for each in sorted(bad))
+            yield ValidationError(f"Unevaluated properties are not allowed ({joined})")
 
 
 def _multiple_of(
@@ -329,6 +333,7 @@ def _exact_validator(stock: type[Validator]) -> type[Validator]:
         Draft202012Validator.VALIDATORS["pattern"]: _pattern,
         Draft202012Validator.VALIDATORS["patternProperties"]: _pattern_properties,
         Draft202012Validator.VALIDATORS["additionalProperties"]: _additional_properties,
+        _STOCK_UNEVALUATED: _unevaluated_properties,
     }
     exact: type[Validator] = extend(
         stock,
@@ -352,20 +357,11 @@ def compile_schema(
     for error in meta_validator.iter_errors(schema):
         raise SchemaError.create_from(error)
     # A subschema's validator is looked up by $schema again, which would undo the extension.
-    cleaned = {key: value for key, value in schema.items() if key != "$schema"}
-    exact = _exact_validator(stock)
-    if "unevaluatedProperties" in exact.VALIDATORS and _has_non_python_pattern_props(
-        cleaned
-    ):
-        exact = extend(
-            exact,
-            {
-                "unevaluatedProperties": _unevaluated_with_unicode(
-                    cleaned, exact, formats
-                )
-            },
-        )
-    return exact(cleaned, registry=Registry(), format_checker=formats)
+    return _exact_validator(stock)(
+        {key: value for key, value in schema.items() if key != "$schema"},
+        registry=Registry(),
+        format_checker=formats,
+    )
 
 
 @cache

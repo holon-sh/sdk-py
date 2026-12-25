@@ -605,11 +605,12 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
+        check = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
+
         def read(given: dict[str, Any]) -> BaseModel:
             try:
-                wire = json.loads(
-                    json.dumps(given, allow_nan=False), parse_float=_number
-                )
+                sent = json.dumps(given, allow_nan=False)
+                wire = json.loads(sent, parse_float=_number)
             except (TypeError, ValueError) as exc:
                 raise ValidationError.from_exception_data(
                     self.arg_model.__name__,
@@ -622,9 +623,10 @@ class _Function(FuncMetadata):
                     _schema_errors(schema_error),
                     hide_input=True,
                 )
-            return self.arg_model.model_validate_json(
-                json.dumps(wire, allow_nan=False), strict=True, extra="forbid"
-            )
+            try:
+                return check(sent)
+            except ValidationError:
+                return check(json.dumps(wire, allow_nan=False))
 
         try:
             arguments = read(arguments_to_validate)

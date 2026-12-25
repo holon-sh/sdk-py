@@ -22,6 +22,7 @@ from mcp.types import (
     CallToolResult,
     EmbeddedResource,
     InputRequiredResult,
+    TextResourceContents,
 )
 from pydantic import BaseModel, Discriminator, Field, RootModel, Tag
 from pydantic.dataclasses import dataclass
@@ -267,6 +268,26 @@ async def test_a_received_file_has_no_folder_in_its_name(sent, name):
     assert downloads(CallToolResult(content=[embedded]))[0].name == name
 
 
+@asynchronous
+async def test_the_files_of_another_server_are_read_as_it_wrote_them():
+    held = [
+        BlobResourceContents(
+            uri="https://x.org/dl/q3%20a.csv?sig=a/b#c", blob="YSxi\n"
+        ),
+        TextResourceContents(
+            uri="note://hello.md", text="é", mime_type="text/markdown"
+        ),
+        TextResourceContents(uri="note://hello", text=""),
+    ]
+    parts = [EmbeddedResource(type="resource", resource=each) for each in held]
+    found = downloads(CallToolResult(content=parts))
+    assert [(each.name, each.mime_type, await each.read()) for each in found] == [
+        ("q3 a.csv", "text/csv", b"a,b"),
+        ("hello.md", "text/markdown", "é".encode()),
+        ("hello", "text/plain", b""),
+    ]
+
+
 def test_a_returned_file_that_is_not_base64_is_refused():
     blob = BlobResourceContents(uri="file:///q3.csv", blob="YSxi!")
     embedded = EmbeddedResource(type="resource", resource=blob)
@@ -473,11 +494,8 @@ def peer(received, *, settings=None, approved=True, **shapes):
         if approved:
             return {"resultType": "complete", "content": []}
         approved = True
-        params = {
-            "mode": "form",
-            "message": "Allow it?",
-            "requestedSchema": {"type": "object", "properties": {}},
-        }
+        url = "https://console.example/allow"
+        params = {"mode": "url", "message": "Allow it?", "url": url}
         asked = {"allow": {"method": "elicitation/create", "params": params}}
         return {"resultType": "input_required", "inputRequests": asked}
 
@@ -498,9 +516,6 @@ def marked(**rules):
     }
 
 
-SIGNED = {"allOf": [marked(), {"required": ["digest"]}]}
-
-
 class Scans(RootModel[list[File]]):
     def __iter__(self):
         return iter(self.root)
@@ -512,68 +527,53 @@ class Memo:
 
 
 @asynchronous
-async def test_a_file_is_sent_wherever_the_schema_of_another_server_takes_one():
+async def test_a_file_is_sent_wherever_the_arguments_hold_one():
     received = []
-    app, apps = peer(
-        received,
-        settings={"maxInlineBytes": 6},
-        signed=SIGNED,
-        text_or_signed_image={
-            "anyOf": [
-                marked(accept=["text/plain"]),
-                {**marked(accept=["image/*"]), "required": ["digest"]},
-            ]
-        },
-        pair={"type": "array", "prefixItems": [marked()]},
-        draft_7_pair={"type": "array", "items": [marked()]},
-        named={"type": "object", "additionalProperties": marked()},
-    )
-    text, image = File(b"hi", name="note.txt"), File(b"hi", name="photo.png")
+    app, apps = peer(received, settings={"maxInlineBytes": 6}, table=marked())
+    text = File(b"hi", name="note.txt")
     value = base64.urlsafe_b64encode(hashlib.sha256(b"hi").digest()).decode()
-    digest = {"algorithm": "sha-256", "value": value.rstrip("=")}
-    sent = {"id": "file-1", "size": 2, "data": "aGk="}
-    note = {**sent, "name": "note.txt", "mimeType": "text/plain"}
-    photo = {**sent, "name": "photo.png", "mimeType": "image/png"}
+    note = {
+        "id": "file-1",
+        "name": "note.txt",
+        "mimeType": "text/plain",
+        "size": 2,
+        "digest": {"algorithm": "sha-256", "value": value.rstrip("=")},
+        "data": "aGk=",
+    }
 
     async with app.router.lifespan_context(app):
         save, memo = apps.reports.save, Memo(Scans([text]))
-        for unsendable in ({"signed": memo}, {"pair": [prepare(save, signed=memo)]}):
-            with pytest.raises(ValueError, match="in a model or dataclass"):
-                await save(**unsendable)
-        await apps.reports.tasks.start(prepare(save, signed=text))
-        assert received == [{"signed": {**note, "digest": digest}}]
-
         for given, expected in [
-            ({"signed": text}, {"signed": {**note, "digest": digest}}),
-            ({"text_or_signed_image": text}, {"text_or_signed_image": note}),
+            (text, note),
+            ({"id": ["a"], "scan": text}, {"id": ["a"], "scan": note}),
+            ((each for each in [text]), [note]),
+            (memo, {"scans": [note]}),
             (
-                {"text_or_signed_image": image},
-                {"text_or_signed_image": {**photo, "digest": digest}},
+                prepare(save, table=memo),
+                {"app": "reports", "name": "save"}
+                | {"arguments": {"table": {"scans": [note]}}},
             ),
-            ({"pair": [text]}, {"pair": [note]}),
-            ({"draft_7_pair": [text]}, {"draft_7_pair": [note]}),
-            ({"named": {"a": text, "b": image}}, None),
-            ({"named": {"a": File(b"")}}, None),
         ]:
-            result = await apps.reports.tools.call("save", given)
-            assert not result.is_error
-            if expected is not None:
-                assert received[-1] == expected
+            await save(table=given)
+            assert received.pop() == {"table": expected}
 
-    assert received[-2]["named"]["b"]["id"] == "file-2"
-    assert "data" not in received[-1]["named"]["a"]
+        await apps.reports.tasks.start(prepare(save, table=text))
+        assert received.pop() == {"table": note}
+        await save(table=[text, File(b"")])
+        [sent] = received
+        assert [each["id"] for each in sent["table"]] == ["file-1", "file-2"]
+        assert "data" not in sent["table"][1]
 
 
 @asynchronous
 async def test_a_call_whose_file_cannot_be_sent_does_not_run():
-    for settings, rules, reason in [
-        (None, {}, "does not accept file arguments"),
-        ({"upload": {}}, {}, "over 0 bytes"),
-        ({"maxInlineBytes": 1}, {}, "over 1 bytes"),
-        ({"maxInlineBytes": 9}, {"maxSize": 1}, "larger than the tool accepts"),
+    for settings, reason in [
+        (None, "does not accept file arguments"),
+        ({"upload": {}}, "over 0 bytes"),
+        ({"maxInlineBytes": 1}, "over 1 bytes"),
     ]:
         received = []
-        app, apps = peer(received, settings=settings, table=marked(**rules))
+        app, apps = peer(received, settings=settings, table=marked())
         async with app.router.lifespan_context(app):
             with pytest.raises(
                 ToolError, match=f"reports.save did not run: .*{reason}"
@@ -584,10 +584,14 @@ async def test_a_call_whose_file_cannot_be_sent_does_not_run():
 
 @asynchronous
 async def test_a_file_is_sent_once_the_approval_its_discovery_needs_is_given():
-    received = []
-    app, apps = peer(
-        received, settings={"maxInlineBytes": 9}, approved=False, table=marked()
-    )
+    received, limits = [], {"maxInlineBytes": 9}
+    app, apps = peer(received, settings=limits, approved=False, table=marked())
     async with app.router.lifespan_context(app):
         await apps.using(elicit=accept).reports.save(table=File(b"hi"))
     assert ["data" in each["table"] for each in received] == [False, True]
+
+    app, apps = peer(received, settings=limits, approved=False, table=marked())
+    async with app.router.lifespan_context(app):
+        with pytest.raises(ToolCallError, match="Allow it?.*console.example") as asked:
+            await apps.reports.save(table=File(b"hi"))
+    assert isinstance(asked.value.result, InputRequiredResult)

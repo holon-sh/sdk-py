@@ -23,10 +23,11 @@ from mcp.types import (
     EmbeddedResource,
     InputRequiredResult,
 )
-from pydantic import BaseModel, Discriminator, Field, Tag
+from pydantic import BaseModel, Discriminator, Field, RootModel, Tag
+from pydantic.dataclasses import dataclass
 
 from holon.app import App, ToolError, ask
-from holon.client import Link
+from holon.client import Link, prepare
 from holon.ext.files import Accept, File, MaxSize, downloads
 from holon.serve import App as Served
 from holon.serve import _asgi
@@ -500,6 +501,16 @@ def marked(**rules):
 SIGNED = {"allOf": [marked(), {"required": ["digest"]}]}
 
 
+class Scans(RootModel[list[File]]):
+    def __iter__(self):
+        return iter(self.root)
+
+
+@dataclass(slots=True)
+class Memo:
+    scans: Scans
+
+
 @asynchronous
 async def test_a_file_is_sent_wherever_the_schema_of_another_server_takes_one():
     received = []
@@ -525,6 +536,13 @@ async def test_a_file_is_sent_wherever_the_schema_of_another_server_takes_one():
     photo = {**sent, "name": "photo.png", "mimeType": "image/png"}
 
     async with app.router.lifespan_context(app):
+        save, memo = apps.reports.save, Memo(Scans([text]))
+        for unsendable in ({"signed": memo}, {"pair": [prepare(save, signed=memo)]}):
+            with pytest.raises(ValueError, match="in a model or dataclass"):
+                await save(**unsendable)
+        await apps.reports.tasks.start(prepare(save, signed=text))
+        assert received == [{"signed": {**note, "digest": digest}}]
+
         for given, expected in [
             ({"signed": text}, {"signed": {**note, "digest": digest}}),
             ({"text_or_signed_image": text}, {"text_or_signed_image": note}),

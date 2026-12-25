@@ -72,8 +72,8 @@ class Transfers:
         )
         if holds_file(replaced):
             raise ValueError(
-                f"{self.label}: a File was passed in an object, or where the tool "
-                "takes no file"
+                f"{self.label}: a File was passed where the tool takes no file, or in "
+                "a model or dataclass instead of a dict"
             )
         for file, entry, alternatives in sent:
             fitting = [

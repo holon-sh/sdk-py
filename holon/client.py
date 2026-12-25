@@ -800,10 +800,7 @@ def prepare(
     *args: Arguments.args,
     **arguments: Arguments.kwargs,
 ) -> ToolCall[Output]:
-    """Return the call of ``tool``, a method of a client in ``holon.apps``, as data instead of running it.
-
-    Raises ``TypeError`` if an argument holds a ``File``, which only a direct call can send.
-    """
+    """Return the call of ``tool``, a method of a client in ``holon.apps``, as data instead of running it."""
     if isinstance(tool, Unread):
         return ToolCall()
     client: Any = getattr(tool, "__self__", None)
@@ -816,10 +813,4 @@ def prepare(
             "prepare(apps.<app>.<tool>, ...), for this app's own functions too."
         )
     name, sent = named(generated, method, *args, **arguments)
-    for argument, value in sent.items():
-        if holds_file(value):
-            raise TypeError(
-                f"{client._name}.{name}: {argument} holds a File, which a call as data "
-                "cannot carry. Call the tool directly."
-            )
     return ToolCall(app=client._name, name=name, arguments=sent)

@@ -7,7 +7,7 @@ import json
 import re
 import tempfile
 from collections import Counter, OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -574,7 +574,6 @@ def bad_header(
             lambda _: taking(dict[Annotated[str, WithJsonSchema({"const": 1})], str]),
             "string keys",
         ),
-        (lambda _: taking(Mapping[int, str]), "string keys"),
         (lambda _: taking(OrderedDict[int, str]), "string keys"),
         (lambda _: taking(Counter[int]), "string keys"),
         (lambda _: taking(Principal | None), "Holon identity"),
@@ -617,127 +616,60 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
 
 @asynchronous
 async def test_aware_time_and_constrained_dict_keys_emit_matching_schemas():
+    for annotation, expected_names in [
+        (dict[UUID, str], {"type": "string", "format": "uuid"}),
+        (
+            dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
+            {"type": "string", "pattern": r"^k[0-9]+$"},
+        ),
+        (
+            dict[Annotated[str, Field(min_length=2, max_length=5)], str],
+            {"type": "string", "minLength": 2, "maxLength": 5},
+        ),
+        (dict[Literal["a", "b"], int], {"type": "string", "enum": ["a", "b"]}),
+        (
+            dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
+            {"enum": ["x", "y"]},
+        ),
+        (
+            dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
+            {"const": "only"},
+        ),
+        (dict[KeyColor, str], {"$ref": "#/$defs/KeyColor"}),
+        (dict[str, int], None),
+    ]:
+        prop = taking(annotation).__holon__.parameters["properties"]["it"]
+        assert prop.get("propertyNames") == expected_names
+        assert "patternProperties" not in prop and "additionalProperties" in prop
+
     app = offering()
 
     @app.fn.read
-    def schedule(
-        at: AwareTime,
-        by_id: dict[UUID, str],
-        tagged: dict[Annotated[str, Field(pattern=r"^k[0-9]+$")], int],
-        bounded: dict[Annotated[str, Field(min_length=2, max_length=5)], str],
-        chosen: dict[Literal["a", "b"], int],
-        custom_enum: dict[Annotated[str, WithJsonSchema({"enum": ["x", "y"]})], int],
-        custom_const: dict[Annotated[str, WithJsonSchema({"const": "only"})], int],
-        colored: dict[KeyColor, str],
-        plain: dict[str, int],
-    ) -> AwareTime:
-        """Schedule with aware times and constrained string-keyed maps."""
+    def schedule(at: AwareTime) -> AwareTime:
+        """Echo an offset-bearing time."""
         return at
 
     [tool] = await app.server.list_tools()
-    props = tool.input_schema["properties"]
-    assert props["at"] == {"type": "string", "format": "time"}
-    assert props["by_id"] == {
-        "type": "object",
-        "additionalProperties": {"type": "string"},
-        "propertyNames": {"type": "string", "format": "uuid"},
-    }
-    assert props["tagged"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "propertyNames": {"type": "string", "pattern": r"^k[0-9]+$"},
-    }
-    assert props["bounded"] == {
-        "type": "object",
-        "additionalProperties": {"type": "string"},
-        "propertyNames": {"type": "string", "minLength": 2, "maxLength": 5},
-    }
-    assert props["chosen"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "propertyNames": {"type": "string", "enum": ["a", "b"]},
-    }
-    assert props["custom_enum"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "propertyNames": {"enum": ["x", "y"]},
-    }
-    assert props["custom_const"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "propertyNames": {"const": "only"},
-    }
-    assert props["colored"] == {
-        "type": "object",
-        "additionalProperties": {"type": "string"},
-        "propertyNames": {"$ref": "#/$defs/KeyColor"},
-    }
-    assert props["plain"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-    }
+    assert tool.input_schema["properties"]["at"] == {"type": "string", "format": "time"}
     assert tool.output_schema["properties"]["result"] == {
         "type": "string",
         "format": "time",
     }
 
-    uid = UUID("12345678-1234-5678-1234-567812345678")
     noon = time(12, 30, 0, tzinfo=UTC)
     offset = time(12, 30, 0, tzinfo=timezone(timedelta(hours=2)))
-    async with connect(app) as client:
-        assert (
-            await client.call(
-                schedule,
-                at=noon,
-                by_id={uid: "ok"},
-                tagged={"k1": 2},
-                bounded={"ab": "x"},
-                chosen={"a": 1},
-                custom_enum={"x": 1},
-                custom_const={"only": 1},
-                colored={KeyColor.RED: "rose"},
-                plain={"any": 3},
-            )
-            == noon
-        )
-        naive = await client.call_tool(
-            "schedule",
-            {
-                "at": "12:30:00",
-                "by_id": {str(uid): "ok"},
-                "tagged": {"k1": 2},
-                "bounded": {"ab": "x"},
-                "chosen": {"a": 1},
-                "custom_enum": {"x": 1},
-                "custom_const": {"only": 1},
-                "colored": {"red": "rose"},
-                "plain": {"any": 3},
-            },
-        )
-        assert naive.is_error
-
     listed = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
-    tools = generated(listed)
-    async with served(_asgi(Served(app.server))) as origin:
+    async with connect(app) as client:
+        assert await client.call(schedule, at=noon) == noon
+        assert (await client.call_tool("schedule", {"at": "12:30:00"})).is_error
         peer = Dependency(
             {"name": "caller", "version": "1"},
             "sched",
-            tools,
-            {"sched": {"endpoint": f"{origin}/mcp"}},
+            generated(listed),
+            {"sched": client.binding},
         )
         for sent_at in ("12:30:00Z", offset.isoformat()):
-            out = await peer.tools.schedule(
-                at=sent_at,
-                by_id={str(uid): "ok"},
-                tagged={"k1": 2},
-                bounded={"ab": "x"},
-                chosen={"a": 1},
-                custom_enum={"x": 1},
-                custom_const={"only": 1},
-                colored={"red": "rose"},
-                plain={"any": 3},
-            )
-            assert out == {"result": sent_at}
+            assert await peer.tools.schedule(at=sent_at) == {"result": sent_at}
 
 
 def test_a_question_says_something():

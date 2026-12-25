@@ -441,28 +441,21 @@ class _Schema(StrictJsonSchema):
         self, schema: JsonSchemaValue, seen: frozenset[str] = frozenset()
     ) -> bool:
         if isinstance(ref := schema.get("$ref"), str):
-            if ref in seen:
+            if ref in seen or JsonRef(ref) not in self.json_to_defs_refs:
                 return False
-            try:
-                resolved = self.get_schema_from_definitions(JsonRef(ref))
-            except KeyError:
-                return False
+            resolved = self.get_schema_from_definitions(JsonRef(ref))
             return resolved is not None and self._is_string_schema(
                 resolved, seen | {ref}
             )
         if schema.get("type") == "string" or isinstance(schema.get("const"), str):
             return True
-        if (
-            isinstance(enum := schema.get("enum"), list)
-            and enum
-            and all(isinstance(item, str) for item in enum)
-        ):
-            return True
+        if (enum := schema.get("enum")) and isinstance(enum, list):
+            return all(isinstance(item, str) for item in enum)
         if branches := schema.get("anyOf") or schema.get("oneOf"):
             return all(self._is_string_schema(branch, seen) for branch in branches)
-        if branches := schema.get("allOf"):
-            return any(self._is_string_schema(branch, seen) for branch in branches)
-        return False
+        return any(
+            self._is_string_schema(branch, seen) for branch in schema.get("allOf", ())
+        )
 
     def _dict_like_schema(self, schema: core_schema.CoreSchema) -> JsonSchemaValue:
         mapping: Mapping[str, Any] = schema
@@ -478,38 +471,25 @@ class _Schema(StrictJsonSchema):
         )
         keys.pop("title", None)
         values.pop("title", None)
-        if not keys and not values:
-            json_schema: JsonSchemaValue = {
-                "type": "object",
-                "additionalProperties": True,
-            }
-        else:
-            if not self._is_string_schema(keys):
-                raise TypeError(
-                    "dictionary keys must be strings; JSON objects only have string keys."
-                )
-            json_schema = {
-                "type": "object",
-                "additionalProperties": values or True,
-            }
-            if keys != {"type": "string"}:
-                json_schema["propertyNames"] = keys
+        if (keys or values) and not self._is_string_schema(keys):
+            raise TypeError(
+                "dictionary keys must be strings; JSON objects only have string keys."
+            )
+        json_schema: JsonSchemaValue = {
+            "type": "object",
+            "additionalProperties": values or True,
+        }
+        if keys and keys != {"type": "string"}:
+            json_schema["propertyNames"] = keys
         self.update_with_validations(
             json_schema, schema, self.ValidationsMapping.object
         )
         return json_schema
 
-    def dict_schema(self, schema: core_schema.DictSchema) -> JsonSchemaValue:
-        return self._dict_like_schema(schema)
-
-    def ordered_dict_schema(self, schema: Any) -> JsonSchemaValue:
-        return self._dict_like_schema(schema)
-
-    def counter_schema(self, schema: Any) -> JsonSchemaValue:
-        return self._dict_like_schema(schema)
-
-    def frozendict_schema(self, schema: Any) -> JsonSchemaValue:
-        return self._dict_like_schema(schema)
+    dict_schema = _dict_like_schema
+    ordered_dict_schema = _dict_like_schema
+    counter_schema = _dict_like_schema
+    frozendict_schema = _dict_like_schema
 
 
 class _Arguments(_Schema):

@@ -6,6 +6,7 @@ import math
 import re
 import sys
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator
+from datetime import time
 from fractions import Fraction
 from functools import cache
 from types import coroutine
@@ -71,24 +72,17 @@ def definition(listed: type[Generated], name: str) -> dict[str, Any] | None:
     return next((tool for tool in definitions(listed) if tool["name"] == name), None)
 
 
+# RFC 3339 section 5.6 full-time (time.fromisoformat allows missing seconds/offset and +00:60).
 _RE_TIME = re.compile(
-    r"^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$",
+    r"^\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$",
     re.ASCII,
 )
 
 
 def _is_time(value: object) -> bool:
-    if not isinstance(value, str):
-        return True
-    match = _RE_TIME.fullmatch(value)
-    if match is None:
-        return False
-    hour, minute, second, off_h, off_m = match.groups()
-    return (
-        int(hour) <= 23
-        and int(minute) <= 59
-        and int(second) <= 59
-        and (off_h is None or (int(off_h) <= 23 and int(off_m) <= 59))
+    return not isinstance(value, str) or (
+        _RE_TIME.fullmatch(value) is not None
+        and time.fromisoformat(value.upper()) is not None
     )
 
 
@@ -96,7 +90,7 @@ def _is_time(value: object) -> bool:
 def _format_checker(stock: type[Validator]) -> FormatChecker:
     checker = FormatChecker(stock.FORMAT_CHECKER.checkers)
     if stock is not Draft3Validator:
-        checker.checks("time")(_is_time)
+        checker.checks("time", raises=ValueError)(_is_time)
     return checker
 
 

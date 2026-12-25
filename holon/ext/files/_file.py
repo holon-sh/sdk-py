@@ -83,7 +83,7 @@ class File:
     async def read(self) -> bytes:
         """Return all of the file's bytes."""
         raw = b"".join([chunk async for chunk in self.stream()])
-        if isinstance(self._source, AsyncIterable):
+        if isinstance(self._source, AsyncIterator):
             # An iterator gives its bytes once, and a watch sends the file with each read.
             self._source = raw
         return raw

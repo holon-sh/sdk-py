@@ -121,18 +121,29 @@ async def test_a_watch_sends_the_same_arguments_each_time(monkeypatch):
         app.read.append((await file.read(), use, function, cls))
         return len(app.read)
 
-    async def chunks():
+    async def once():
         yield b"a"
         yield b"bc"
 
+    class Again:
+        def __aiter__(self):
+            return aiter(self.passes())
+
+        async def passes(self):
+            yield str(len(app.read)).encode()
+
     async with behind_holon(monkeypatch, names=app) as (apps, _):
         names = {"use": "u", "function": "f", "cls": "c"}
-        watching = watch(apps.names.matching, file=File(chunks(), size=3), **names)
-        assert await anext(watching) == {"result": 1}
-        await app.changed()
-        assert await anext(watching) == {"result": 2}
-        await watching.aclose()
-    assert app.read == [(b"abc", "u", "f", "c")] * 2
+        for source, size in ((once(), 3), (Again(), 1)):
+            file = File(source, size=size)
+            watching = watch(apps.names.matching, file=file, **names)
+            await anext(watching)
+            await app.changed()
+            await anext(watching)
+            await watching.aclose()
+    # What can be read again is read again.
+    sent = [b"abc", b"abc", b"2", b"3"]
+    assert app.read == [(each, "u", "f", "c") for each in sent]
 
 
 @asynchronous

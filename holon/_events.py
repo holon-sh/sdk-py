@@ -156,10 +156,13 @@ class _Stream:
             self.opened.set_exception(error)
 
     async def _relay(self, frames: Frames) -> None:
-        longest = self._timeout or 3 * _HEARTBEAT
+        longest, now = 3 * _HEARTBEAT, asyncio.get_running_loop().time
+        until = now() + (self._timeout or longest)
         while True:
+            if self._active:
+                until = now() + longest
             try:
-                async with asyncio.timeout(longest):
+                async with asyncio.timeout_at(until):
                     frame = await anext(frames, None)
             except TimeoutError:
                 raise RequestTimeoutError(

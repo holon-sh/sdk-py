@@ -127,6 +127,9 @@ def scripted(*streams):
         for method, fields in left.pop(0):
             if method == "hold":
                 await asyncio.sleep(60)
+            if method == "wait":
+                await asyncio.sleep(fields)
+                continue
             if method == "fail":
                 raise fields
             method = f"notifications/events/{method}"
@@ -184,7 +187,8 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
 
 @asynchronous
 async def test_a_subscription_that_cannot_begin_is_raised():
-    app, asked = scripted([HOLD])
+    late = ("error", {"error": {"code": -32603, "message": "Late"}})
+    app, asked = scripted([("wait", 0.15), late, ("wait", 0.15), active("a"), HOLD])
     async with served(app) as origin:
         bound = {"shop": {"endpoint": f"{origin}/mcp"}}
         apps = index(Link({"name": "c", "version": "1"}, bound), {"shop": []})

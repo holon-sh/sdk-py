@@ -290,6 +290,7 @@ def _prefers_markdown(accept: str) -> bool:
 
 
 def _page(directory: Path | None, scope: Scope) -> Response:
+    root: Path | None = None
     if directory is not None:
         try:
             root = directory.resolve()
@@ -305,23 +306,27 @@ def _page(directory: Path | None, scope: Scope) -> Response:
                     )
                 )
             ):
-                directory = web
+                root = web
         except OSError:
             pass
     path: str = scope["path"]
     raw = quote(path)
-    request = Headers(scope=scope)
-    accept = ", ".join(request.getlist("accept"))
-    if directory is None or scope["method"] not in ("GET", "HEAD"):
-        return _missing(directory, raw, accept)
-    found = _file(directory, path)
-    if found is None:
-        return _missing(directory, raw, accept)
+    accept = ", ".join(Headers(scope=scope).getlist("accept"))
+    if (
+        root is None
+        or scope["method"] not in ("GET", "HEAD")
+        or (found := _file(root, path)) is None
+    ):
+        return _missing(root, raw, accept)
     name, index = found
-    kind = _type(name)
+    kind = (
+        _MARKDOWN_TYPE
+        if name.suffix == ".md"
+        else mimetypes.guess_type(name)[0] or "application/octet-stream"
+    )
     headers = dict(_NOSNIFF)
     if kind == "text/html":
-        own = _file(directory, _twin(path, index))
+        own = _file(root, _twin(path, index))
         if own and not own[1]:
             headers["vary"] = "Accept"
             if _prefers_markdown(accept):
@@ -331,17 +336,10 @@ def _page(directory: Path | None, scope: Scope) -> Response:
     return FileResponse(name, media_type=kind, headers=headers)
 
 
-def _type(name: Path) -> str:
-    if name.suffix == ".md":
-        return _MARKDOWN_TYPE
-    return mimetypes.guess_type(name)[0] or "application/octet-stream"
-
-
-def _file(directory: Path, path: str) -> tuple[Path, bool] | None:
+def _file(root: Path, path: str) -> tuple[Path, bool] | None:
     if "/." in path or "\\" in path:
         return None
     try:
-        root = directory.resolve()
         name = (root / path.lstrip("/")).resolve()
         index = name.is_dir()
         if index:
@@ -357,11 +355,11 @@ def _twin(path: str, index: bool) -> str:
     return posixpath.join(path, _INDEX_MD) if index else f"{path}.md"
 
 
-def _missing(directory: Path | None, raw: str, accept: str) -> Response:
+def _missing(root: Path | None, raw: str, accept: str) -> Response:
     if not _prefers_markdown(accept):
         return Response(status_code=404, headers={"vary": "Accept"})
     up = "../" * (raw.count("/") - 1) or "./"
-    home = directory is not None and _file(directory, f"/{_INDEX_MD}") is not None
+    home = root is not None and _file(root, f"/{_INDEX_MD}") is not None
     target = up + _INDEX_MD
     following = f"\n\nThe home page is at [{target}]({target})." if home else ""
     body = f"# Not found\n\nThere is no page at this address.{following}\n"

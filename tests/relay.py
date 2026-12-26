@@ -5,36 +5,25 @@ from contextlib import suppress
 from itertools import count
 from typing import Any
 
-from mcp import Client
+from mcp import Client, types
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import (
-    INVALID_PARAMS,
-    LATEST_PROTOCOL_VERSION,
-    CallToolRequest,
-    CallToolRequestParams,
-    CallToolResult,
-    EmptyResult,
-    Notification,
-    Request,
-    Result,
-)
 
-from holon._tasks import TaskParams, TaskRequest
+from holon._tasks import TASK, TaskParams, TaskRequest
+from holon._watch import CHANGES
 
-TASK, RUN = "sh.holon/task", "sh.holon/run"
-CHANGES = "holon://changes"
+RUN, AT = "sh.holon/run", "2026-12-25T19:00:00Z"
 
 
-class Happened(Notification[dict[str, Any], str]):
+class Happened(types.Notification[dict[str, Any], str]):
     pass
 
 
-class Poll(Request[dict[str, Any], str]):
+class Poll(types.Request[dict[str, Any], str]):
     name_param = "name"
 
 
-class Polled(Result):
+class Polled(types.Result):
     events: list[dict[str, Any]]
     cursor: str
     has_more: bool
@@ -52,40 +41,42 @@ class Relay:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             _, app, rest = scope["path"].split("/", 2)
-            scope = {
-                **scope,
-                "path": f"/{rest}",
-                "raw_path": f"/{rest}".encode(),
-                "app_name": app,
-            }
+            path = f"/{rest}"
+            scope = {**scope, "path": path, "raw_path": path.encode(), "app_name": app}
         await self._app(scope, receive, send)
 
     def _client(self, app):
-        return Client(self.urls[app], mode=LATEST_PROTOCOL_VERSION)
+        return Client(self.urls[app], mode=types.LATEST_PROTOCOL_VERSION)
 
     async def _call(self, app, name, arguments, **marks):
-        params = CallToolRequestParams(name=name, arguments=arguments, _meta=marks)
+        params = types.CallToolRequestParams(
+            name=name, arguments=arguments, _meta=marks
+        )
         async with self._client(app) as client:
-            return await client.session.send_request(
-                CallToolRequest(params=params), CallToolResult
-            )
+            req = types.CallToolRequest(params=params)
+            return await client.session.send_request(req, types.CallToolResult)
 
     async def _relay(self, ctx, call_next):
-        app = ctx.request.scope["app_name"]
-        params = {key: value for key, value in ctx.params.items() if key != "_meta"}
+        app, params = ctx.request.scope["app_name"], ctx.params
         self.seen.append((ctx.method, app, dict(ctx.request.headers)))
         if ctx.method == "tools/call":
             return await self._start(app, params["name"], params.get("arguments"), ctx)
         if ctx.method == "tasks/get":
-            return self._state(self._held(params))
+            return self._state(params["taskId"])
         if ctx.method == "tasks/cancel":
-            await self._cancel(self._held(params), params["taskId"])
+            run = params["taskId"]
+            held = self._held(run)
+            held["cancelled"] = True
+            req = TaskRequest(method="tasks/cancel", params=TaskParams(task_id=run))
+            async with self._client(held["app"]) as client:
+                await client.session.send_request(req, types.EmptyResult)
             return {"resultType": "complete"}
+        if ctx.method == "events/list":
+            return {"resultType": "complete", "events": []}
         if ctx.method == "events/stream":
             try:
                 return await self._stream(app, params, ctx)
-            except ExceptionGroup as group:
-                error = group
+            except ExceptionGroup as error:
                 while isinstance(error, ExceptionGroup):
                     [error] = error.exceptions
                 raise error from None
@@ -93,11 +84,10 @@ class Relay:
 
     async def _start(self, app, name, arguments, ctx):
         async with self._client(app) as client:
-            listed = {tool.name: tool for tool in (await client.list_tools()).tools}
-        marked = listed[name].meta["sh.holon/fn"].get("task")
-        if not marked:
+            listed = {t.name: t for t in (await client.list_tools()).tools}
+        if not listed[name].meta["sh.holon/fn"].get("task"):
             assert ctx.meta[TASK]
-            raise MCPError(INVALID_PARAMS, "Not a task", {"reason": "not_a_task"})
+            raise MCPError(types.INVALID_PARAMS, "Not a task", {"reason": "not_a_task"})
         run = f"run-{next(self._ids)}"
         call = asyncio.create_task(self._call(app, name, arguments, **{RUN: run}))
         # An error or a question in this time is the answer to the start. A result is the task's, if it is an error too.
@@ -105,34 +95,27 @@ class Relay:
         if call.done():
             call.result()
         self.tasks[run] = {"app": app, "call": call, "cancelled": False}
-        return {**self._told(run, "working"), "resultType": "task"}
+        return self._told(run, "working", resultType="task")
 
     def _told(self, run, status, **more):
-        at = "2026-12-25T19:00:00Z"
-        told = {"taskId": run, "createdAt": at, "lastUpdatedAt": at, "ttlMs": None}
-        return {**told, "status": status, "pollIntervalMs": 20, **more}
+        meta = {"taskId": run, "status": status, "createdAt": AT, "lastUpdatedAt": AT}
+        rest = {"ttlMs": None, "pollIntervalMs": 20, "resultType": "complete"}
+        return {**meta, **rest, **more}
 
-    def _held(self, params):
-        if params["taskId"] not in self.tasks:
-            raise MCPError(INVALID_PARAMS, "Task not found")
-        return self.tasks[params["taskId"]] | {"run": params["taskId"]}
+    def _held(self, run):
+        if run not in self.tasks:
+            raise MCPError(types.INVALID_PARAMS, "Task not found")
+        return self.tasks[run]
 
-    def _state(self, held):
-        run, call = held["run"], held["call"]
-        if not call.done():
-            return self._told(run, "working", resultType="complete")
-        result = call.result()
+    def _state(self, run):
+        held = self._held(run)
+        if not held["call"].done():
+            return self._told(run, "working")
+        result = held["call"].result()
         if held["cancelled"] and result.is_error:
-            return self._told(run, "cancelled", resultType="complete")
-        whole = result.model_dump(by_alias=True, exclude_none=True)
-        return self._told(run, "completed", resultType="complete", result=whole)
-
-    async def _cancel(self, held, run):
-        self.tasks[run]["cancelled"] = True
-        async with self._client(held["app"]) as client:
-            params = TaskParams(task_id=run)
-            request = TaskRequest(method="tasks/cancel", params=params)
-            await client.session.send_request(request, EmptyResult)
+            return self._told(run, "cancelled")
+        dumped = result.model_dump(by_alias=True, exclude_none=True)
+        return self._told(run, "completed", result=dumped)
 
     async def _stream(self, app, params, ctx):
         async def tell(method, **fields):

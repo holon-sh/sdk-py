@@ -65,7 +65,6 @@ class Written:
         self._json = to_json(
             arguments,
             by_alias=True,
-            exclude_none=True,
             context=self._files,
             fallback=partial(note_file, self._files),
         )

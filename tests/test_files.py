@@ -549,6 +549,10 @@ class Memo:
     scans: Scans
 
 
+class Opt(BaseModel):
+    opt: str | None = "default"
+
+
 @asynchronous
 async def test_a_file_is_sent_wherever_the_arguments_hold_one():
     received = []
@@ -576,6 +580,7 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
             ({"id": ["a"], "scan": text}, {"id": ["a"], "scan": note}),
             ((each for each in [text]), [note]),
             (memo, {"scans": [note]}),
+            (Opt(opt=None), {"opt": None}),
             (
                 prepare(save, table=memo),
                 {"app": "reports", "name": "save"}

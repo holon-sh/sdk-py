@@ -12,6 +12,7 @@ import posixpath
 import re
 import socket
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Annotated, Any
@@ -52,9 +53,7 @@ _DRAIN = 50
 """Seconds that calls in flight get to finish once the server is told to stop. Holon kills it after 60, and
 waits 5 of them before it says so."""
 _MALFORMED = PlainTextResponse(
-    "Malformed Holon context\n",
-    status_code=400,
-    headers=_NOSNIFF,
+    "Malformed Holon context\n", status_code=400, headers=_NOSNIFF
 )
 
 
@@ -94,8 +93,9 @@ def load(entry: str) -> App:
         server = getattr(getattr(module, "app", None), "server", None)
     if not isinstance(server, MCPServer):
         raise TypeError(f"{entry} must define server, an MCPServer, or app, an App")
-    page = getattr(server, "page", None)
-    frontend = os.fspath(getattr(module, "frontend", page) or "")
+    frontend = os.fspath(
+        getattr(module, "frontend", getattr(server, "page", None)) or ""
+    )
     return App(server, Path(frontend).absolute() if frontend else None)
 
 
@@ -109,8 +109,10 @@ async def serve(app: App) -> None:
     On SIGTERM it takes no new calls and finishes those in flight, for up to 50 seconds.
     """
     provider: TracerProvider | None = None
-    disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
-    if os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT") and not disabled:
+    if (
+        os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+        and os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() != "true"
+    ):
         provider = TracerProvider()
         provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
         trace.set_tracer_provider(provider)
@@ -140,27 +142,73 @@ async def serve(app: App) -> None:
     await Server(config).serve()
 
 
+async def _handle_mcp(
+    mcp: ASGIApp,
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    headers: list[tuple[bytes, bytes]],
+    platform: bool,
+) -> None:
+    try:
+        token, admitted, expires_at = _admit(headers) if platform else ("", None, None)
+    except ValueError:
+        await _MALFORMED(scope, receive, send)
+        return
+    user = AuthenticatedUser(admitted) if admitted is not None else None
+    authenticated = user is not None and bool(user.access_token.subject)
+    scope["user"], scope["auth"] = (
+        (user, AuthCredentials(user.scopes))
+        if authenticated and user is not None
+        else (UnauthenticatedUser(), AuthCredentials())
+    )
+    request = _Request(token, authenticated=authenticated, expires_at=expires_at)
+    answered = hung_up = False
+
+    async def listen() -> Message:
+        nonlocal hung_up
+        message = await receive()
+        hung_up |= message["type"] == "http.disconnect" and not answered
+        return message
+
+    async def answer(message: Message) -> None:
+        nonlocal answered
+        answered |= message["type"] == "http.response.body" and not message.get(
+            "more_body", False
+        )
+        await send(message)
+
+    current, auth_token = _request.set(request), auth_context_var.set(user)
+    active = tracing.attach(propagate.extract(Headers(scope=scope)))
+    try:
+        await mcp(scope, listen, answer)
+    finally:
+        request.end(hung_up=hung_up)
+        tracing.detach(active)
+        auth_context_var.reset(auth_token)
+        _request.reset(current)
+
+
 def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
-    server = app.server
-    served = server.streamable_http_app(
+    served = app.server.streamable_http_app(
         stateless_http=True,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=False
         ),
     )
-    mcp = server.session_manager.handle_request
-    if platform is None:
-        platform = os.environ.get("HOLON_PLATFORM") == "1"
+    mcp = app.server.session_manager.handle_request
+    on_platform = (
+        os.environ.get("HOLON_PLATFORM") == "1" if platform is None else platform
+    )
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
-            if platform:
-                _holon_context._serving_on_platform += 1
+            delta = int(on_platform)
+            _holon_context._serving_on_platform += delta
             try:
                 await served(scope, receive, send)
             finally:
-                if platform:
-                    _holon_context._serving_on_platform -= 1
+                _holon_context._serving_on_platform -= delta
             return
         headers = scope["headers"]
         scope["headers"] = [
@@ -171,47 +219,7 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
         if not _MCP.fullmatch(scope.get("raw_path") or scope["path"].encode()):
             await _page(app.frontend, scope)(scope, receive, send)
             return
-        try:
-            token, admitted, expires_at = (
-                _admit(headers) if platform else ("", None, None)
-            )
-        except ValueError:
-            await _MALFORMED(scope, receive, send)
-            return
-        user = AuthenticatedUser(admitted) if admitted is not None else None
-        if user is not None and user.access_token.subject:
-            scope["user"], scope["auth"] = user, AuthCredentials(user.scopes)
-        else:
-            scope["user"], scope["auth"] = UnauthenticatedUser(), AuthCredentials()
-        request = _Request(
-            token,
-            authenticated=scope["user"].is_authenticated,
-            expires_at=expires_at,
-        )
-        answered = hung_up = False
-
-        async def listen() -> Message:
-            nonlocal hung_up
-            message = await receive()
-            hung_up |= message["type"] == "http.disconnect" and not answered
-            return message
-
-        async def answer(message: Message) -> None:
-            nonlocal answered
-            if message["type"] == "http.response.body":
-                answered |= not message.get("more_body", False)
-            await send(message)
-
-        current = _request.set(request)
-        auth_token = auth_context_var.set(user)
-        active = tracing.attach(propagate.extract(Headers(scope=scope)))
-        try:
-            await mcp(scope, listen, answer)
-        finally:
-            request.end(hung_up=hung_up)
-            tracing.detach(active)
-            auth_context_var.reset(auth_token)
-            _request.reset(current)
+        await _handle_mcp(mcp, scope, receive, send, headers, on_platform)
 
     return dispatch
 
@@ -230,6 +238,13 @@ class _Claims(BaseModel, strict=True):
     exp: float | None = None
 
 
+def _only_header(headers: list[tuple[bytes, bytes]], name: bytes) -> str | None:
+    values = [value for key, value in headers if key == name]
+    if len(values) > 1:
+        raise ValueError("repeated header")
+    return values[0].decode("latin-1") if values else None
+
+
 def _admit(
     headers: list[tuple[bytes, bytes]],
 ) -> tuple[str, AccessToken | None, float | None]:
@@ -238,39 +253,30 @@ def _admit(
     Raises:
         ValueError: The waypoint's headers are malformed.
     """
-    contexts = [value for name, value in headers if name == b"x-holon-context"]
-    callers = [value for name, value in headers if name == b"x-holon-caller"]
-    if len(contexts) > 1 or len(callers) > 1:
-        raise ValueError("repeated header")
-    token, claims, extra = "", _Claims(), dict[str, Any]()
-    if contexts:
-        token = contexts[0].decode("latin-1")
-        if (form := _CONTEXT.fullmatch(token)) is None:
+    token, claims, extra, client_id = "", _Claims(), dict[str, Any](), ""
+    if (raw_ctx := _only_header(headers, b"x-holon-context")) is not None:
+        if (form := _CONTEXT.fullmatch(token := raw_ctx)) is None:
             raise ValueError("malformed context")
         payload = form[1] + "=" * (-len(form[1]) % 4)
         claims = _Claims.model_validate_json(base64.urlsafe_b64decode(payload))
-    client_id = ""
-    if callers:
-        raw = callers[0].decode("latin-1")
-        session, sep, app = raw.partition("/")
+    if (raw_caller := _only_header(headers, b"x-holon-caller")) is not None:
+        session, sep, app = raw_caller.partition("/")
         if not sep or not _valid_app_name(app) or not _valid_session_name(session):
             raise ValueError("malformed caller")
-        client_id = raw
-        extra["caller"] = {"app": app, "session": session}
+        client_id, extra["caller"] = raw_caller, {"app": app, "session": session}
     if (principal := claims.principal) is not None:
         client_id = principal.client_id or ""
         extra |= {"iss": principal.iss, "sub": principal.sub}
-        if principal.claims is not None:
-            extra["claims"] = principal.claims
-        if principal.act is not None:
-            extra["act"] = principal.act
+        for field in ("claims", "act"):
+            if (value := getattr(principal, field)) is not None:
+                extra[field] = value
     if not extra:
         return token, None, claims.exp
     scope = (principal.scope if principal else None) or ""
     admitted = AccessToken(
         token="",
         client_id=client_id,
-        scopes=[each for each in scope.split(" ") if each],
+        scopes=list(filter(None, scope.split(" "))),
         subject=principal.sub if principal else None,
         claims=extra,
     )
@@ -292,67 +298,59 @@ def _prefers_markdown(accept: str) -> bool:
     )
 
 
-def _page(directory: Path | None, scope: Scope) -> Response:
-    if directory is not None:
-        try:
-            root = directory.resolve()
-            web = (root / "web").resolve()
-            if (
-                web.is_relative_to(root)
-                and web.is_dir()
-                and (
-                    (root / "mcp" / "index.html").is_file()
-                    or (
-                        not (root / "index.html").is_file()
-                        and (web / "index.html").is_file()
-                    )
-                )
-            ):
-                directory = web
-        except OSError:
-            pass
-    path: str = scope["path"]
-    raw = quote(path)
-    request = Headers(scope=scope)
-    accept = ", ".join(request.getlist("accept"))
-    if directory is None or scope["method"] not in ("GET", "HEAD"):
-        return _missing(directory, raw, accept)
-    found = _file(directory, path)
-    if found is None:
-        return _missing(directory, raw, accept)
-    name, index = found
-    kind = _type(name)
-    headers = dict(_NOSNIFF)
-    if kind == "text/html":
-        own = _file(directory, _twin(path, index))
-        if own and not own[1]:
-            headers["vary"] = "Accept"
-            if _prefers_markdown(accept):
-                return FileResponse(own[0], media_type=_MARKDOWN_TYPE, headers=headers)
-            reference = "./" + _twin(raw.rsplit("/", 1)[-1], index)
-            headers["link"] = f'<{reference}>; rel="alternate"; type="{_MARKDOWN_TYPE}"'
-    return FileResponse(name, media_type=kind, headers=headers)
-
-
-def _type(name: Path) -> str:
-    if name.suffix == ".md":
-        return _MARKDOWN_TYPE
-    return mimetypes.guess_type(name)[0] or "application/octet-stream"
-
-
-def _file(directory: Path, path: str) -> tuple[Path, bool] | None:
-    if "/." in path or "\\" in path:
+def _root(directory: Path | None) -> Path | None:
+    if directory is None:
         return None
     try:
         root = directory.resolve()
+    except OSError:
+        return None
+    with suppress(OSError):
+        web = (root / "web").resolve()
+        split = (root / "mcp" / "index.html").is_file() or (
+            not (root / "index.html").is_file() and (web / "index.html").is_file()
+        )
+        if web.is_relative_to(root) and web.is_dir() and split:
+            return web
+    return root
+
+
+def _page(directory: Path | None, scope: Scope) -> Response:
+    root, path = _root(directory), scope["path"]
+    raw, accept = quote(path), ", ".join(Headers(scope=scope).getlist("accept"))
+    if (
+        root is None
+        or scope["method"] not in ("GET", "HEAD")
+        or not (found := _file(root, path))
+    ):
+        return _missing(root, raw, accept)
+    name, index = found
+    kind = (
+        _MARKDOWN_TYPE
+        if name.suffix == ".md"
+        else (mimetypes.guess_type(name)[0] or "application/octet-stream")
+    )
+    headers = dict(_NOSNIFF)
+    if kind == "text/html" and (own := _file(root, _twin(path, index))) and not own[1]:
+        headers["vary"] = "Accept"
+        if _prefers_markdown(accept):
+            return FileResponse(own[0], media_type=_MARKDOWN_TYPE, headers=headers)
+        headers["link"] = (
+            f'<./{_twin(raw.rsplit("/", 1)[-1], index)}>; rel="alternate"; type="{_MARKDOWN_TYPE}"'
+        )
+    return FileResponse(name, media_type=kind, headers=headers)
+
+
+def _file(root: Path, path: str) -> tuple[Path, bool] | None:
+    if "/." in path or "\\" in path:
+        return None
+    with suppress(OSError, ValueError):
         name = (root / path.lstrip("/")).resolve()
         index = name.is_dir()
         if index:
             name = (name / "index.html").resolve()
         if name.is_relative_to(root) and name.is_file():
             return name, index
-    except (OSError, ValueError):
-        pass
     return None
 
 
@@ -360,12 +358,11 @@ def _twin(path: str, index: bool) -> str:
     return posixpath.join(path, _INDEX_MD) if index else f"{path}.md"
 
 
-def _missing(directory: Path | None, raw: str, accept: str) -> Response:
+def _missing(root: Path | None, raw: str, accept: str) -> Response:
     if not _prefers_markdown(accept):
         return Response(status_code=404, headers={"vary": "Accept"})
-    up = "../" * (raw.count("/") - 1) or "./"
-    home = directory is not None and _file(directory, f"/{_INDEX_MD}") is not None
-    target = up + _INDEX_MD
+    target = ("../" * (raw.count("/") - 1) or "./") + _INDEX_MD
+    home = root is not None and _file(root, f"/{_INDEX_MD}") is not None
     following = f"\n\nThe home page is at [{target}]({target})." if home else ""
     body = f"# Not found\n\nThere is no page at this address.{following}\n"
     return Response(

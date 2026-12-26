@@ -742,9 +742,8 @@ def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _St
     The app does that work and keeps its state itself. ``get`` takes the ``Context`` and an id, and returns
     how that work is, or ``None`` when this caller has no such task. ``cancel`` takes the same, and stops
     the work. What callers get of the function is the value of the completed task, whose type the return
-    type of ``get`` names, as in ``Working | Completed[Export] | Failed | None``.
-
-    ``get`` runs as a read function, and ``cancel`` as what the function is declared as.
+    type of ``get`` names, as in ``Working | Completed[Export] | Failed | None``. ``get`` runs as a read
+    function, and ``cancel`` as one that may destroy something.
     """
     hint = typing.get_type_hints(get, include_extras=True).get("return")
     values = [
@@ -1088,8 +1087,8 @@ class _Tasks(Extension):
         with self._about(ctx, params.task_id) as (name, declared, _, task_id):
             name, cancel = f"{name}'s cancel", declared.cancel
             if cancel is not None:
-                with _telling(declared.effect, self._changed):
-                    await _asked(name, declared.effect, cancel, get_context(), task_id)
+                with _telling("destructive", self._changed):
+                    await _asked(name, "destructive", cancel, get_context(), task_id)
         return {}
 
 

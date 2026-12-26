@@ -60,10 +60,12 @@ def reports():
             raise ToolError(f"{ctx.principal.subject} may not see it.")
         return app.jobs.get(id)
 
-    def cancel_export(ctx: Context, id: str) -> None:
+    @app.fn.write
+    def drop(ctx: Context, id: str) -> None:
+        """Drop an export."""
         app.jobs[id] = Cancelled()
 
-    export_task = task(get=export_state, cancel=cancel_export)
+    export_task = task(get=export_state, cancel=drop)
 
     @export_task
     @app.fn.write(destructive=False)
@@ -130,13 +132,12 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
             with pytest.raises(TaskCancelled, match="reports.export_orders"):
                 await ask()
 
-        # A read can start work too. Its cancel changes nothing that a watch could see.
+        # A read can start work too.
         run = await start(apps.reports.audit, store="ny")
         assert await run.status() == Working(None)
         await run.cancel()
         with pytest.raises(TaskCancelled):
             await run.result()
-        assert heard == ["changed"]
         with pytest.raises(TypeError, match="app.fn.read alone"):
             watch(apps.reports.audit, store="ny")
     # Tasks go to the app itself.
@@ -199,7 +200,7 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
                 required = {"requiredCapabilities": {"extensions": {TASKS: {}}}}
                 assert no.value.error.data == required
         assert app.jobs == {}
-        exporting, auditing, *_ = await ada.tools.list()
+        _, exporting, auditing, *_ = await ada.tools.list()
         for listed, effect in ((exporting, "write"), (auditing, "read")):
             told = {"effect": effect, "output": "object", "confirm": False}
             assert listed.meta["sh.holon/fn"] == {**told, "task": True}

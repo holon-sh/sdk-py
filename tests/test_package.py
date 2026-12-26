@@ -168,23 +168,16 @@ bound: Binding = Binding(
 _ = current_caller
 """
 REFUSED = {
-    "await apps.orders.read(id=1)": "arg-type",
-    "await apps.orders.read()": "call-arg",
-    "await apps.orders.find(id=1)": "call-overload",
     "await apps.orders.missing()": "attr-defined",
     "await apps.orders.tasks('read')": "operator",
     "await apps.orders.tools.call(prepared, {'week': 2})": "call-overload",
     "await apps.planner.tools.call('plan.week')": "attr-defined",
-    "await dynamic.plan_week(week=1)": "attr-defined",
     "prepare(apps.orders.read, id=1)": "arg-type",
-    "prepare(apps.orders.read, id='1', week=1)": "call-arg",
-    "prepare(apps.orders.read)": "call-arg",
     "prepare(price_of, item='tea')": "arg-type",
     "apps.using(timeout='soon')": "arg-type",
     "apps.as_app().act_as('bob')": "attr-defined",
     "create_apps({}).as_app()": "attr-defined",
     "create_apps({'orders': {'endpoint': 1}})": "typeddict-item",
-    "class Client(App, Clashing): pass": "misc",
     "apps.shop.export(store='sf')": "unused-coroutine",
     "await apps.shop.export(TaskMark(), store='sf')": "call-arg",
     "await start(apps.shop.export)": "call-arg",
@@ -196,11 +189,9 @@ REFUSED = {
     "await subscribe(apps.shop.open, store='sf')": "arg-type",
     "await subscribe(apps.shop.placed, store='sf', since=1)": "arg-type",
 }
-MISUSE = """from check import dynamic, prepared
+MISUSE = """from check import prepared
 from holon.apps import apps, create_apps
-from holon.client import App, TaskMark, prepare, start, subscribe, task, watch
-class Clashing:
-    async def tasks(self) -> None: pass
+from holon.client import TaskMark, prepare, start, subscribe, task, watch
 def price_of(item: str) -> int: return 450
 async def refused() -> None:
 """

@@ -49,9 +49,7 @@ def _valid_app_name(app: str) -> bool:
 
 
 def _valid_session_name(session: str) -> bool:
-    return session == "production" or (
-        bool(_SESSION_LABEL.fullmatch(session)) and session not in _RESERVED_SESSIONS
-    )
+    return bool(_SESSION_LABEL.fullmatch(session)) and session not in _RESERVED_SESSIONS
 
 
 class AddressClaims(TypedDict, total=False):

@@ -100,6 +100,10 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
             ),
             cover=File(chunks(b"co", b"ver"), size=5),
         )
+        from_dict = await client.call(
+            combine,
+            {"table": File(b"a,b", name="q3.csv"), "scans": (File(b"x"), File(b""))},
+        )
 
     assert (made.name, made.mime_type, made.size) == (
         "q3.csv scan.png - - é 1.csv",
@@ -107,6 +111,7 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
         14,
     )
     assert await made.read() == b"a,b|png||cover"
+    assert await from_dict.read() == b"a,b|x|"
 
 
 @asynchronous

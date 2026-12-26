@@ -50,7 +50,7 @@ from holon.client import App as Peer
 from holon.client import Binding, Link, ToolCallError, _Options
 from holon.context import Caller, RequestContext
 from holon.ext.files._client import downloads
-from holon.ext.files._file import File, b64url
+from holon.ext.files._file import File, b64url, note_file
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
@@ -252,6 +252,7 @@ class Connected:
         send = partial(
             model.model_construct().model_copy(update=given).model_dump,
             context=files,
+            fallback=partial(note_file, files),
             mode="json",
             include=set(given),
             by_alias=True,

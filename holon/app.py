@@ -918,7 +918,7 @@ class _Events(Extension):
             )
         except ToolError as error:
             raise MCPError(-32024, str(error)) from error
-        assert isinstance(read, CallToolResult) and read.structured_content
+        assert isinstance(read, CallToolResult) and read.structured_content is not None
         rows = read.structured_content.get(self._sources[name].rows, [])
         rows = rows[: poll.max_events]
         last = str(rows[-1]["id"]) if rows else cursor

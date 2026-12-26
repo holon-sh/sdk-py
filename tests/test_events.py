@@ -4,7 +4,7 @@ import asyncio
 import gc
 import random
 from contextlib import suppress
-from typing import Annotated
+from typing import Annotated, NotRequired
 
 import pytest
 from generated import contract, index
@@ -31,6 +31,10 @@ from holon.testing import connect
 class Order(TypedDict):
     id: int
     item: str
+
+
+class Page(TypedDict):
+    orders: NotRequired[list[Order]]
 
 
 def shop():
@@ -281,6 +285,12 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
 @asynchronous
 async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
     app = shop()
+
+    @app.fn.read(now=lambda: None)
+    async def quiet(since: Cursor | None = None) -> Page:
+        """Say nothing."""
+        return {}
+
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
 
         async def poll(name="order_placed", **params):
@@ -303,6 +313,7 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
         assert await poll(cursor="start", maxEvents=1) == (["8"], "8", True)
         assert await poll(cursor="9") == (["10"], "10", True)
         assert await poll(cursor="10") == ([], "10", False)
+        assert await poll("quiet", cursor="start", arguments={}) == ([], "start", False)
 
         app.closed = True
         assert [await refused(), await refused(cursor="8")] == [-32024, -32024]

@@ -97,8 +97,9 @@ from holon.apps import apps, create_apps
 from holon.apps.orders import Inputs, Outputs
 from holon.binding import Binding, EgressDestination, current_caller
 from holon.apps import shop
-from holon.client import App, CreateTaskResult, DetailedTask, Done, Event, Link, Subscription, Task, ToolCall, ToolResult, Working, prepare, start, subscribe, watch
+from holon.client import App, CreateTaskResult, DetailedTask, Event, Link, Subscription, ToolCall, ToolResult, prepare, subscribe, watch
 from holon.context import Caller
+from holon.tasks import Completed, Task, Working, start
 
 async def ask(asked: ElicitRequestParams) -> ElicitResult:
     return ElicitResult(action="decline")
@@ -133,7 +134,7 @@ async def run_tasks(saved: str | None) -> str:
     started: Task[shop.Outputs.export] = await start(apps.shop.export, store="sf")
     found: Task[shop.Outputs.export] = Task(apps.shop.export, started.id)
     match await found.status():
-        case Done(value=export):
+        case Completed(value=export):
             return export["url"]
         case Working(message=message):
             said: str | None = message
@@ -190,7 +191,8 @@ REFUSED = {
 }
 MISUSE = """from check import prepared
 from holon.apps import apps, create_apps
-from holon.client import Task, TaskMark, prepare, start, subscribe, watch
+from holon.client import TaskMark, prepare, subscribe, watch
+from holon.tasks import Task, start
 def price_of(item: str) -> int: return 450
 async def refused() -> None:
 """
@@ -241,7 +243,8 @@ from orders import app, confirm_remove, price_of
 
 from typing_extensions import TypedDict
 
-from holon.app import App, Completed, Context, Cursor, Working, task
+from holon.app import App, Context, Cursor
+from holon.tasks import Completed, Working, task
 from holon.testing import connect
 
 

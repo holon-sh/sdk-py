@@ -106,7 +106,8 @@ from typing_extensions import TypedDict
 
 # reports' own table of exports, and the worker that does them
 from exports import add_export, find_export, stop_export
-from holon.app import App, Completed, Context, Failed, Working, task
+from holon.app import App, Context
+from holon.tasks import Completed, Failed, Working, task
 
 app = App()
 
@@ -146,7 +147,7 @@ Callers see a function that returns an `Export`. `await apps.reports.export_orde
 # admin/server.py
 from holon.app import App
 from holon.apps import apps  # typed clients of the apps that admin requires
-from holon.client import Done, Task, start
+from holon.tasks import Completed, Task, start
 
 app = App()
 
@@ -163,7 +164,7 @@ async def get_export(export_id: str) -> str | None:
     """The file of an export, or null while it still runs."""
     run = Task(apps.reports.export_orders, export_id)  # the id from start_export
     state = await run.status()  # asks once; `await run.result()` waits for the end
-    return state.value["url"] if isinstance(state, Done) else None
+    return state.value["url"] if isinstance(state, Completed) else None
 
 
 @app.fn.write
@@ -172,7 +173,7 @@ async def stop_export(export_id: str) -> None:
     await Task(apps.reports.export_orders, export_id).cancel()
 ```
 
-A call, `result` and `status` raise `ToolCallError` for a task that failed, as for a function that refused, and `TaskCancelled` for one that was cancelled. An MCP client that does not support tasks cannot call such a function.
+A call, `result` and `status` raise `ToolCallError` for a task that failed, as for a function that refused, and `TaskCancelled` of `holon.tasks` for one that was cancelled. An MCP client that does not support tasks cannot call such a function.
 
 ### Watching a read
 

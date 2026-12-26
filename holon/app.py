@@ -51,7 +51,6 @@ import functools
 import inspect
 import json
 import logging
-import operator
 import os
 import re
 import sys
@@ -139,10 +138,11 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
 
+from holon import tasks
 from holon._events import EVENTS
 from holon._generated import RESERVED, resolved, rows
 from holon._serving import Changes, named, until_the_caller_expires
-from holon._tasks import TASKS, Cancelled, Completed, Failed, TaskParams, Working
+from holon._tasks import TASKS, TaskParams
 from holon.context import (
     Caller,
     Principal,
@@ -158,16 +158,11 @@ from holon.ext.files._server import Files, inline_bytes, returned, unread
 
 __all__ = [
     "App",
-    "Cancelled",
-    "Completed",
     "Context",
     "Cursor",
-    "Failed",
     "Question",
     "ToolError",
-    "Working",
     "ask",
-    "task",
 ]
 
 _PAGE_URI = "ui://page"
@@ -181,7 +176,6 @@ _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_O
 P = ParamSpec("P")
 R = TypeVar("R")
 _F = TypeVar("_F", bound=Callable[..., Any])
-_Starts = TypeVar("_Starts", bound=Callable[..., str | Awaitable[str]])
 
 Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
 """Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
@@ -221,9 +215,6 @@ _Confirm: TypeAlias = Callable[
 
 _Newest: TypeAlias = str | int | None
 _Now: TypeAlias = Callable[..., _Newest | Awaitable[_Newest]]
-_State: TypeAlias = Working | Completed[Any] | Failed | Cancelled | None
-_Get: TypeAlias = Callable[[RequestContext, str], _State | Awaitable[_State]]
-_Cancel: TypeAlias = Callable[[RequestContext, str], Awaitable[None] | None]
 
 
 class _Confirming(Protocol[P]):
@@ -302,7 +293,7 @@ def _loaded_with(function: Callable[..., Any]) -> Any:
 def _has_decorator_above(function: Callable[..., Any]) -> bool:
     # https://docs.python.org/3/reference/datamodel.html#codeobject.co_firstlineno
     caller = inspect.currentframe()
-    while caller and caller.f_globals is globals():
+    while caller and caller.f_globals["__name__"] in (__name__, tasks.__name__):
         caller = caller.f_back
     code = getattr(inspect.unwrap(function), "__code__", None)
     if not caller or not code or caller.f_code.co_filename != code.co_filename:
@@ -339,8 +330,7 @@ class _Fn:
 
             guarded = _guarded(effect, function, self._changed)
             made: Callable[..., Any] = refuse if confirm else guarded
-            made.__holon__ = tool = self._offer(effect, guarded, confirm, **options)  # type: ignore[attr-defined]
-            tool.fn_metadata.outermost = not _has_decorator_above(function)  # type: ignore[attr-defined]
+            made.__holon__ = self._offer(effect, guarded, confirm, **options)  # type: ignore[attr-defined]
             return made
 
         return decorate
@@ -635,11 +625,31 @@ def _number(text: str) -> float:
 class _Function(FuncMetadata):
     names: list[str]
     effect: _Effect
-    returns: TypeAdapter[Any] | None
+    returns: TypeAdapter[Any] | None = None
     start: _Start | None = None
-    get: _Get | None = None
-    cancel: _Cancel | None = None
+    get: tasks._Get | None = None
+    cancel: tasks._Cancel | None = None
     outermost: bool = True
+
+    def gives(self, function: Callable[..., Any], shape: Any) -> str:
+        """Set that callers get a ``shape`` of ``function``, and return how it is sent."""
+        self.outermost = not _has_decorator_above(function)
+        self.wrap_output, self.returns, self.output_schema = False, None, None
+        if shape is File:
+            return "file"
+        returns = TypeAdapter[Any](shape)
+        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+        if marks_file(result):
+            raise TypeError("a File is returned only by itself, as -> File.")
+        root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
+        if root.get("type") != "object":
+            self.wrap_output = True
+            returns = TypeAdapter(create_model(function.__name__, result=(shape, ...)))
+            result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+            result.pop("title")
+        _stated(result, "returns")
+        self.returns, self.output_schema = returns, result
+        return "value" if self.wrap_output else "object"
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
@@ -712,70 +722,6 @@ def _crashed(name: str) -> MCPError:
     crash = f"{name} failed. The app's logs have the cause, under {uuid4()}."
     _logger.exception(crash)
     return MCPError(INTERNAL_ERROR, crash)
-
-
-def _output(
-    name: str, shape: Any
-) -> tuple[str, TypeAdapter[Any] | None, JsonSchemaValue | None]:
-    if shape is File:
-        return "file", None, None
-    output, returns = "object", TypeAdapter[Any](shape)
-    result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-    if marks_file(result):
-        raise TypeError("a File is returned only by itself, as -> File.")
-    root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
-    if root.get("type") != "object":
-        output, returns = "value", TypeAdapter(create_model(name, result=(shape, ...)))
-        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-        result.pop("title")
-    _stated(result, "returns")
-    return output, returns, result
-
-
-def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _Starts]:
-    """Declare that a function of ``app.fn`` starts work, and returns an id for it that nobody can guess::
-
-        @task(get=export_state, cancel=cancel_export)
-        @app.fn.write(destructive=False)
-        async def export_orders(store: str) -> str: ...
-
-    The app does that work and keeps its state itself. ``get`` takes the ``Context`` and an id, and returns
-    how that work is, or ``None`` when this caller has no such task. ``cancel`` takes the same, and stops
-    the work. What callers get of the function is the value of the completed task, whose type the return
-    type of ``get`` names, as in ``Working | Completed[Export] | Failed | None``. ``get`` runs as a read
-    function, and ``cancel`` as one that may destroy something.
-    """
-    hint = typing.get_type_hints(get, include_extras=True).get("return")
-    values = [
-        get_args(each)[0]
-        for each in (hint, *get_args(hint))
-        if typing.get_origin(each) is Completed
-    ]
-    if not values:
-        raise TypeError("task: get needs a return type with Completed[...] in it.")
-
-    def decorate(function: _Starts) -> _Starts:
-        name = function.__name__
-        tool: Tool | None = getattr(function, "__holon__", None)
-        inner = getattr(function, "__wrapped__", None)
-        if tool is None or hasattr(inner, "__holon__"):
-            raise TypeError(f"{name}: put task right above app.fn, which declares it.")
-        if typing.get_type_hints(function)["return"] is not str:
-            raise TypeError(
-                f"{name}: with task, return the id of the task that it starts, "
-                "a str that nobody can guess."
-            )
-        declared: _Function = tool.fn_metadata  # type: ignore[assignment]
-        shape = functools.reduce(operator.or_, values)
-        output, declared.returns, declared.output_schema = _output(name, shape)
-        declared.wrap_output = output == "value"
-        declared.get, declared.cancel = get, cancel
-        declared.outermost = not _has_decorator_above(function)
-        assert tool.meta is not None
-        tool.meta["sh.holon/fn"] |= {"output": output, "task": True}
-        return function
-
-    return decorate
 
 
 def _build(
@@ -882,9 +828,8 @@ def _build(
             raise TypeError("write async def, because reading a File is awaited.")
     inline_bytes(schema)
 
-    output, returns, result = _output(name, hints["return"])
-
-    start = None
+    declared = _Function(arg_model=arguments, names=wire, effect=effect)
+    output = declared.gives(function, hints["return"])
     if now:
         asked = {k: v for k, v in schema["properties"].items() if k != "since"}
         event = {
@@ -893,7 +838,7 @@ def _build(
             "delivery": ["poll"],
             "inputSchema": {**schema, "properties": asked},
         }
-        start = _source(event, now, wire, result or {})
+        declared.start = _source(event, now, wire, declared.output_schema or {})
 
     ours: dict[str, Any] = {
         "sh.holon/fn": {
@@ -913,15 +858,7 @@ def _build(
         title=title,
         description=description,
         parameters=schema,
-        fn_metadata=_Function(
-            arg_model=arguments,
-            names=wire,
-            effect=effect,
-            output_schema=result,
-            wrap_output=output == "value",
-            returns=returns,
-            start=start,
-        ),
+        fn_metadata=declared,
         is_async=_is_async(function),
         context_kwarg=context,
         resolved_params=resolved_params,
@@ -1067,14 +1004,14 @@ class _Tasks(Extension):
         async with self._about(ctx, params.task_id) as (declared, began, _, state):
             told = partial(_task, params.task_id, began)
             match state:
-                case Working(message=message):
+                case tasks.Working(message=message):
                     return told(**{} if message is None else {"statusMessage": message})
-                case Cancelled():
+                case tasks.Cancelled():
                     return told(status="cancelled")
-                case Completed(value=value):
+                case tasks.Completed(value=value):
                     with _Running("get", "read"):
                         result = await declared.answer(value)
-                case Failed(message=message):
+                case tasks.Failed(message=message):
                     said = TextContent(type="text", text=message)
                     result = CallToolResult(content=[said], is_error=True)
                 case _:
@@ -1223,7 +1160,7 @@ class App:
     def fn(self) -> _Fn:
         """Declares the functions this app offers: ``app.fn.read`` for one that changes nothing and
         ``app.fn.write`` for one that changes something; ``@app.fn`` is short for ``@app.fn.write``.
-        Only :func:`task` goes above it. It takes ``title``, ``page`` and ``meta``. A write also takes
+        Only :func:`holon.tasks.task` goes above it. It takes ``title``, ``page`` and ``meta``. A write also takes
         ``idempotent``, and ``destructive=False``, which promises that it only adds: without it callers
         are told that it may destroy something. A function in another module is offered once that module
         is imported. It may take a ``Context`` first, which says who called.
@@ -1325,8 +1262,8 @@ class App:
                 raise TypeError(f"{name}: only task goes above app.fn.")
         if sources := {name: it.start for name, it in declared.items() if it.start}:
             extensions.append(events := _Events(sources))
-        if tasks := {name: it for name, it in declared.items() if it.get}:
-            extensions.append(_Tasks(tasks, self._changes.tell))
+        if starting := {name: it for name, it in declared.items() if it.get}:
+            extensions.append(_Tasks(starting, self._changes.tell))
         server = _Server(
             **self._options,
             tools=tools,

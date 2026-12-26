@@ -12,9 +12,10 @@ from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, MISSING_REQUIRED_CLIENT_CA
 from typing_extensions import TypedDict
 
 import holon.client as hc
-from holon.app import App, Cancelled, Completed, Context, Failed, ToolError, task
-from holon.client import Task, Working, start
+import holon.tasks as ht
+from holon.app import App, Context, ToolError
 from holon.ext.files import File
+from holon.tasks import Completed, Task, Working, start, task
 from holon.testing import connect
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -30,7 +31,7 @@ def reports():
 
     async def export_state(
         ctx: Context, id: str
-    ) -> Working | Completed[Export] | Failed | Cancelled | None:
+    ) -> Working | Completed[Export] | ht.Failed | ht.Cancelled | None:
         if id == "locked":
             raise ToolError(f"{ctx.principal.subject} may not see it.")
         return app.jobs.get(id)
@@ -38,7 +39,7 @@ def reports():
     @app.fn.write
     def drop(ctx: Context, id: str) -> None:
         """Drop an export."""
-        app.jobs[id] = Cancelled()
+        app.jobs[id] = ht.Cancelled()
 
     export_task = task(get=export_state, cancel=drop)
 
@@ -101,7 +102,7 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
             await asyncio.wait_for(later.result(), 0.1)
         app.jobs["são:1"] = Completed({"url": "file"})
         assert await later.result() == {"url": "file"}
-        assert await later.status() == hc.Done({"url": "file"})
+        assert await later.status() == Completed({"url": "file"})
         assert await export(store="quick") == {"url": "quick"}
 
         # A read can start work too.
@@ -110,7 +111,7 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
             assert await run.status() == Working(None)
             await run.cancel()
             for ask in (run.status, run.result):
-                with pytest.raises(hc.TaskCancelled, match=f"{function.__name__} was"):
+                with pytest.raises(ht.TaskCancelled, match=f"{function.__name__} was"):
                     await ask()
         assert heard == ["changed"] * 2
         with pytest.raises(TypeError, match="app.fn.read alone"):
@@ -127,7 +128,7 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
         with pytest.raises(hc.ToolCallError, match="No such store"):
             await start(export, store="none")
         run = await start(export, store="sf")
-        app.jobs["sf"] = Failed("The store closed.")
+        app.jobs["sf"] = ht.Failed("The store closed.")
         for ask in (run.status, run.result):
             with pytest.raises(hc.ToolCallError, match="The store closed"):
                 await ask()
@@ -180,7 +181,7 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
         for state, status, more in [
             (Working(), "working", {}),
             (Working("Half way"), "working", {"statusMessage": "Half way"}),
-            (Cancelled(), "cancelled", {}),
+            (ht.Cancelled(), "cancelled", {}),
         ]:
             app.jobs["sf"] = state
             told = await ada.tasks.get(held)

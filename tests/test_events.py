@@ -24,11 +24,12 @@ from typing_extensions import TypedDict
 
 from holon._events import EventsListRequest, EventsPage
 from holon._tasks import TASKS
-from holon.app import App, Completed, Context, Cursor, File, ToolError, task
+from holon.app import App, Context, Cursor, File, ToolError
 from holon.client import Event, Link, subscribe, watch
 from holon.ext.files import MaxSize
 from holon.serve import App as Serve
 from holon.serve import _asgi
+from holon.tasks import Completed, task
 from holon.testing import connect
 
 

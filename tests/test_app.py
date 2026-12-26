@@ -45,12 +45,13 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon.app import App, Completed, Context, Cursor, ToolError, ask, task
+from holon.app import App, Context, Cursor, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import Link, prepare
 from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App as Served
 from holon.serve import _asgi, load
+from holon.tasks import Completed, task
 from holon.testing import ToolCallError, accept, connect, decline
 
 ACTOR = {"sub": "bot"}
@@ -460,10 +461,11 @@ def spread(*it: str) -> str:
     return ""
 
 
-def guarded(_):
+def guarded(within):
     app = offering()
 
     @cache
+    @within
     @app.fn.read
     def find() -> str:
         """Find."""
@@ -554,13 +556,14 @@ def bad_header(
             "the function's",
         ),
         (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
-        (guarded, "find: only task goes above app.fn"),
+        (lambda _: guarded(lambda fn: fn), "find: only task goes above app.fn"),
+        (lambda _: guarded(task(get=exported)), "find: only task goes above app.fn"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
         (lambda _: task(get=exported)(giving()), "task right above app.fn"),
         (lambda fn: task(get=exported)(cache(fn.read(giving()))), "right above app.fn"),
         (lambda fn: task(get=lambda ctx, id: None)(fn.read(giving())), "Completed"),
-        (lambda fn: task(get=exported)(fn.read(giving(int))), "the id of the task"),
+        (lambda fn: task(get=exported)(fn.read(giving(int))), "return the id"),
         (lambda fn: fn.write(now=lambda: 1)(giving()), "now is for app.fn.read"),
         (lambda _: taking(Cursor | None), "is the parameter since"),
     ],

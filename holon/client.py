@@ -66,7 +66,6 @@ from holon._tasks import (
     DetailedTask,
     FailedTask,
     InputRequiredTask,
-    Working,
     WorkingTask,
 )
 from holon._watch import CHANGES, watching
@@ -81,7 +80,6 @@ __all__ = [
     "CompletedTask",
     "CreateTaskResult",
     "DetailedTask",
-    "Done",
     "Event",
     "EventMark",
     "FailedTask",
@@ -91,17 +89,13 @@ __all__ = [
     "Own",
     "ReadMark",
     "Subscription",
-    "Task",
-    "TaskCancelled",
     "TaskMark",
     "ToolCall",
     "ToolCallError",
     "ToolResult",
     "Unread",
-    "Working",
     "WorkingTask",
     "prepare",
-    "start",
     "subscribe",
     "watch",
 ]
@@ -172,7 +166,7 @@ class ReadMark(_Mark):
 
 
 class TaskMark(_Mark):
-    """Marks a function declared with ``task``, which :func:`start` and :class:`Task` take."""
+    """Marks a function declared with ``task``, which :mod:`holon.tasks` starts and finds again."""
 
 
 class EventMark(_Mark, Generic[Row_co]):
@@ -976,76 +970,6 @@ class _Remote(Generic[Output]):
     async def decode(self, result: types.CallToolResult) -> Output:
         """What calling the function returns when it is answered with ``result``."""
         return await self.method(self.generated(_Direct(result)))
-
-
-@dataclass(frozen=True)
-class Done(Generic[Output]):
-    """The task has finished, and ``value`` is what it came to."""
-
-    value: Output
-
-
-class Task(Generic[Output]):
-    """A task that another app's function started, from :func:`start`.
-
-    The work goes on without this object. ``id`` is safe to store, and with the function it makes the same
-    task again, which asks nothing: ``Task(apps.reports.export_orders, id)``.
-
-    ``result`` and ``status`` raise :class:`ToolCallError` for a task that failed, :class:`TaskCancelled`
-    for one that was cancelled, and ``MCPError`` for one that the app does not know.
-    """
-
-    def __init__(
-        self,
-        function: Callable[Concatenate[TaskMark, ...], Coroutine[Any, Any, Output]],
-        id: str,
-        /,
-    ) -> None:
-        self.id = id
-        self._remote, _ = _Remote.of("Task", None, function)
-
-    async def result(self) -> Output:
-        """Wait for the task to end, and return what it came to. Cancelling this ends only the wait."""
-        remote = self._remote
-        return await remote.decode(await remote.peer.finished(remote.name, self.id))
-
-    async def status(self) -> Done[Output] | Working:
-        """Ask once how the task is."""
-        peer = self._remote.peer
-        task = await _Tasks(peer).get(self.id)
-        if result := peer.ended(self._remote.name, task):
-            return Done(await self._remote.decode(result))
-        return Working(task.status_message)
-
-    async def cancel(self) -> None:
-        """Ask the app to stop the work. It may end otherwise all the same."""
-        await _Tasks(self._remote.peer).cancel(self.id)
-
-
-async def start(
-    function: Callable[Concatenate[TaskMark, Arguments], Coroutine[Any, Any, Output]],
-    /,
-    *args: Arguments.args,
-    **arguments: Arguments.kwargs,
-) -> Task[Output]:
-    """Call another app's function, declared with ``task``, and return without waiting for the task to end.
-
-    The work goes on if this app or its caller goes away::
-
-        run = await start(apps.reports.export_orders, store="sf")
-        report = await run.result()
-
-    Raises:
-        ToolCallError: The function refused, or asks its caller something first. Answer it with
-            ``apps.using(elicit=...)``.
-    """
-    remote, sent = _Remote.of("start", "task", function, *args, **arguments)
-    peer, name = remote.peer, remote.name
-    started = await peer.call(name, sent, [FILES, _tasks.TASKS], _tasks.STARTED)
-    if isinstance(started, CreateTaskResult):
-        return Task(function, started.task_id)
-    peer.succeeded(name, started)
-    raise RuntimeError(f"{remote.label} ran, but not as a task.")
 
 
 def watch(

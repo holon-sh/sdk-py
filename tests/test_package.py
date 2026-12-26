@@ -58,7 +58,7 @@ MARKS = {
     "open": "_: ReadMark = ...",
     "placed": "_: ReadMark = ..., _event: EventMark[OutputId] = ...",
     "export": "_: TaskMark = ...",
-    "count": "_: ReadMark | TaskMark = ...",
+    "count": "_: ReadMark = ...",
 }
 APPS = """
 from collections.abc import Mapping as _Mapping
@@ -97,8 +97,9 @@ from holon.apps import apps, create_apps
 from holon.apps.orders import Inputs, Outputs
 from holon.binding import Binding, EgressDestination, current_caller
 from holon.apps import shop
-from holon.client import App, CreateTaskResult, DetailedTask, Done, Event, Link, Subscription, Task, ToolCall, ToolResult, Working, prepare, start, subscribe, task, watch
+from holon.client import App, CreateTaskResult, DetailedTask, Event, Link, Subscription, ToolCall, ToolResult, prepare, subscribe, watch
 from holon.context import Caller
+from holon.tasks import Completed, Task, Working, start
 
 async def ask(asked: ElicitRequestParams) -> ElicitResult:
     return ElicitResult(action="decline")
@@ -131,18 +132,17 @@ async def run() -> float:
 
 async def run_tasks(saved: str | None) -> str:
     started: Task[shop.Outputs.export] = await start(apps.shop.export, store="sf")
-    found: Task[shop.Outputs.export] = task(apps.shop.export, started.id)
+    found: Task[shop.Outputs.export] = Task(apps.shop.export, started.id)
     match await found.status():
-        case Done(value=export):
+        case Completed(value=export):
             return export["url"]
         case Working(message=message):
             said: str | None = message
-    counted: int = (await (await start(apps.shop.count)).result())["total"]
     opened: list[int] = [order["id"] for order in (await apps.shop.open(store="sf"))["orders"]]
     async for now in watch(apps.as_app().shop.open, store="sf"):
         opened = [order["id"] for order in now["orders"]]
     async for total in watch(apps.shop.count):
-        counted = total["total"]
+        counted: int = total["total"]
     async for rows in watch(apps.shop.placed, store="sf"):
         opened = [order["id"] for order in rows["result"]]
     placed: Subscription[shop.OutputId] = await subscribe(apps.shop.placed, store="sf", since="1")
@@ -184,14 +184,15 @@ REFUSED = {
     "await start(apps.shop.export, store=1)": "arg-type",
     "await start(apps.shop.open, store='sf')": "arg-type",
     "await start(apps.orders.ping)": "arg-type",
-    "task(apps.shop.open, 'id')": "arg-type",
+    "Task(apps.shop.open, 'id')": "arg-type",
     "watch(apps.shop.export, store='sf')": "arg-type",
     "await subscribe(apps.shop.open, store='sf')": "arg-type",
     "await subscribe(apps.shop.placed, store='sf', since=1)": "arg-type",
 }
 MISUSE = """from check import prepared
 from holon.apps import apps, create_apps
-from holon.client import TaskMark, prepare, start, subscribe, task, watch
+from holon.client import TaskMark, prepare, subscribe, watch
+from holon.tasks import Task, start
 def price_of(item: str) -> int: return 450
 async def refused() -> None:
 """
@@ -244,6 +245,7 @@ from typing_extensions import TypedDict
 
 from holon.app import App, Cursor
 from holon.context import Context
+from holon.tasks import Completed, Working, task
 from holon.testing import connect
 
 
@@ -267,13 +269,27 @@ async def sold_later(item: str, since: Cursor | None = None) -> list[Sale]:
     return []
 
 
-@app.fn.write(destructive=False, task=True)
-async def restock(item: str) -> int:
+async def arrived(ctx: Context, id: str) -> Working | Completed[int] | None:
+    return Completed(1) if id == "tea" else None
+
+
+def give_up(ctx: Context, id: str) -> None: ...
+
+
+restocking = task(get=arrived, cancel=give_up)
+
+
+@restocking
+@app.fn.write(destructive=False)
+async def restock(item: str) -> str:
     \"\"\"Order more of an item.\"\"\"
     await app.changed()
-    return 1
+    return item
 
 
+task(get=newest)  # type: ignore[arg-type]
+task()  # type: ignore[call-arg]
+restocking(app.fn.read(sold))  # type: ignore[type-var]
 app.fn.write(now=newest)  # type: ignore[call-overload]
 
 
@@ -295,7 +311,8 @@ async def misuse() -> None:
     async with connect(app) as client:
         await client.call(price_of, item=1)  # type: ignore[call-overload]
         sales: list[Sale] = await client.call(sold, item="tea")
-        ordered: int = await client.call(restock, item="tea")
+        ordered: str = await client.call(restock, item="tea")
+        print((await client.tasks.get(ordered)).status)
 """
     (tmp_path / "misuse.py").write_text(misuse)
     env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}

@@ -88,7 +88,7 @@ await apps.using(meta={"example.com/person": "theo"}).slack.search(query="q")
 await apps.using(elicit=ask).slack.post_message(channel=channel, text=text)
 ```
 
-`prepare` returns a call as data, for another app to run with `tools.call`:
+`prepare` returns a call as data, for another app to run with `tools.call`, or with `tasks.start` if the function has `task`:
 
 ```python
 from holon.client import prepare
@@ -98,14 +98,17 @@ call = prepare(apps.slack.post_message, channel=channel, text=text)
 
 ### Starting long work
 
-A function declared with `task=True` can also be started as a task, which goes on after its caller leaves. Here the app `reports` declares one:
+A call lasts as long as its caller waits. For work that should go on without the caller, write a function that starts the work and returns an id for it, and put `task` above `app.fn`, which says how to look it up:
 
 ```python
 # reports/server.py
 from typing_extensions import TypedDict
 
+# reports' own table of exports, and the worker that does them
+from exports import add_export, find_export, stop_export
 from holon.app import App
-from orders import all_orders, upload  # reports' own code
+from holon.context import Context
+from holon.tasks import Completed, Failed, Working, task
 
 app = App()
 
@@ -114,28 +117,40 @@ class Export(TypedDict):
     url: str
 
 
-@app.fn.write(destructive=False, task=True)
-async def export_orders(store: str) -> Export:
+async def export_state(
+    ctx: Context, id: str
+) -> Working | Completed[Export] | Failed | None:
+    row = await find_export(id, ctx.principal)
+    if row is None:
+        return None  # this caller has no such export
+    if row.error:
+        return Failed(row.error)
+    return Completed({"url": row.url}) if row.url else Working(f"{row.done} orders")
+
+
+async def cancel_export(ctx: Context, id: str) -> None:
+    await stop_export(id, ctx.principal)
+
+
+@task(get=export_state, cancel=cancel_export)  # cancel is optional
+@app.fn.write(destructive=False)
+async def export_orders(ctx: Context, store: str) -> str:
     """Export a store's orders to a file."""
-    return {"url": await upload(await all_orders(store))}
+    # Adds a row for the worker, and returns its random id.
+    return await add_export(store, ctx.principal)
 ```
 
-`task=True` takes nothing away: a plain call still works, and is held until the function returns. The caller picks each time, as the app `admin` does here. The id that `get_export` and `stop_export` take is the one that `start_export` returned:
+The task is the app's own: neither Holon nor this package keeps, retries or ends it. So the app decides who may ask about it, what a deploy does to the work, and when to forget it. MCP requires an id that nobody can guess, such as `str(uuid4())`. The request is over while the work goes on, so the work calls other apps with [`act_as(...)` or `as_app()`](#acting-on-behalf-of-a-user-or-the-app), and `await app.changed()` tells [watchers](#watching-a-read) that it has ended.
+
+Callers see a function that returns an `Export`. `await apps.reports.export_orders(store=store)` waits for it. They can also `start` it and come back with the task's id, as the app `admin` does here:
 
 ```python
 # admin/server.py
 from holon.app import App
 from holon.apps import apps  # typed clients of the apps that admin requires
-from holon.client import Done, start, task
+from holon.tasks import Completed, Task, start
 
 app = App()
-
-
-@app.fn.write(destructive=False)
-async def export_now(store: str) -> str:
-    """Export a store's orders and wait for the file."""
-    export = await apps.reports.export_orders(store=store)  # a plain call
-    return export["url"]
 
 
 @app.fn.write(destructive=False)
@@ -148,24 +163,22 @@ async def start_export(store: str) -> str:
 @app.fn.read
 async def get_export(export_id: str) -> str | None:
     """The file of an export, or null while it still runs."""
-    run = task(apps.reports.export_orders, export_id)
+    run = Task(apps.reports.export_orders, export_id)  # the id from start_export
     state = await run.status()  # asks once; `await run.result()` waits for the end
-    return state.value["url"] if isinstance(state, Done) else None
+    return state.value["url"] if isinstance(state, Completed) else None
 
 
 @app.fn.write
 async def stop_export(export_id: str) -> None:
     """Stop an export."""
-    await task(apps.reports.export_orders, export_id).cancel()
+    await Task(apps.reports.export_orders, export_id).cancel()
 ```
 
-The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone.
-
-A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what else became of it: `ToolCallError` when the function refused, `MCPError` when it crashed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
+A call, `result` and `status` raise `ToolCallError` for a task that failed, as for a function that refused, and `TaskCancelled` of `holon.tasks` for one that was cancelled. An MCP client that does not support tasks cannot call such a function.
 
 ### Watching a read
 
-Every `app.fn.read` can be watched. `watch` gives its answer at once, and again each time the answer changes. Here `orders` is a read of the app `shop` that returns a list, which arrives under `"result"` as in a plain call:
+Every `app.fn.read` without `task` can be watched. `watch` gives its answer at once, and again each time the answer changes. Here `orders` is a read of the app `shop` that returns a list, which arrives under `"result"` as in a plain call:
 
 ```python
 from holon.apps import apps
@@ -225,7 +238,7 @@ A subscription waits for an app that is away and reconnects by itself. `apps.sho
 
 ## Acting on behalf of a user or the app
 
-Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, say so on the set of apps:
+Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks, after a request ends or to wait longer than that, say so on the set of apps:
 
 ```python
 await apps.act_as(subject).agent.run(prompt=prompt)

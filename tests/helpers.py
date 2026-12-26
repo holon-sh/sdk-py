@@ -89,7 +89,7 @@ async def served(app, **options):
 
 @asynccontextmanager
 async def behind_holon(monkeypatch, **apps):
-    """The clients of ``apps``, each served on its own, with Holon's tasks and events in front of them."""
+    """The clients of ``apps``, each served on its own, with Holon's events in front of them."""
     async with AsyncExitStack() as stack:
         urls = {}
         for name, app in apps.items():

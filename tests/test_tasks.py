@@ -38,26 +38,14 @@ GET_CASES = [
     ("failed", "FailedTask", {"error": UNKNOWN}, None),
     ("cancelled", "CancelledTask", {}, None),
 ]
+OK, ANSWERED = {**DONE, **SHIPPED}, ("CallToolResult", RETURNED)
+ASK = {"content": [], **ASKING}
+UPDATED = {**NAMED, "inputResponses": ANSWER}
 CASES = {
-    "tools.call": (
-        "call",
-        {**DONE, **SHIPPED},
-        ("CallToolResult", RETURNED),
-        ("tools/call", "ship", False, CALLED),
-    ),
+    "tools.call": ("call", OK, ANSWERED, ("tools/call", "ship", False, CALLED)),
     "start/task": ("start", WORKING, ("CreateTaskResult", WORKING), CALL_IN),
-    "start/done": (
-        "start",
-        {**DONE, **SHIPPED},
-        ("CallToolResult", RETURNED),
-        CALL_IN,
-    ),
-    "start/ask": (
-        "start",
-        {"content": [], **ASKING},
-        ("InputRequiredResult", ASKING),
-        CALL_IN,
-    ),
+    "start/done": ("start", OK, ANSWERED, CALL_IN),
+    "start/ask": ("start", ASK, ("InputRequiredResult", ASKING), CALL_IN),
     **{
         f"get/{st}": (
             "get",
@@ -67,12 +55,7 @@ CASES = {
         )
         for st, k, w, o in GET_CASES
     },
-    "update": (
-        "update",
-        DONE,
-        None,
-        ("tasks/update", ID, True, {**NAMED, "inputResponses": ANSWER}),
-    ),
+    "update": ("update", DONE, None, ("tasks/update", ID, True, UPDATED)),
     "cancel": ("cancel", DONE, None, ("tasks/cancel", ID, True, NAMED)),
 }
 

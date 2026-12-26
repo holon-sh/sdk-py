@@ -53,7 +53,9 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
+import time
 import typing
 from collections.abc import (
     AsyncIterator,
@@ -64,6 +66,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
@@ -87,13 +90,12 @@ from typing import (
 from uuid import uuid4
 
 import anyio.to_thread
-from mcp import Method
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
 from mcp.server.apps import Apps
 from mcp.server.context import ServerMiddleware
 from mcp.server.extension import Extension, MethodBinding
 from mcp.server.mcpserver import Context as McpContext
-from mcp.server.mcpserver import Elicit, Resolve
+from mcp.server.mcpserver import Elicit, Resolve, require_client_extension
 from mcp.server.mcpserver.exceptions import (
     ResourceError,
     ToolError,
@@ -120,27 +122,28 @@ from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
     INTERNAL_ERROR,
+    INVALID_PARAMS,
+    CallToolRequestParams,
     CallToolResult,
     ElicitResult,
     Icon,
     InputRequiredResult,
     PaginatedRequestParams,
     RequestParams,
-    Result,
     TextContent,
     ToolAnnotations,
 )
-from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
 
+from holon import tasks
 from holon._events import EVENTS
 from holon._generated import RESERVED, resolved, rows
-from holon._serving import Call, Calls, Changes
-from holon._serving import call as _call
+from holon._serving import Changes, named, until_the_caller_expires
+from holon._tasks import TASKS, TaskParams
 from holon.context import (
     Caller,
     Principal,
@@ -167,6 +170,7 @@ _PAGE_URI = "ui://page"
 _CONFIRMED = "sh.holon/confirmed"
 _BEGINNING = "start"
 """The cursor of an event source before its first row. Every other cursor is the ``id`` of a row."""
+_asks_now: ContextVar[bool] = ContextVar("holon_asks_now", default=False)
 _logger = logging.getLogger(__name__)
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
@@ -224,7 +228,6 @@ class _Options(TypedDict, total=False):
     title: str | None
     page: bool
     meta: Mapping[str, Any] | None
-    task: bool
 
 
 class _ReadOptions(_Options, total=False):
@@ -273,10 +276,10 @@ def _guarded(
     return called
 
 
-async def _run_read(
-    label: str, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+async def _run(
+    running: _Running, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
 ) -> Any:
-    with _Running(label, "read"):
+    with running:
         result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
         return await result if inspect.isawaitable(result) else result
 
@@ -296,7 +299,7 @@ def _loaded_with(function: Callable[..., Any]) -> Any:
 def _has_decorator_above(function: Callable[..., Any]) -> bool:
     # https://docs.python.org/3/reference/datamodel.html#codeobject.co_firstlineno
     caller = inspect.currentframe()
-    while caller and caller.f_globals is globals():
+    while caller and caller.f_globals["__name__"] in (__name__, tasks.__name__):
         caller = caller.f_back
     code = getattr(inspect.unwrap(function), "__code__", None)
     if not caller or not code or caller.f_code.co_filename != code.co_filename:
@@ -326,10 +329,6 @@ class _Fn:
             name = function.__name__
             if hasattr(function, "__holon__"):
                 raise TypeError(f"{name} is already declared.")
-            if _has_decorator_above(function):
-                raise TypeError(
-                    f"{name}: put app.fn outermost, above every other decorator."
-                )
 
             @functools.wraps(function)
             def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
@@ -409,8 +408,8 @@ class _Start:
 
     async def __call__(self, arguments: Mapping[str, Any]) -> CallToolResult:
         given = {name: arguments[name] for name in self._names}
-        newest = await _run_read(
-            f"{self.event['name']}'s now",
+        newest = await _run(
+            _Running(f"{self.event['name']}'s now", "read"),
             self._now,
             *[get_context()][: self._context],
             **given,
@@ -474,9 +473,8 @@ def _confirmation(
         )
 
     async def prompt(**arguments: Any) -> Question | None:
-        asked = await _run_read(
-            f"{name}'s confirm", confirm, get_context(), **unread(arguments)
-        )
+        asking, given = _Running(f"{name}'s confirm", "read"), unread(arguments)
+        asked = await _run(asking, confirm, get_context(), **given)
         return asked if isinstance(asked, Question | None) else ask(asked)
 
     prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
@@ -609,16 +607,33 @@ def _number(text: str) -> float:
     return int(number) if number == number.to_integral_value() else float(text)
 
 
-@dataclasses.dataclass(frozen=True)
-class _Answered:
-    whole: CallToolResult
-
-
 class _Function(FuncMetadata):
     names: list[str]
     effect: _Effect
-    returns: TypeAdapter[Any] | None
+    returns: TypeAdapter[Any] | None = None
     start: _Start | None = None
+    get: tasks._Get | None = None
+    cancel: tasks._Cancel | None = None
+    outermost: bool = True
+
+    def gives(self, function: Callable[..., Any], shape: Any) -> str:
+        """Set that callers get a ``shape`` of ``function``, and return how it is sent."""
+        self.outermost = not _has_decorator_above(function)
+        self.wrap_output, self.returns, self.output_schema = False, None, None
+        if shape is File:
+            return "file"
+        returns = TypeAdapter[Any](shape)
+        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+        if marks_file(result):
+            raise TypeError("a File is returned only by itself, as -> File.")
+        if resolved(result, result).get("type") != "object":
+            self.wrap_output = True
+            returns = TypeAdapter(create_model(function.__name__, result=(shape, ...)))
+            result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+            result.pop("title")
+        _stated(result, "returns")
+        self.returns, self.output_schema = returns, result
+        return "value" if self.wrap_output else "object"
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
@@ -650,26 +665,32 @@ class _Function(FuncMetadata):
         arguments: dict[str, Any],
         arguments_to_pass_directly: dict[str, Any] | None = None,
     ) -> Any:
-        call = _call.get() or Call()
-        if call.now:
+        if _asks_now.get():
             assert self.start is not None
-            return _Answered(await self.start(arguments))
-        if not call.cancelled:
-            with call.running():
-                result = await super().call_fn(
-                    fn, fn_is_async, arguments, arguments_to_pass_directly
-                )
-                if self.returns is not None:
-                    return result
-                with _Running(fn.__name__, self.effect):
-                    return await returned(result)
-        raise ToolError(f"{fn.__name__} was cancelled.")
+            _asks_now.set(False)  # other apps may run in this process
+            return await self.start(arguments)
+        result = await super().call_fn(
+            fn, fn_is_async, arguments, arguments_to_pass_directly
+        )
+        if self.get:
+            if not isinstance(result, str) or not result:
+                raise TypeError("with task, return the id of the task that began.")
+            # _Tasks reads the function and the time in it, and Holon by whose access rules a caller may ask.
+            began = time.time_ns() // 1_000_000
+            task_id = f"{fn.__name__}:{began}:{result}"
+            return _task(task_id, began, status="working", resultType="task")
+        if isinstance(result, InputRequiredResult):
+            return result
+        with _Running(fn.__name__, self.effect):
+            return await self.answer(result)
 
-    def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
-        if isinstance(result, _Answered):
-            return result.whole
-        if self.returns is None or isinstance(result, InputRequiredResult):
-            return result  # type: ignore[no-any-return]
+    def convert_result(self, result: Any) -> Any:
+        return result
+
+    async def answer(self, result: Any) -> CallToolResult:
+        """What a caller gets when the function, or its task, came to ``result``."""
+        if self.returns is None:
+            return await returned(result)
         checked = self.returns.validate_python(
             {"result": result} if self.wrap_output else result,
             from_attributes=True,
@@ -685,23 +706,31 @@ class _Function(FuncMetadata):
             content=[TextContent(type="text", text=shown)], structured_content=sent
         )
 
+    async def told(self, state: Any) -> dict[str, Any]:
+        """The ``state`` of a task, as ``tasks/get`` answers with it."""
+        match state:
+            case tasks.Working(message=said):
+                more = {"statusMessage": said} if said else {}
+                return {"status": "working", **more}
+            case tasks.Cancelled():
+                return {"status": "cancelled"}
+            case tasks.Completed(value=value):
+                with _Running("get", "read"):
+                    result = await self.answer(value)
+            case tasks.Failed(message=message):
+                shown = TextContent(type="text", text=message)
+                result = CallToolResult(content=[shown], is_error=True)
+            case _:
+                raise TypeError(f"get returned {state!r}, not how the task is.")
+        whole = result.model_dump(by_alias=True, mode="json", exclude_none=True)
+        return {"status": "completed", "result": whole}
 
-def _output(
-    name: str, shape: Any
-) -> tuple[str, TypeAdapter[Any] | None, JsonSchemaValue | None]:
-    if shape is File:
-        return "file", None, None
-    output, returns = "object", TypeAdapter[Any](shape)
-    result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-    if marks_file(result):
-        raise TypeError("a File is returned only by itself, as -> File.")
-    root = resolved(result, result)
-    if root.get("type") != "object":
-        output, returns = "value", TypeAdapter(create_model(name, result=(shape, ...)))
-        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-        result.pop("title")
-    _stated(result, "returns")
-    return output, returns, result
+
+def _crashed(name: str) -> MCPError:
+    """Log the error being handled, and return what the caller of ``name`` hears of it."""
+    crash = f"{name} failed. The app's logs have the cause, under {uuid4()}."
+    _logger.exception(crash)
+    return MCPError(INTERNAL_ERROR, crash)
 
 
 def _build(
@@ -712,7 +741,6 @@ def _build(
     page: bool = False,
     meta: Mapping[str, Any] | None = None,
     idempotent: bool | None = None,
-    task: bool = False,
     now: _Now | None = None,
 ) -> Tool:
     name: str = function.__name__
@@ -738,13 +766,6 @@ def _build(
     if untyped := [each for each in (*parameters, "return") if each not in hints]:
         raise TypeError(
             f"write the type of {', '.join(untyped)}, so callers know what to send and expect."
-        )
-    if task and now:
-        raise TypeError("task=True and now cannot go together.")
-    if task and not _is_async(function):
-        raise TypeError(
-            "write async def for task=True, because a def runs on a thread that "
-            "nothing can stop."
         )
     if now and effect != "read":
         raise TypeError("now is for app.fn.read.")
@@ -817,9 +838,8 @@ def _build(
             raise TypeError("write async def, because reading a File is awaited.")
         inline_bytes(schema)
 
-    output, returns, result = _output(name, hints["return"])
-
-    start = None
+    declared = _Function(arg_model=arguments, names=wire, effect=effect)
+    output = declared.gives(function, hints["return"])
     if now:
         asked = {k: v for k, v in schema["properties"].items() if k != "since"}
         event = {
@@ -828,14 +848,13 @@ def _build(
             "delivery": ["poll"],
             "inputSchema": {**schema, "properties": asked},
         }
-        start = _source(event, now, wire, result or {})
+        declared.start = _source(event, now, wire, declared.output_schema or {})
 
     ours: dict[str, Any] = {
         "sh.holon/fn": {
             "effect": effect,
             "output": output,
             "confirm": bool(confirm),
-            **({"task": True} if task else {}),
             **({"now": True} if now else {}),
         }
     }
@@ -849,15 +868,7 @@ def _build(
         title=title,
         description=description,
         parameters=schema,
-        fn_metadata=_Function(
-            arg_model=arguments,
-            names=wire,
-            effect=effect,
-            output_schema=result,
-            wrap_output=output == "value",
-            returns=returns,
-            start=start,
-        ),
+        fn_metadata=declared,
         is_async=_is_async(function),
         context_kwarg=context,
         resolved_params=resolved_params,
@@ -888,14 +899,9 @@ class _Events(Extension):
         self._sources = sources
 
     def methods(self) -> Sequence[MethodBinding]:
-        # The server refuses a poll whose Mcp-Name header does not hold its name, on the protocol versions that have
-        # the header. Holon lets a caller in by the access rule of the function that the header names.
-        poll: Method[Any, Any] = Method("events/poll", _Poll, Result, name_param="name")
         return [
             MethodBinding("events/list", PaginatedRequestParams, self._list),
-            poll.server_binding(
-                self._poll, protocol_versions=frozenset(MODERN_PROTOCOL_VERSIONS)
-            ),
+            named("events/poll", _Poll, "name", self._poll),
         ]
 
     async def _list(self, *_: Any) -> HandlerResult:
@@ -909,7 +915,7 @@ class _Events(Extension):
             raise MCPError(-32023, f"There is no event {name}.")
         since = {} if cursor in (None, _BEGINNING) else {"since": cursor}
         context = McpContext(request_context=ctx, mcp_server=self.server)
-        _call.set(Call(now=cursor is None))
+        _asks_now.set(cursor is None)
         try:
             read = await self.server.call_tool(
                 name, {**(poll.arguments or {}), **since}, context
@@ -930,6 +936,66 @@ class _Events(Extension):
             "hasMore": last != cursor,
             "nextPollMs": 10_000,
         }
+
+
+def _task(task_id: str, began: int, **state: object) -> dict[str, Any]:
+    at = datetime.fromtimestamp(began / 1000, UTC).isoformat()
+    now = datetime.now(UTC).isoformat()
+    held = {"taskId": task_id, "createdAt": at, "lastUpdatedAt": now, "ttlMs": None}
+    return {**held, **state}
+
+
+class _Tasks(Extension):
+    """Offers the functions declared with ``task`` as MCP's tasks, https://tasks.extensions.modelcontextprotocol.io."""
+
+    identifier = TASKS.identifier
+
+    def __init__(
+        self, starting: Mapping[str, _Function], changed: Callable[[], None]
+    ) -> None:
+        self._starting, self._changed = starting, changed
+
+    def methods(self) -> Sequence[MethodBinding]:
+        methods = ("tasks/get", "tasks/cancel")
+        return [named(each, TaskParams, "taskId", self._answer) for each in methods]
+
+    async def intercept_tool_call(
+        self,
+        params: CallToolRequestParams,
+        ctx: ServerRequestContext[Any, Any],
+        call_next: CallNext,
+    ) -> HandlerResult:
+        if params.name in self._starting:
+            try:
+                require_client_extension(ctx, self.identifier)
+            except MCPError as error:
+                needs = f"{params.name} answers with a task, so it needs a client that supports MCP tasks"
+                raise MCPError(error.error.code, needs, error.error.data) from None
+        return await call_next(ctx)
+
+    async def _answer(
+        self, ctx: ServerRequestContext[Any, Any], params: TaskParams
+    ) -> HandlerResult:
+        require_client_extension(ctx, self.identifier)
+        told = re.fullmatch(r"([^:]+):(\d{1,14}):(.+)", params.task_id, re.DOTALL)
+        if told is None or (declared := self._starting.get(told[1])) is None:
+            raise MCPError(INVALID_PARAMS, "Task not found")
+        name, id = f"{told[1]}'s task", told[3]
+        try:
+            assert declared.get is not None
+            state = await _run(_Running(name, "read"), declared.get, get_context(), id)
+            if state is None:
+                raise ToolError("Task not found")
+            if ctx.method == "tasks/get":
+                return _task(told[0], int(told[2]), **await declared.told(state))
+            if isinstance(state, tasks.Working) and (cancel := declared.cancel):
+                stopping = _Running("cancel", "destructive", self._changed)
+                await _run(stopping, cancel, get_context(), id)
+            return {}
+        except ToolError as error:
+            raise MCPError(INVALID_PARAMS, str(error)) from error
+        except Exception as error:
+            raise _crashed(name) from error
 
 
 class _Server(MCPServer[Any]):
@@ -972,9 +1038,7 @@ class _Server(MCPServer[Any]):
                 f"{name} asks its caller first, and this connection cannot carry the question."
             ) from error
         except UnexpectedToolError as error:
-            crash = f"{name} failed. The app's logs have the cause, under {uuid4()}."
-            _logger.exception(crash)
-            raise MCPError(INTERNAL_ERROR, crash) from error
+            raise _crashed(name) from error
         except ToolError as error:
             cause = error.__cause__
             if not isinstance(cause, ValidationError):
@@ -1065,7 +1129,7 @@ class App:
     def fn(self) -> _Fn:
         """Declares the functions this app offers: ``app.fn.read`` for one that changes nothing and
         ``app.fn.write`` for one that changes something; ``@app.fn`` is short for ``@app.fn.write``.
-        Each is the outermost decorator, and takes ``title``, ``page``, ``meta`` and ``task``. A write also takes
+        Only :func:`holon.tasks.task` goes above it. It takes ``title``, ``page`` and ``meta``. A write also takes
         ``idempotent``, and ``destructive=False``, which promises that it only adds: without it callers
         are told that it may destroy something. A function in another module is offered once that module
         is imported. It may take a ``Context`` first, which says who called.
@@ -1082,11 +1146,6 @@ class App:
         counts only for the question it was given to, so name in the question whatever must not change in
         between. A function with ``confirm`` runs only as a tool call; code it shares goes in an ordinary
         function.
-
-        Callers can start a function with ``task=True`` as a task, which goes on after they leave. Holon
-        keeps the task: the function is an ordinary ``async def`` that returns its value, runs once, and is
-        cancelled as any coroutine is, so that ``finally`` can await what it cleans up. A caller that awaits
-        it gets its value as from any other function.
 
         Callers can subscribe to a read with ``now``, an event source. It returns one list of rows, oldest
         first, each with an ``id`` that is its position: those after ``since``, or the first ones without
@@ -1140,7 +1199,10 @@ class App:
         Declare functions before using it.
         """
         extensions: list[Extension] = []
-        middleware: list[ServerMiddleware[Any]] = [_accept_without_content, Calls()]
+        middleware: list[ServerMiddleware[Any]] = [
+            _accept_without_content,
+            until_the_caller_expires,
+        ]
         if (page := self.page) is not None:
             built, flat = page / "mcp" / "index.html", page / "index.html"
 
@@ -1159,13 +1221,18 @@ class App:
         if any(marks_file(tool.parameters) for tool in tools):
             extensions.append(files := Files(tools))
             middleware.append(files.list_tools)
-        sources = {
-            tool.name: tool.fn_metadata.start
+        declared = {
+            tool.name: tool.fn_metadata
             for tool in tools
-            if isinstance(tool.fn_metadata, _Function) and tool.fn_metadata.start
+            if isinstance(tool.fn_metadata, _Function)
         }
-        if sources:
+        for name, it in declared.items():
+            if not it.outermost:
+                raise TypeError(f"{name}: only task goes above app.fn.")
+        if sources := {name: it.start for name, it in declared.items() if it.start}:
             extensions.append(events := _Events(sources))
+        if starting := {name: it for name, it in declared.items() if it.get}:
+            extensions.append(_Tasks(starting, self._changes.tell))
         server = _Server(
             **self._options,
             tools=tools,

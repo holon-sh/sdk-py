@@ -28,12 +28,14 @@ from relay import Happened, Poll, Polled
 from typing_extensions import TypedDict
 
 from holon._events import EventsListRequest, EventsPage
+from holon._tasks import TASKS
 from holon.app import App, Cursor, ToolError
 from holon.client import Event, subscribe, watch
 from holon.context import Context
 from holon.files import File, MaxSize
 from holon.serve import App as Serve
 from holon.serve import _asgi
+from holon.tasks import Completed, task
 from holon.testing import connect
 
 
@@ -242,14 +244,8 @@ async def test_a_row_that_the_contract_does_not_allow_is_refused(monkeypatch):
 
 
 @asynchronous
-async def test_a_function_says_that_it_is_an_event_source_or_a_task():
+async def test_a_function_says_that_it_is_an_event_source():
     app = shop()
-
-    @app.fn.read(task=True)
-    async def count() -> int:
-        """Count."""
-        return 1
-
     async with connect(app) as client:
         listed = {tool.name: tool for tool in await client.tools.list()}
         marks = {name: tool.meta["sh.holon/fn"] for name, tool in listed.items()}
@@ -259,7 +255,6 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
             "confirm": False,
             "now": True,
         }
-        assert marks["count"]["task"] is True
         assert marks["place"].keys() == {"effect", "output", "confirm"}
         schema = listed["order_placed"].input_schema
         assert schema["properties"]["since"] == {"type": "string"}
@@ -281,7 +276,12 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
 async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
     app = shop()
 
-    @app.fn.read(now=lambda: None)
+    async def elsewhere() -> str:
+        async with connect(shop()) as it:  # which runs in this process too
+            read = await it.tools.call("order_placed", {"store": "sf"})
+        return read.content[0].text
+
+    @app.fn.read(now=elsewhere)
     async def quiet(since: Cursor | None = None) -> Page:
         """Say nothing."""
         return {}
@@ -309,6 +309,7 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
         assert await poll(cursor="9") == (["10"], "10", True)
         assert await poll(cursor="10") == ([], "10", False)
         assert await poll("quiet", cursor="start", arguments={}) == ([], "start", False)
+        assert await poll("quiet", arguments={}) == ([], "[]", False)
 
         app.closed = True
         assert [await refused(), await refused(cursor="8")] == [-32024, -32024]
@@ -344,18 +345,35 @@ class Two(TypedDict):
     names: list[str]
 
 
+def packed(ctx: Context, id: str) -> Completed[int]:
+    return Completed(1)
+
+
 @asynchronous
-async def test_a_poll_whose_header_names_another_function_is_refused():
+async def test_a_request_whose_header_names_another_function_is_refused():
     # Holon checks the access rule of the function that the header names.
-    request = mcp_request(
-        "events/poll", {"name": "order_placed", "arguments": {"store": "sf"}}
-    )
-    server = Serve(shop().server)
-    async with served(_asgi(server)) as origin, httpx2.AsyncClient() as web:
-        for name, status in (("order_placed", 200), ("count", 400)):
-            request["headers"]["mcp-name"] = name
-            answer = await web.post(f"{origin}/mcp", **request)
-            assert answer.status_code == status, (name, answer.text)
+    app = shop()
+
+    @task(get=packed)
+    @app.fn.write
+    def pack() -> str:
+        """Pack."""
+        return "a"
+
+    poll = {"name": "order_placed", "arguments": {"store": "sf"}}
+    able, held = {"extensions": {TASKS.identifier: {}}}, {"taskId": "pack:1:a"}
+    server = _asgi(Serve(app.server))
+    async with served(server) as origin, httpx2.AsyncClient() as web:
+        for method, params, named in (
+            ("tasks/get", held, "pack:1:a"),
+            ("tasks/cancel", held, "pack:1:a"),
+            ("events/poll", poll, "order_placed"),
+        ):
+            request = mcp_request(method, params, capabilities=able)
+            for name, status in ((named, 200), ("count", 400)):
+                request["headers"]["mcp-name"] = name
+                answer = await web.post(f"{origin}/mcp", **request)
+                assert answer.status_code == status, (method, name, answer.text)
         del request["headers"]["mcp-protocol-version"]
         answer = await web.post(f"{origin}/mcp", **request)
         assert '"code":-32601' in answer.text, "an older version has no such header"
@@ -368,7 +386,6 @@ REFUSED = {
     "rows that each have an id": (Cursor | None, list[NoId], {}),
     "by the same names": (Cursor | None, ROWS, {"now": lambda since: 1}),
     "a Context before them, by position": (Cursor | None, ROWS, {"now": named}),
-    "cannot go together": (Cursor | None, ROWS, {"task": True}),
     "a subscription carries no File": (Cursor | None, ROWS, {"store": SMALL}),
 }
 

@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from functools import partial
+from functools import cache, partial
 from operator import attrgetter, methodcaller
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +51,7 @@ from holon.client import Link, prepare
 from holon.context import Caller, Context, Principal, RequestContext, get_context
 from holon.serve import App as Served
 from holon.serve import _asgi, load
+from holon.tasks import Completed, task
 from holon.testing import ToolCallError, accept, connect, decline
 
 ACTOR = {"sub": "bot"}
@@ -451,17 +452,26 @@ def größe() -> str:
     return ""
 
 
+def exported(ctx: Context, id: str) -> Completed[int] | Completed[str]:
+    return Completed(id)
+
+
 def spread(*it: str) -> str:
     """Spread."""
     return ""
 
 
-def guarded(fn):
-    @print
-    @fn.read
+def guarded(within):
+    app = offering()
+
+    @cache
+    @within
+    @app.fn.read
     def find() -> str:
         """Find."""
         return ""
+
+    return app.server
 
 
 User = TypeAliasType("User", Annotated[str, Resolve(lambda: "ada")])
@@ -546,10 +556,14 @@ def bad_header(
             "the function's",
         ),
         (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
-        (guarded, "outermost"),
+        (lambda _: guarded(lambda fn: fn), "find: only task goes above app.fn"),
+        (lambda _: guarded(task(get=exported)), "find: only task goes above app.fn"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
-        (lambda fn: fn.write(task=True)(giving()), "write async def for task=True"),
+        (lambda _: task(get=exported)(giving()), "task right above app.fn"),
+        (lambda fn: task(get=exported)(cache(fn.read(giving()))), "right above app.fn"),
+        (lambda fn: task(get=lambda ctx, id: None)(fn.read(giving())), "Completed"),
+        (lambda fn: task(get=exported)(fn.read(giving(int))), "return the id"),
         (lambda fn: fn.write(now=lambda: 1)(giving()), "now is for app.fn.read"),
         (lambda _: taking(Cursor | None), "is the parameter since"),
     ],
@@ -559,6 +573,12 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
 ):
     with pytest.raises(TypeError, match=message):
         declare(offering().fn)
+
+
+def test_callers_of_a_task_get_any_of_the_types_that_its_get_names():
+    started = task(get=exported)(offering().fn.read(giving()))
+    result = started.__holon__.output_schema["properties"]["result"]
+    assert [each["type"] for each in result["anyOf"]] == ["integer", "string"]
 
 
 def test_a_question_says_something():
@@ -840,8 +860,9 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
                 partial(catalog.tools.call, "clear"),
                 partial(catalog.tools.call, prepare(catalog.clear)),
                 partial(catalog.tasks.start, "clear"),
+                partial(catalog.tasks.cancel, "clear:1:a"),
             ]:
-                refusal = "order is declared read and called catalog.clear, which may be destructive"
+                refusal = r"declared read and called catalog.(clear|tasks/cancel), which may be d"
                 with pytest.raises(RuntimeError, match=refusal):
                     await order(read, call)
         reserve = partial(apps.catalog.reserve, quantity=1)

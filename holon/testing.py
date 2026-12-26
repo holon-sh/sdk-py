@@ -45,9 +45,10 @@ from mcp.types import Tool as ListedTool
 from starlette.types import ASGIApp
 
 from holon import context as _context
+from holon._tasks import CreateTaskResult
 from holon.app import App, _Function
 from holon.client import App as Peer
-from holon.client import Binding, Link, ToolCallError, _Options
+from holon.client import Binding, Link, ToolCallError, _Options, _Tasks
 from holon.context import Caller, RequestContext
 from holon.files._client import downloads
 from holon.files._file import File, b64url
@@ -135,6 +136,17 @@ class _Tools:
         request_state: str | None = None,
     ) -> CallToolResult | InputRequiredResult:
         """Call a tool by its name and return the whole result."""
+        return await self._answering(
+            name,
+            lambda app: app.tools.call(
+                name,
+                arguments,
+                input_responses=input_responses,
+                request_state=request_state,
+            ),
+        )
+
+    async def _answering(self, name: str, call: Callable[[Peer], Awaitable[R]]) -> R:
         elicit, asked = self._connected._elicit, False
         if (confirm := self._connected._confirm) is not None:
             expected, typed = confirm
@@ -151,14 +163,9 @@ class _Tools:
                     content={} if typed is None else {"confirmation": typed},
                 )
 
-        result = await self._peer(elicit).tools.call(
-            name,
-            arguments,
-            input_responses=input_responses,
-            request_state=request_state,
-        )
-        ran = isinstance(result, CallToolResult) and not result.is_error
-        if ran and confirm is not None and not asked:
+        result = await call(self._peer(elicit))
+        refused = getattr(result, "is_error", isinstance(result, InputRequiredResult))
+        if not refused and confirm is not None and not asked:
             raise AssertionError(
                 f"Expected confirmation prompt {confirm[0]!r}, "
                 f"but {name} completed without asking."
@@ -231,7 +238,10 @@ class Connected:
         **kwargs: P.kwargs,
     ) -> R: ...
     async def call(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        """Call a declared function over MCP HTTP and hydrate its typed return value."""
+        """Call a declared function over MCP HTTP and hydrate its typed return value.
+
+        For a function with ``task`` that is the id its callers get, which ``tasks.get`` takes.
+        """
         tool: Tool | None = getattr(fn, "__holon__", None)
         if tool is None or self._offered.get(tool.name) is not tool:
             raise TypeError(f"{fn!r} is not a function that this app's fn returned.")
@@ -260,7 +270,11 @@ class Connected:
             explicit = _holding(files, send(exclude_unset=True))
             model.model_validate(explicit)
             arguments = explicit
-        result = await self.tools.call(tool.name, arguments)
+        result = await self.tools._answering(
+            tool.name, lambda app: app.tasks.start(tool.name, arguments)
+        )
+        if isinstance(result, CreateTaskResult):
+            return result.task_id
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
         if (returns := declared.returns) is None:
@@ -304,6 +318,11 @@ class Connected:
     def tools(self) -> _Tools:
         """The app's tools by name: ``tools.call`` returns the whole result, and ``tools.list`` every tool."""
         return _Tools(self)
+
+    @property
+    def tasks(self) -> _Tasks:
+        """The app's tasks by id: ``tasks.get`` returns how one is, with its result or error."""
+        return self.tools._peer(self._elicit).tasks
 
 
 @asynccontextmanager

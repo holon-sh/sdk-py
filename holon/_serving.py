@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -41,12 +41,14 @@ class Call:
     now: bool = False
     cancelled: bool = False
     _running: asyncio.Task[Any] | None = None
+    _cancelled_running: bool = False
 
     def cancel(self) -> None:
         """Cancel the function once. A cancel scope would also cancel each await that cleans up after it."""
         if not self.cancelled:
             self.cancelled = True
             if self._running is not None:
+                self._cancelled_running = True
                 self._running.cancel()
 
     @contextmanager
@@ -54,16 +56,15 @@ class Call:
         """Run the function inside. If :meth:`cancel` ends it, what follows runs."""
         task = asyncio.current_task()
         assert task is not None
-        others = task.cancelling()
         self._running = task
         try:
             yield
         except asyncio.CancelledError:
-            if not self.cancelled or task.cancelling() - 1 > others:
+            if not self._cancelled_running or task.cancelling() > 1:
                 raise
         finally:
             self._running = None
-            if self.cancelled:
+            if self._cancelled_running:
                 task.uncancel()
 
 
@@ -90,7 +91,7 @@ class Calls:
     async def _answer(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
     ) -> HandlerResult:
-        meta: Mapping[str, Any] = ctx.meta or {}
+        meta = ctx.meta or {}
         if meta.get(TASK):
             raise MCPError(
                 INVALID_PARAMS,
@@ -105,14 +106,14 @@ class Calls:
             return await call_next(ctx)
         finally:
             call.reset(within)
-            if isinstance(run, str):
-                self._held.pop(run, None)
+            if isinstance(run, str) and self._held.get(run) is current:
+                del self._held[run]
 
     async def _cancel(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
     ) -> HandlerResult:
-        held = self._held.get(str((ctx.params or {}).get("taskId")))
-        if held is not None:
+        task_id = (ctx.params or {}).get("taskId")
+        if isinstance(task_id, str) and (held := self._held.get(task_id)) is not None:
             held.cancel()
             return {"resultType": "complete"}
         try:
@@ -131,8 +132,10 @@ async def _until_the_caller_expires(
         return await call_next(ctx)
     with anyio.move_on_after(max(0, request.expires_at - time.time())):
         return await call_next(ctx)
-    meta = {SUBSCRIPTION_ID_META_KEY: ctx.request_id}
-    return {"resultType": "complete", "_meta": meta}
+    return {
+        "resultType": "complete",
+        "_meta": {SUBSCRIPTION_ID_META_KEY: ctx.request_id},
+    }
 
 
 class Changes(InMemorySubscriptionBus):

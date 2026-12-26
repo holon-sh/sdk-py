@@ -21,12 +21,15 @@ from generated import index
 from helpers import asynchronous, served
 from jsonschema import validate
 from mcp import Client
+from mcp.server import ServerRequestContext
 from mcp.server.apps import APP_MIME_TYPE
 from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Resolve
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     INTERNAL_ERROR,
+    INVALID_PARAMS,
+    METHOD_NOT_FOUND,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     ElicitationCapability,
     ElicitResult,
@@ -45,6 +48,7 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
+from holon._serving import RUN, Call, Calls
 from holon.app import App, Context, Cursor, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import Link, prepare
@@ -1200,3 +1204,112 @@ async def test_a_failure_of_another_app_is_not_mistaken_for_a_refusal():
         assert (await client.tools.call("relay", {"it": "refused"})).is_error
         with pytest.raises(MCPError, match="look failed"):
             await client.tools.call("relay", {"it": "lost"})
+
+
+@asynchronous
+async def test_call_running_propagates_outer_cancellation_and_tracks_uncancel():
+    # Normal Call.cancel() suppresses cancellation and uncancels once.
+    call, entered = Call(), asyncio.Event()
+
+    async def normal():
+        with call.running():
+            entered.set()
+            await asyncio.sleep(10)
+        return asyncio.current_task().cancelling()
+
+    t = asyncio.create_task(normal())
+    await entered.wait()
+    call.cancel()
+    assert await t == 0
+
+    # Pre-existing outer cancel (with Call.cancel() inside or before running())
+    # and external cancel during running() (with or without Call.cancel()) all propagate.
+    for mode in ("pre_inside", "pre_before", "during_both", "during_ext"):
+        c, started, seen = Call(), asyncio.Event(), []
+        if mode == "pre_before":
+            c.cancel()
+
+        async def worker(mode=mode, c=c, started=started, seen=seen):
+            try:
+                if mode.startswith("pre_"):
+                    try:
+                        await asyncio.sleep(10)
+                    except asyncio.CancelledError:
+                        with c.running():
+                            if mode == "pre_inside":
+                                c.cancel()
+                                await asyncio.sleep(0)
+                        raise
+                else:
+                    with c.running():
+                        started.set()
+                        await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                seen.append(asyncio.current_task().cancelling())
+                raise
+
+        t = asyncio.create_task(worker())
+        await (started.wait() if mode.startswith("during_") else asyncio.sleep(0))
+        t.cancel()
+        if mode == "during_both":
+            c.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        assert seen == [1], mode
+
+
+@asynchronous
+async def test_calls_cancel_ignores_missing_task_id_and_preserves_duplicate_run():
+    calls = Calls()
+
+    def ctx(method, *, params=None, meta=None):
+        return ServerRequestContext(
+            request_id=1,
+            session=None,
+            lifespan_context=None,
+            method=method,
+            params=params,
+            meta=meta,
+            protocol_version="2025-11-25",
+        )
+
+    async def missing(_):
+        raise MCPError(METHOD_NOT_FOUND, "missing")
+
+    async def gate(done, mark=None):
+        if mark:
+            mark.set()
+        await done.wait()
+        return {"resultType": "complete"}
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    held = asyncio.create_task(
+        calls(ctx("tools/call", meta={RUN: "None"}), lambda _: gate(release, entered))
+    )
+    await entered.wait()
+    for params in (None, {}, {"taskId": None}, {"taskId": 123}):
+        with pytest.raises(MCPError) as exc:
+            await calls(ctx("tasks/cancel", params=params), missing)
+        assert exc.value.error.code == INVALID_PARAMS
+    assert not calls._held["None"].cancelled
+    release.set()
+    await held
+
+    ready, done1, done2 = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    t1 = asyncio.create_task(
+        calls(ctx("tools/call", meta={RUN: "dup"}), lambda _: gate(done1, ready))
+    )
+    await ready.wait()
+    t2 = asyncio.create_task(
+        calls(ctx("tools/call", meta={RUN: "dup"}), lambda _: gate(done2))
+    )
+    await asyncio.sleep(0)
+    done1.set()
+    await t1
+    assert await calls(ctx("tasks/cancel", params={"taskId": "dup"}), missing) == {
+        "resultType": "complete"
+    }
+    assert calls._held["dup"].cancelled
+    done2.set()
+    await t2
+    assert "dup" not in calls._held

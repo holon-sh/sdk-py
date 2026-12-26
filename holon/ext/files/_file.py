@@ -6,13 +6,14 @@ import mimetypes
 import os
 import re
 from collections import Counter
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
 
 import anyio
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ClientCapabilities, ServerCapabilities
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -21,11 +22,23 @@ from pydantic import (
     GetJsonSchemaHandler,
 )
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import CoreSchema, core_schema
+from pydantic_core import CoreSchema, PydanticSerializationError, core_schema
 
+EXTENSION = "io.modelcontextprotocol/files"
 _CHUNK = 1 << 16
 # Folders and Windows drives, and a name that is itself a folder.
 _FOLDER = re.compile(r"\A(.*[/\\])?([A-Za-z]:)*(\.\.?\Z)?", re.DOTALL)
+
+
+def b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def declared(
+    capabilities: ClientCapabilities | ServerCapabilities | None,
+) -> Mapping[str, Any] | None:
+    settings = ((capabilities and capabilities.extensions) or {}).get(EXTENSION)
+    return None if settings is None or "revision" in settings else settings
 
 
 class File:
@@ -82,14 +95,13 @@ class File:
             )
 
     async def _chunks(self) -> AsyncIterator[bytes]:
-        source = self._source
-        if isinstance(source, bytes):
-            yield source
-        elif isinstance(source, AsyncIterable):
-            async for chunk in source:
+        if isinstance(self._source, bytes):
+            yield self._source
+        elif isinstance(self._source, AsyncIterable):
+            async for chunk in self._source:
                 yield chunk
         else:
-            async with await anyio.open_file(source, "rb") as reader:
+            async with await anyio.open_file(self._source, "rb") as reader:
                 while chunk := await reader.read(_CHUNK):
                     yield chunk
 
@@ -114,7 +126,7 @@ class File:
             core_schema.with_info_plain_validator_function(_received),
             core_schema.is_instance_schema(cls),
             serialization=core_schema.plain_serializer_function_ser_schema(
-                _sent, info_arg=True
+                lambda file, info: note_file(info.context, file), info_arg=True
             ),
         )
 
@@ -146,6 +158,17 @@ class File:
 def described(file: File, file_id: str) -> dict[str, Any]:
     named = {} if file.name is None else {"name": file.name}
     return {"id": file_id, **named, "mimeType": file.mime_type, "size": file.size}
+
+
+def note_file(files: dict[str, File] | None, value: Any) -> dict[str, Any]:
+    if not isinstance(value, File):
+        raise PydanticSerializationError(
+            f"Unable to serialize unknown type: {type(value)}"
+        )
+    entry = described(value, uuid4().hex)
+    if files is not None:
+        files[entry["id"]] = value
+    return entry
 
 
 def marks_file(schema: object) -> bool:
@@ -186,17 +209,6 @@ def file_ids(arguments: object) -> Counter[str]:
             sent = "data" in node or node.get("size") == 0
             found[str(node.get("id"))] += "mimeType" in node and sent
     return found
-
-
-def noted(file: File, files: dict[str, File] | None) -> dict[str, Any]:
-    entry = described(file, uuid4().hex)
-    if files is not None:
-        files[entry["id"]] = file
-    return entry
-
-
-def _sent(file: File, info: core_schema.SerializationInfo) -> dict[str, Any]:
-    return noted(file, info.context)
 
 
 class _Rule:

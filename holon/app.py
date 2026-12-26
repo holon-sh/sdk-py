@@ -147,9 +147,8 @@ from holon.context import (
     _Running,
     get_context,
 )
-from holon.ext.files._file import File, file_ids, marks_file
+from holon.ext.files._file import EXTENSION, File, file_ids, marks_file
 from holon.ext.files._server import Files, inline_bytes, returned, unread
-from holon.ext.files._wire import EXTENSION
 
 __all__ = [
     "App",

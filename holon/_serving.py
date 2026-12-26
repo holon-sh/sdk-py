@@ -21,7 +21,7 @@ from mcp.server.subscriptions import (
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, METHOD_NOT_FOUND
 
-from holon._started import NOT_A_TASK, TASK
+from holon._tasks import NOT_A_TASK, TASK
 from holon._watch import CHANGES
 from holon.context import _request
 

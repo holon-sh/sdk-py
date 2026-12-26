@@ -2,20 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import random
+
 import httpx2
+from mcp import types
 from mcp.client.subscriptions import SubscriptionLost
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
-from mcp.types import (
-    CONNECTION_CLOSED,
-    INTERNAL_ERROR,
-    REQUEST_TIMEOUT,
-    CallToolResult,
-    ElicitRequest,
-    ErrorData,
-    InputRequiredResult,
-    TextContent,
-)
 
 
 class ToolCallError(ToolError, RuntimeError):
@@ -29,25 +23,25 @@ class ToolCallError(ToolError, RuntimeError):
     """
 
     def __init__(
-        self, app: str, tool: str, result: CallToolResult | InputRequiredResult
+        self,
+        app: str,
+        tool: str,
+        result: types.CallToolResult | types.InputRequiredResult,
     ) -> None:
         self.result = result
-        if isinstance(result, InputRequiredResult):
+        if isinstance(result, types.InputRequiredResult):
             message = "additional input required"
             detail = " ".join(
-                f"{request.params.message} {getattr(request.params, 'url', '')}".strip()
-                for request in (result.input_requests or {}).values()
-                if isinstance(request, ElicitRequest)
+                f"{req.params.message} {getattr(req.params, 'url', '')}".strip()
+                for req in (result.input_requests or {}).values()
+                if isinstance(req, types.ElicitRequest)
             )
         else:
             message = "tool failed"
             detail = next(
-                (part.text for part in result.content if isinstance(part, TextContent)),
-                "",
+                (p.text for p in result.content if isinstance(p, types.TextContent)), ""
             )
-        if detail:
-            message = f"{message}: {detail}"
-        super().__init__(f"{app}.{tool}: {message}")
+        super().__init__(f"{app}.{tool}: {message}{f': {detail}' if detail else ''}")
 
 
 class _TaskError(ToolError, RuntimeError):
@@ -90,7 +84,7 @@ class TaskLimitError(_TaskError):
 class Rejected(MCPError):
     """A failure that came with an HTTP status, which says more than its code does."""
 
-    def __init__(self, error: ErrorData, status: int) -> None:
+    def __init__(self, error: types.ErrorData, status: int) -> None:
         super().__init__(error.code, error.message, error.data)
         self.status = status
 
@@ -100,6 +94,21 @@ def passing(error: Exception) -> bool:
     if isinstance(error, Rejected):
         return error.status >= 500 or error.status in (408, 425, 429)
     if isinstance(error, MCPError):
-        codes = (INTERNAL_ERROR, CONNECTION_CLOSED, REQUEST_TIMEOUT)
-        return error.error.code in codes
+        return error.error.code in (
+            types.INTERNAL_ERROR,
+            types.CONNECTION_CLOSED,
+            types.REQUEST_TIMEOUT,
+        )
     return isinstance(error, (httpx2.TransportError, SubscriptionLost, TimeoutError))
+
+
+class Waits:
+    """Growing waits between attempts, spread out so that clients of one server do not return together."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    async def next(self) -> None:
+        longest = min(0.5 * 2 ** min(self.count, 6), 30)
+        self.count += 1
+        await asyncio.sleep(random.uniform(longest / 2, longest))

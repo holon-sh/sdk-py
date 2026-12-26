@@ -25,8 +25,7 @@ from mcp.types import (
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 
-from holon._errors import passing
-from holon._waits import Waits
+from holon._errors import Waits, passing
 
 EVENTS = "io.modelcontextprotocol/events"
 STREAM = "events/stream"

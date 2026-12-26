@@ -15,7 +15,6 @@ from collections.abc import (
 )
 from contextlib import (
     AbstractAsyncContextManager,
-    AbstractContextManager,
     aclosing,
     asynccontextmanager,
     nullcontext,
@@ -41,54 +40,23 @@ from typing import (
 )
 
 import httpx2
-from mcp import Client
+from mcp import Client, types
 from mcp.client import Transport
 from mcp.client.extension import ClientExtension, advertise
 from mcp.client.session import ClientRequestContext
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared import inbound
 from mcp.shared.exceptions import MCPError
-from mcp.shared.inbound import (
-    MCP_METHOD_HEADER,
-    MCP_NAME_HEADER,
-    MCP_PROTOCOL_VERSION_HEADER,
-    encode_header_value,
-)
 from mcp.shared.message import ClientMessageMetadata, SessionMessage
-from mcp.types import (
-    CLIENT_CAPABILITIES_META_KEY,
-    CLIENT_INFO_META_KEY,
-    HEADER_MISMATCH,
-    INTERNAL_ERROR,
-    LATEST_PROTOCOL_VERSION,
-    PROTOCOL_VERSION_META_KEY,
-    CallToolRequest,
-    CallToolRequestParams,
-    CallToolResult,
-    ContentBlock,
-    ElicitRequest,
-    ElicitRequestParams,
-    ElicitResult,
-    EmptyResult,
-    Implementation,
-    InputRequiredResult,
-    InputResponses,
-    JSONRPCRequest,
-    ListToolsResult,
-    PaginatedRequestParams,
-    RequestParamsMeta,
-    Result,
-    Tool,
-    ToolAnnotations,
-)
 from opentelemetry import propagate
 from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 import holon.context as _holon_context
+from holon import _errors, _events, _tasks
 from holon._errors import (
     NotATask,
-    Rejected,
     TaskCancelled,
     TaskGone,
     TaskInterrupted,
@@ -96,44 +64,22 @@ from holon._errors import (
     TaskTimedOut,
     ToolCallError,
 )
-from holon._events import (
-    EVENTS,
-    STREAM,
-    Event,
-    EventsListRequest,
-    EventsPage,
-    Frames,
-    ListedEvent,
-    Subscription,
-    frames_of,
-    subscribed,
-)
-from holon._generated import (
-    Caller,
-    Generated,
-    definition,
-    named,
-    validate,
-)
-from holon._started import TASK, Done, Task, Working, unstarted
+from holon._events import Event, ListedEvent, Subscription
+from holon._generated import Generated, definition, named, validate
 from holon._tasks import (
-    CALLED,
-    DETAILED,
-    STARTED,
-    TASKS,
     CancelledTask,
     CompletedTask,
     CreateTaskResult,
     DetailedTask,
+    Done,
     FailedTask,
     InputRequiredTask,
-    TaskParams,
-    TaskRequest,
-    UpdateParams,
+    Task,
+    Working,
     WorkingTask,
 )
 from holon._watch import CHANGES, watching
-from holon.context import _check_call, _Effect, _refuse, _request
+from holon.context import _check_call, _refuse, _request
 from holon.ext.files._client import FILES, Written, repeatable
 
 __all__ = [
@@ -180,8 +126,13 @@ Output = TypeVar("Output")
 Output_co = TypeVar("Output_co", covariant=True, default=object)
 Row_co = TypeVar("Row_co", covariant=True, default=object)
 Row = TypeVar("Row")
-Reply = TypeVar("Reply", bound=Result)
+Reply = TypeVar("Reply", bound=types.Result)
 Opened = TypeVar("Opened")
+Page = TypeVar("Page", bound=types.PaginatedResult)
+Item = TypeVar("Item")
+Extra = TypeVar("Extra")
+
+_Identity: TypeAlias = tuple[str, str | None] | Literal["app"]
 
 
 class Binding(TypedDict):
@@ -202,7 +153,7 @@ class CompleteResult(Protocol, Generic[Output]):
     result_type: Literal["complete"]
     is_error: Literal[False]
     structured_content: Output
-    content: list[ContentBlock]
+    content: list[types.ContentBlock]
     meta: dict[str, object] | None
 
 
@@ -212,11 +163,11 @@ class ErrorResult(Protocol):
     result_type: Literal["complete"]
     is_error: Literal[True]
     structured_content: object
-    content: list[ContentBlock]
+    content: list[types.ContentBlock]
     meta: dict[str, object] | None
 
 
-ToolResult: TypeAlias = CompleteResult[Output] | ErrorResult | InputRequiredResult
+ToolResult: TypeAlias = CompleteResult[Output] | ErrorResult | types.InputRequiredResult
 
 
 class _Mark:
@@ -249,25 +200,13 @@ class ToolCall(dict[str, object], Generic[Output_co]):
 
 
 @dataclass(frozen=True)
-class _UserIdentity:
-    subject: str
-    actor: str | None = None
-
-
-@dataclass(frozen=True)
-class _AppIdentity:
-    pass
-
-
-_Identity: TypeAlias = _UserIdentity | _AppIdentity
-
-
-@dataclass(frozen=True)
 class _Options:
     override: _Identity | None = None
     timeout: float | None = None
-    meta: RequestParamsMeta | None = None
-    elicit: Callable[[ElicitRequestParams], Awaitable[ElicitResult]] | None = None
+    meta: types.RequestParamsMeta | None = None
+    elicit: (
+        Callable[[types.ElicitRequestParams], Awaitable[types.ElicitResult]] | None
+    ) = None
 
 
 @dataclass(frozen=True)
@@ -290,14 +229,13 @@ class Link:
             subject: The person's ``principal.subject``.
             actor: The app acting for ``subject``, when it is not this app. Empty strings are omitted.
         """
-        trimmed = subject.strip()
-        if not trimmed:
+        if not (trimmed := subject.strip()):
             raise ValueError("act_as requires a non-empty subject")
-        return self._calling_as(_UserIdentity(trimmed, (actor or "").strip() or None))
+        return self._calling_as((trimmed, (actor or "").strip() or None))
 
     def as_app(self) -> Link:
         """Return a link calling as this application itself, with no user principal."""
-        return self._calling_as(_AppIdentity())
+        return self._calling_as("app")
 
     def _calling_as(self, override: _Identity) -> Link:
         if self.bindings is not None:
@@ -313,41 +251,45 @@ class _HolonAuth(httpx2.Auth):
         self._token = token
         self._request = None if override is not None else _request.get()
 
+    def _context_token(self) -> str | None:
+        current = self._request
+        if current is None:
+            if _holon_context._serving_on_platform > 0:
+                raise RuntimeError(
+                    "Cannot call an environment-bound dependency outside an active request without act_as(...) or as_app()."
+                )
+            return None
+        if current.ended or not current.token:
+            if current.ended and current.token and current.authenticated:
+                raise RuntimeError(
+                    "Cannot call an environment-bound dependency after its request has ended without act_as(...) or as_app()."
+                )
+            return None
+        if current.expires_at is not None and time.time() >= current.expires_at:
+            _refuse(
+                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with act_as(...) or as_app().",
+                ToolError,
+            )
+        return current.token
+
     def auth_flow(
         self, request: httpx2.Request
     ) -> Generator[httpx2.Request, httpx2.Response, None]:
         if self._token:
             request.headers["Authorization"] = f"Bearer {self._token}"
-        if isinstance(self._override, _UserIdentity):
-            request.headers["X-Holon-Subject"] = self._override.subject
-            if self._override.actor is not None:
-                request.headers["X-Holon-Actor"] = self._override.actor
-        elif not isinstance(self._override, _AppIdentity):
-            current = self._request
-            if current is None:
-                if _holon_context._serving_on_platform > 0:
-                    raise RuntimeError(
-                        "Cannot call an environment-bound dependency outside an active request without act_as(...) or as_app()."
-                    )
-            elif current.ended:
-                if current.token and current.authenticated:
-                    raise RuntimeError(
-                        "Cannot call an environment-bound dependency after its request has ended without act_as(...) or as_app()."
-                    )
-            elif current.token:
-                if current.expires_at is not None and time.time() >= current.expires_at:
-                    _refuse(
-                        "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with act_as(...) or as_app().",
-                        ToolError,
-                    )
-                request.headers["X-Holon-Context"] = current.token
+        if isinstance(self._override, tuple):
+            request.headers["X-Holon-Subject"] = self._override[0]
+            if self._override[1] is not None:
+                request.headers["X-Holon-Actor"] = self._override[1]
+        elif self._override is None and (context := self._context_token()):
+            request.headers["X-Holon-Context"] = context
         yield request
 
 
-async def _declare_elicitation(
-    context: ClientRequestContext, params: ElicitRequestParams
-) -> ElicitResult:
-    return ElicitResult(action="decline")
+async def _decline(
+    context: ClientRequestContext, params: types.ElicitRequestParams
+) -> types.ElicitResult:
+    return types.ElicitResult(action="decline")
 
 
 @asynccontextmanager
@@ -371,87 +313,24 @@ async def _plainly(
         raise failure
 
 
-async def _listed(
-    client: Client, meta: RequestParamsMeta | None
-) -> AsyncIterator[Tool]:
+async def _paginate(
+    method: str,
+    meta: types.RequestParamsMeta | None,
+    fetch: Callable[[types.PaginatedRequestParams], Awaitable[Page]],
+    items: Callable[[Page], Sequence[Item]],
+) -> AsyncIterator[Item]:
     cursor: str | None = None
     seen: set[str] = set()
     for _ in range(1000):
-        params = PaginatedRequestParams(cursor=cursor, _meta=meta)
-        page = await client.session.list_tools(params=params)
-        for tool in page.tools:
-            yield tool
-        if page.next_cursor is None:
+        page = await fetch(types.PaginatedRequestParams(cursor=cursor, _meta=meta))
+        for item in items(page):
+            yield item
+        if (cursor := page.next_cursor) is None:
             return
-        if page.next_cursor in seen:
-            raise RuntimeError(
-                f"tools/list pagination repeated cursor {page.next_cursor!r}"
-            )
-        seen.add(page.next_cursor)
-        cursor = page.next_cursor
-    raise RuntimeError("tools/list pagination exceeded page limit")
-
-
-async def _send(
-    client: Client,
-    label: str,
-    name: str,
-    written: Written,
-    options: _Options,
-    decode: TypeAdapter[Reply],
-    responses: InputResponses | None,
-    state: str | None,
-    marks: Mapping[str, object] | None,
-) -> Reply:
-    elicit = options.elicit
-    meta = options.meta
-    if marks:
-        meta = cast(RequestParamsMeta, {**(meta or {}), **marks})
-    answered = 0
-    refreshed = False
-    ready = False
-    while True:
-        try:
-            if not ready:
-                arguments, ready = await written.inlined(client, label)
-            result = await client.session.send_request(
-                CallToolRequest(
-                    params=CallToolRequestParams(
-                        name=name,
-                        arguments=arguments,
-                        input_responses=responses,
-                        request_state=state,
-                        _meta=meta,
-                    )
-                ),
-                decode,
-            )
-        except Exception as error:
-            if (
-                isinstance(error, MCPError)
-                and error.error.code == HEADER_MISMATCH
-                and not refreshed
-            ):
-                refreshed = True
-                async for tool in _listed(client, options.meta):
-                    if tool.name == name:
-                        break
-                continue
-            raise
-        if not (elicit and answered < 10 and isinstance(result, InputRequiredResult)):
-            return result
-        requests = result.input_requests or {}
-        if not requests or any(
-            not isinstance(req, ElicitRequest) for req in requests.values()
-        ):
-            return result
-        answered += 1
-        responses = {
-            key: await elicit(req.params)
-            for key, req in requests.items()
-            if isinstance(req, ElicitRequest)
-        }
-        state = result.request_state
+        if cursor in seen:
+            raise RuntimeError(f"{method} pagination repeated cursor {cursor!r}")
+        seen.add(cursor)
+    raise RuntimeError(f"{method} pagination exceeded page limit")
 
 
 @dataclass(frozen=True)
@@ -459,17 +338,13 @@ class _Peer:
     link: Link
     name: str
     tools: type[Generated] | None
-    annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None
-
-    @property
-    def options(self) -> _Options:
-        return self.link._options
+    annotations: Mapping[str, types.ToolAnnotations | Mapping[str, object]] | None
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None
-    ) -> CallToolResult:
-        result = await self.call(name, arguments, [FILES], CALLED)
-        if isinstance(result, InputRequiredResult) or result.is_error:
+    ) -> types.CallToolResult:
+        result = await self.call(name, arguments, [FILES], _tasks.CALLED)
+        if isinstance(result, types.InputRequiredResult) or result.is_error:
             raise ToolCallError(self.name, name, result)
         return result
 
@@ -480,16 +355,78 @@ class _Peer:
             return call, dict(arguments or {})
         if arguments is not None:
             raise TypeError("ToolCall carries its own arguments.")
-        app = call.get("app")
-        if app != self.name:
+        if (app := call.get("app")) != self.name:
             raise ValueError(f"ToolCall targets app {app!r}, not {self.name!r}.")
-        name = call.get("name")
-        if not isinstance(name, str) or not name:
+        if not isinstance(name := call.get("name"), str) or not name:
             raise ValueError("ToolCall requires a non-empty string 'name'.")
-        carried = call.get("arguments")
-        if not isinstance(carried, Mapping | None):
+        if not isinstance(carried := call.get("arguments"), Mapping | None):
             raise TypeError("ToolCall 'arguments' must be a mapping.")
         return name, dict(carried or {})
+
+    def _list_tools(self, client: Client) -> AsyncIterator[types.Tool]:
+        return _paginate(
+            "tools/list",
+            self.link._options.meta,
+            lambda p: client.session.list_tools(params=p),
+            lambda p: p.tools,
+        )
+
+    async def _send(
+        self,
+        client: Client,
+        name: str,
+        written: Written,
+        decode: TypeAdapter[Reply],
+        responses: types.InputResponses | None,
+        state: str | None,
+        marks: Mapping[str, object] | None,
+    ) -> Reply:
+        options, label = self.link._options, f"{self.name}.{name}"
+        meta = (
+            cast(types.RequestParamsMeta, {**(options.meta or {}), **marks})
+            if marks
+            else options.meta
+        )
+        answered, refreshed, ready = 0, False, False
+        while True:
+            try:
+                if not ready:
+                    arguments, ready = await written.inlined(client, label)
+                params = types.CallToolRequestParams(
+                    name=name,
+                    arguments=arguments,
+                    input_responses=responses,
+                    request_state=state,
+                    _meta=meta,
+                )
+                result = await client.session.send_request(
+                    types.CallToolRequest(params=params), decode
+                )
+            except MCPError as error:
+                if error.error.code == types.HEADER_MISMATCH and not refreshed:
+                    refreshed = True
+                    async for tool in self._list_tools(client):
+                        if tool.name == name:
+                            break
+                    continue
+                raise
+            if (
+                not options.elicit
+                or answered >= 10
+                or not isinstance(result, types.InputRequiredResult)
+                or not (requests := result.input_requests)
+                or not all(
+                    isinstance(req, types.ElicitRequest) for req in requests.values()
+                )
+            ):
+                return result
+            answered += 1
+            responses = {
+                key: await options.elicit(req.params)
+                for key, req in requests.items()
+                if isinstance(req, types.ElicitRequest)
+            }
+            state = result.request_state
 
     async def call(
         self,
@@ -497,128 +434,110 @@ class _Peer:
         arguments: Mapping[str, object] | None,
         extensions: Sequence[ClientExtension],
         decode: TypeAdapter[Reply],
-        input_responses: InputResponses | None = None,
+        input_responses: types.InputResponses | None = None,
         request_state: str | None = None,
         *,
         marks: Mapping[str, object] | None = None,
     ) -> Reply:
         name, sent = self._resolve(call, arguments)
-        label, options = f"{self.name}.{name}", self.options
+        label = f"{self.name}.{name}"
         if sent.get("since", "") is None and "now" in self.marks(name):
             del sent["since"]
         if self.annotations is not None and name not in self.annotations:
             raise ValueError(
                 f"{label} is not in the contract that holon.apps was generated from."
             )
-        hints = ToolAnnotations.model_validate((self.annotations or {}).get(name, {}))
+        hints = types.ToolAnnotations.model_validate(
+            (self.annotations or {}).get(name, {})
+        )
         # https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
-        unsaid = hints.read_only_hint is None and hints.destructive_hint is None
-        if not hints.read_only_hint and not unsaid:
-            effect: _Effect = (
-                "write" if hints.destructive_hint is False else "destructive"
+        if not hints.read_only_hint and (
+            hints.read_only_hint is not None or hints.destructive_hint is not None
+        ):
+            _check_call(
+                "write" if hints.destructive_hint is False else "destructive", label
             )
-            _check_call(effect, label)
         written = Written(sent)
-        through_holon = TASKS in extensions
-        async with self._session(extensions, through_holon=through_holon) as client:
+        async with self._session(
+            extensions, through_holon=_tasks.TASKS in extensions
+        ) as client:
             if self.tools and (listed := definition(self.tools, name)):
-                tool = Tool.model_validate(listed)
                 client.session._absorb_tool_listing(
-                    ListToolsResult(tools=[tool]), complete=True
+                    types.ListToolsResult(tools=[types.Tool.model_validate(listed)]),
+                    complete=True,
                 )
-            result = await _send(
-                client,
-                label,
-                name,
-                written,
-                options,
-                decode,
-                input_responses,
-                request_state,
-                marks,
+            result = await self._send(
+                client, name, written, decode, input_responses, request_state, marks
             )
-        if isinstance(result, CallToolResult) and not result.is_error:
+        if isinstance(result, types.CallToolResult) and not result.is_error:
             self.check(name, result)
         return result
 
     def marks(self, name: str) -> Mapping[str, object]:
         """What the contract says of a function beside MCP's annotations: ``effect``, ``task``, ``now``."""
         annotations = (self.annotations or {}).get(name, {})
-        if isinstance(annotations, ToolAnnotations):
+        if isinstance(annotations, types.ToolAnnotations):
             annotations = annotations.model_extra or {}
         marks = annotations.get("sh.holon/fn")
         return marks if isinstance(marks, Mapping) else {}
 
-    def check(self, name: str, result: CallToolResult) -> None:
+    def check(self, name: str, result: types.CallToolResult) -> None:
         if self.tools:
-            output = f"structured output from {self.name}.{name}"
-            validate(self.tools, name, result.structured_content, output)
-
-    async def list_tools(self) -> list[Tool]:
-        async with self._session([FILES]) as client:
-            tools = [tool async for tool in _listed(client, self.options.meta)]
-        return tools
+            validate(
+                self.tools,
+                name,
+                result.structured_content,
+                f"structured output from {self.name}.{name}",
+            )
 
     async def task(
         self,
         method: Literal["tasks/get", "tasks/update", "tasks/cancel"],
-        params: TaskParams,
+        params: _tasks.TaskParams,
         decode: TypeAdapter[Reply] | type[Reply],
     ) -> Reply:
-        params.meta = self.options.meta
-        async with self._session([TASKS], through_holon=True) as client:
-            reply = await client.session.send_request(
-                TaskRequest(method=method, params=params), decode
+        params.meta = self.link._options.meta
+        async with self._session([_tasks.TASKS], through_holon=True) as client:
+            return await client.session.send_request(
+                _tasks.TaskRequest(method=method, params=params), decode
             )
-        return reply
-
-    async def list_events(self) -> list[ListedEvent]:
-        events: list[ListedEvent] = []
-        cursor: str | None = None
-        async with self._session([advertise(EVENTS)], through_holon=True) as client:
-            for _ in range(1000):
-                params = PaginatedRequestParams(cursor=cursor, _meta=self.options.meta)
-                page = await client.session.send_request(
-                    EventsListRequest(params=params), EventsPage
-                )
-                events += page.events
-                if page.next_cursor is None:
-                    return events
-                cursor = page.next_cursor
-        raise RuntimeError("events/list pagination exceeded page limit")
 
     @asynccontextmanager
     async def events(
         self, name: str, arguments: Mapping[str, object], cursor: str | None
-    ) -> AsyncIterator[Frames]:
+    ) -> AsyncIterator[_events.Frames]:
         """Open a stream of the event ``name`` after ``cursor``."""
         meta: dict[str, Any] = {
-            **(self.options.meta or {}),
-            PROTOCOL_VERSION_META_KEY: LATEST_PROTOCOL_VERSION,
-            CLIENT_INFO_META_KEY: dict(self.link.identity),
-            CLIENT_CAPABILITIES_META_KEY: {"extensions": {EVENTS: {}}},
+            **(self.link._options.meta or {}),
+            types.PROTOCOL_VERSION_META_KEY: types.LATEST_PROTOCOL_VERSION,
+            types.CLIENT_INFO_META_KEY: dict(self.link.identity),
+            types.CLIENT_CAPABILITIES_META_KEY: {"extensions": {_events.EVENTS: {}}},
         }
         propagate.inject(meta)
-        sent = Written(arguments).alone(f"{self.name}.{name}")
-        params = {"name": name, "arguments": sent, "_meta": meta}
-        if cursor is not None:
-            params["cursor"] = cursor
-        headers = {
-            MCP_PROTOCOL_VERSION_HEADER: LATEST_PROTOCOL_VERSION,
-            MCP_METHOD_HEADER: STREAM,
-            MCP_NAME_HEADER: encode_header_value(name),
+        params: dict[str, Any] = {
+            "name": name,
+            "arguments": Written(arguments).alone(f"{self.name}.{name}"),
+            "_meta": meta,
+            **({} if cursor is None else {"cursor": cursor}),
         }
-        request = JSONRPCRequest(jsonrpc="2.0", id=1, method=STREAM, params=params)
+        headers = {
+            inbound.MCP_PROTOCOL_VERSION_HEADER: types.LATEST_PROTOCOL_VERSION,
+            inbound.MCP_METHOD_HEADER: _events.STREAM,
+            inbound.MCP_NAME_HEADER: inbound.encode_header_value(name),
+        }
+        request = types.JSONRPCRequest(
+            jsonrpc="2.0", id=1, method=_events.STREAM, params=params
+        )
         # The MCP SDK's session drops notifications that arrive faster than they are read.
-        with self._within(stream=True):
-            async with (
-                self._reach(through_holon=True) as transport,
-                _plainly(transport) as (read, write),
-                aclosing(frames_of(read)) as frames,
-            ):
-                metadata = ClientMessageMetadata(headers=headers)
-                await write.send(SessionMessage(request, metadata))
-                yield frames
+        async with (
+            self._reach(stream=True, through_holon=True) as transport,
+            _plainly(transport) as (read, write),
+            aclosing(_events.frames_of(read)) as frames,
+        ):
+            await write.send(
+                SessionMessage(request, ClientMessageMetadata(headers=headers))
+            )
+            yield frames
 
     @asynccontextmanager
     async def changes(self) -> AsyncIterator[AsyncIterator[object]]:
@@ -631,7 +550,7 @@ class _Peer:
 
     def _binding(self, *, through_holon: bool = False) -> Binding:
         """How to reach the app. Holon keeps its tasks and serves its events, at an address of its own."""
-        bindings, options = self.link.bindings, self.options
+        bindings, options = self.link.bindings, self.link._options
         http_client = partial(
             httpx2.AsyncClient,
             trust_env=False,
@@ -643,8 +562,7 @@ class _Peer:
                 raise RuntimeError(f"Dependency {self.name} has no binding.")
             return {"http_client": http_client, **bindings[self.name]}
         prefix = self.name.upper().replace("-", "_") + "_MCP_"
-        endpoint = os.environ.get(prefix + "URL")
-        if not endpoint:
+        if not (endpoint := os.environ.get(prefix + "URL")):
             raise RuntimeError(
                 f"Dependency {self.name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
             )
@@ -653,37 +571,36 @@ class _Peer:
             # The token is for the app's own endpoint.
             endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
         auth = _HolonAuth(options.override, token)
-        return {
-            "endpoint": endpoint,
-            "http_client": partial(http_client, auth=auth),
-        }
-
-    def _within(self, stream: bool) -> AbstractContextManager[None]:
-        """Ties what runs inside to the request it calls as the caller of, if it calls as one."""
-        request = _request.get()
-        if request is None or self.options.override or self.link.bindings is not None:
-            return nullcontext()
-        return request.carrying(stream=stream)
+        return {"endpoint": endpoint, "http_client": partial(http_client, auth=auth)}
 
     @asynccontextmanager
-    async def _reach(self, *, through_holon: bool) -> AsyncIterator[Transport]:
+    async def _reach(
+        self, *, stream: bool = False, through_holon: bool = False
+    ) -> AsyncIterator[Transport]:
         binding = self._binding(through_holon=through_holon)
+        req = _request.get()
+        carry = (
+            req is not None
+            and not self.link._options.override
+            and self.link.bindings is None
+        )
         refused: list[int] = []
 
         async def note(response: httpx2.Response) -> None:
             if response.status_code >= 400:
                 refused.append(response.status_code)
 
-        try:
-            async with binding["http_client"]() as http:
-                http.event_hooks["response"].append(note)
-                yield streamable_http_client(
-                    binding["endpoint"], http_client=http, max_sse_event_size=None
-                )
-        except MCPError as error:
-            if refused and error.error.code == INTERNAL_ERROR:
-                raise Rejected(error.error, refused[-1]) from None
-            raise
+        with req.carrying(stream=stream) if carry and req else nullcontext():
+            try:
+                async with binding["http_client"]() as http:
+                    http.event_hooks["response"].append(note)
+                    yield streamable_http_client(
+                        binding["endpoint"], http_client=http, max_sse_event_size=None
+                    )
+            except MCPError as error:
+                if refused and error.error.code == types.INTERNAL_ERROR:
+                    raise _errors.Rejected(error.error, refused[-1]) from None
+                raise
 
     @asynccontextmanager
     async def _session(
@@ -694,129 +611,109 @@ class _Peer:
         through_holon: bool = False,
     ) -> AsyncIterator[Client]:
         identity = self.link.identity
-        with self._within(stream):
-            async with self._reach(through_holon=through_holon) as transport:
-                client = Client(
-                    transport,
-                    client_info=Implementation(
-                        name=identity["name"], version=identity["version"]
-                    ),
-                    mode=LATEST_PROTOCOL_VERSION,
-                    read_timeout_seconds=self.options.timeout,
-                    elicitation_callback=_declare_elicitation,
-                    extensions=extensions,
-                )
-                async with _plainly(client):
-                    yield client
+        async with self._reach(stream=stream, through_holon=through_holon) as transport:
+            client = Client(
+                transport,
+                client_info=types.Implementation(
+                    name=identity["name"], version=identity["version"]
+                ),
+                mode=types.LATEST_PROTOCOL_VERSION,
+                read_timeout_seconds=self.link._options.timeout,
+                elicitation_callback=_decline,
+                extensions=extensions,
+            )
+            async with _plainly(client):
+                yield client
 
 
 @dataclass(frozen=True)
-class _Tools:
+class _Invoke(Generic[Extra]):
     _peer: _Peer
+    _extensions: tuple[ClientExtension, ...]
+    _decode: TypeAdapter[Any]
 
     @overload
-    async def call(
+    async def __call__(
         self,
-        call: ToolCall[CallToolResult],
+        call: ToolCall[types.CallToolResult],
         /,
         *,
-        input_responses: InputResponses | None = None,
+        input_responses: types.InputResponses | None = None,
         request_state: str | None = None,
-    ) -> ToolResult[object]: ...
+    ) -> ToolResult[object] | Extra: ...
     @overload
-    async def call(
+    async def __call__(
         self,
         call: ToolCall[Output],
         /,
         *,
-        input_responses: InputResponses | None = None,
+        input_responses: types.InputResponses | None = None,
         request_state: str | None = None,
-    ) -> ToolResult[Output]: ...
+    ) -> ToolResult[Output] | Extra: ...
     @overload
-    async def call(
+    async def __call__(
         self,
         name: str,
         arguments: Mapping[str, object] | None = None,
         *,
-        input_responses: InputResponses | None = None,
+        input_responses: types.InputResponses | None = None,
         request_state: str | None = None,
-    ) -> CallToolResult | InputRequiredResult: ...
-    async def call(
+    ) -> types.CallToolResult | types.InputRequiredResult | Extra: ...
+    async def __call__(
         self,
         name: str | ToolCall[Any],
         arguments: Mapping[str, object] | None = None,
         *,
-        input_responses: InputResponses | None = None,
+        input_responses: types.InputResponses | None = None,
         request_state: str | None = None,
     ) -> object:
+        return await self._peer.call(
+            name,
+            arguments,
+            self._extensions,
+            self._decode,
+            input_responses,
+            request_state,
+        )
+
+
+class _Tools:
+    def __init__(self, peer: _Peer) -> None:
+        self._peer = peer
+        self.call: _Invoke[Never] = _Invoke(peer, (FILES,), _tasks.CALLED)
         """Call a tool by the server's own name, or run a prepared :class:`ToolCall`, and return the
         whole result, whether it succeeded, failed or needs input."""
-        return await self._peer.call(
-            name, arguments, [FILES], CALLED, input_responses, request_state
-        )
 
-    async def list(self) -> builtins.list[Tool]:
+    async def list(self) -> builtins.list[types.Tool]:
         """Return every tool the server lists now, from all of its pages."""
-        return await self._peer.list_tools()
+        async with self._peer._session([FILES]) as client:
+            return [tool async for tool in self._peer._list_tools(client)]
 
 
-@dataclass(frozen=True)
 class _Tasks:
-    _peer: _Peer
-
-    @overload
-    async def start(
-        self,
-        call: ToolCall[CallToolResult],
-        /,
-        *,
-        input_responses: InputResponses | None = None,
-        request_state: str | None = None,
-    ) -> ToolResult[object] | CreateTaskResult: ...
-    @overload
-    async def start(
-        self,
-        call: ToolCall[Output],
-        /,
-        *,
-        input_responses: InputResponses | None = None,
-        request_state: str | None = None,
-    ) -> ToolResult[Output] | CreateTaskResult: ...
-    @overload
-    async def start(
-        self,
-        name: str,
-        arguments: Mapping[str, object] | None = None,
-        *,
-        input_responses: InputResponses | None = None,
-        request_state: str | None = None,
-    ) -> CallToolResult | InputRequiredResult | CreateTaskResult: ...
-    async def start(
-        self,
-        name: str | ToolCall[Any],
-        arguments: Mapping[str, object] | None = None,
-        *,
-        input_responses: InputResponses | None = None,
-        request_state: str | None = None,
-    ) -> object:
-        """Call a tool as ``tools.call`` does, and let the server answer with a task instead."""
-        return await self._peer.call(
-            name, arguments, [FILES, TASKS], STARTED, input_responses, request_state
+    def __init__(self, peer: _Peer) -> None:
+        self._peer = peer
+        self.start: _Invoke[CreateTaskResult] = _Invoke(
+            peer, (FILES, _tasks.TASKS), _tasks.STARTED
         )
+        """Call a tool as ``tools.call`` does, and let the server answer with a task instead."""
 
     async def get(self, task_id: str) -> DetailedTask:
         """Return the task's state, with its result, error or questions."""
-        return await self._peer.task("tasks/get", TaskParams(task_id=task_id), DETAILED)
+        return await self._peer.task(
+            "tasks/get", _tasks.TaskParams(task_id=task_id), _tasks.DETAILED
+        )
 
-    async def update(self, task_id: str, input_responses: InputResponses) -> None:
+    async def update(self, task_id: str, input_responses: types.InputResponses) -> None:
         """Answer the questions of a task that needs input."""
-        params = UpdateParams(task_id=task_id, input_responses=input_responses)
-        await self._peer.task("tasks/update", params, EmptyResult)
+        params = _tasks.UpdateParams(task_id=task_id, input_responses=input_responses)
+        await self._peer.task("tasks/update", params, types.EmptyResult)
 
     async def cancel(self, task_id: str) -> None:
         """Ask the server to cancel the task."""
-        params = TaskParams(task_id=task_id)
-        await self._peer.task("tasks/cancel", params, EmptyResult)
+        await self._peer.task(
+            "tasks/cancel", _tasks.TaskParams(task_id=task_id), types.EmptyResult
+        )
 
 
 @dataclass(frozen=True)
@@ -825,7 +722,18 @@ class _Events:
 
     async def list(self) -> builtins.list[ListedEvent]:
         """Return every event the server offers, from all of its pages."""
-        return await self._peer.list_events()
+        async with self._peer._session(
+            [advertise(_events.EVENTS)], through_holon=True
+        ) as client:
+            pages = _paginate(
+                "events/list",
+                self._peer.link._options.meta,
+                lambda p: client.session.send_request(
+                    _events.EventsListRequest(params=p), _events.EventsPage
+                ),
+                lambda p: p.events,
+            )
+            return [event async for event in pages]
 
     async def subscribe(
         self,
@@ -835,22 +743,31 @@ class _Events:
         cursor: str | None = None,
     ) -> Subscription[Any]:
         """Subscribe to an event by the server's own name, after ``cursor`` or else from now."""
-        opening = partial(self._peer.events, name, arguments or {})
-        label, timeout = f"{self._peer.name}.{name}", self._peer.options.timeout
-        return await subscribed(label, opening, cursor, None, timeout)
+        peer = self._peer
+        return await _events.subscribed(
+            f"{peer.name}.{name}",
+            partial(peer.events, name, arguments or {}),
+            cursor,
+            None,
+            peer.link._options.timeout,
+        )
 
 
-class _Client:
-    def __init__(
-        self, name: str, tools: type[Generated] | None, caller: Caller
-    ) -> None:
-        if tools is not None:
-            tools.__init__(self, caller)
-        self._name = name
-        self._generated = tools
+@dataclass(frozen=True)
+class _Direct:
+    reply: types.CallToolResult | str
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> types.CallToolResult:
+        if isinstance(self.reply, str):
+            raise TypeError(
+                f"{self.reply}.{name} is this app's own: call the function itself, or prepare it."
+            )
+        return self.reply
 
 
-class App(_Client):
+class App:
     """A dependency, as ``apps.<name>``: a method for each tool, beside MCP's own nouns.
 
     ``apps.<name>.<tool>(...)`` returns structured output or raises :class:`ToolCallError`, and
@@ -873,21 +790,23 @@ class App(_Client):
         link: Link,
         name: str,
         tools: type[Generated],
-        annotations: Mapping[str, ToolAnnotations | Mapping[str, object]],
+        annotations: Mapping[str, types.ToolAnnotations | Mapping[str, object]],
     ) -> None: ...
     def __init__(
         self,
         link: Link,
         name: str,
         tools: type[Generated] | None = None,
-        annotations: Mapping[str, ToolAnnotations | Mapping[str, object]] | None = None,
+        annotations: Mapping[str, types.ToolAnnotations | Mapping[str, object]]
+        | None = None,
     ) -> None:
         peer = _Peer(link, name, tools, annotations)
-        _Client.__init__(self, name, tools, peer)
+        if tools is not None:
+            tools.__init__(self, peer)
+        self._name, self._generated, self._peer = name, tools, peer
         self.tools = _Tools(peer)
         self.tasks = _Tasks(peer)
         self.events = _Events(peer)
-        self._peer = peer
 
     if not TYPE_CHECKING:
 
@@ -899,19 +818,7 @@ class App(_Client):
             )
 
 
-@dataclass(frozen=True)
-class _Uncalled:
-    app: str
-
-    async def call_tool(
-        self, name: str, arguments: dict[str, Any] | None = None
-    ) -> CallToolResult:
-        raise TypeError(
-            f"{self.app}.{name} is this app's own: call the function itself, or prepare it."
-        )
-
-
-class Own(_Client):
+class Own:
     """The application's own tools, as ``apps.<own>``. They can be passed to :func:`prepare`, not called.
 
     Args:
@@ -920,7 +827,8 @@ class Own(_Client):
     """
 
     def __init__(self, name: str, tools: type[Generated]) -> None:
-        _Client.__init__(self, name, tools, _Uncalled(name))
+        tools.__init__(self, _Direct(name))
+        self._name, self._generated = name, tools
 
 
 class Unread:
@@ -947,7 +855,8 @@ class Apps:
         *,
         timeout: float | None = None,
         meta: Mapping[str, object] | None = None,
-        elicit: Callable[[ElicitRequestParams], Awaitable[ElicitResult]] | None = None,
+        elicit: Callable[[types.ElicitRequestParams], Awaitable[types.ElicitResult]]
+        | None = None,
     ) -> Self:
         """Return the same apps with these options on every call. An option left out stays as it is.
 
@@ -960,7 +869,7 @@ class Apps:
         options = replace(
             now,
             timeout=now.timeout if timeout is None else timeout,
-            meta=now.meta if meta is None else cast(RequestParamsMeta, meta),
+            meta=now.meta if meta is None else cast(types.RequestParamsMeta, meta),
             elicit=elicit or now.elicit,
         )
         return type(self)(replace(self._link, _options=options))
@@ -968,10 +877,10 @@ class Apps:
 
 def _generated_method(
     function: Any, use: str
-) -> tuple[_Client, type[Generated], Callable[..., Coroutine[Any, Any, Any]]]:
+) -> tuple[App | Own, type[Generated], Callable[..., Coroutine[Any, Any, Any]]]:
     client: Any = getattr(function, "__self__", None)
     method: Any = getattr(function, "__func__", function)
-    generated = client._generated if isinstance(client, _Client) else None
+    generated = client._generated if isinstance(client, (App, Own)) else None
     if generated is None or method not in vars(generated).values():
         given = getattr(function, "__qualname__", function)
         raise TypeError(
@@ -997,34 +906,24 @@ def prepare(
 
 
 @dataclass(frozen=True)
-class _Answer:
-    result: CallToolResult
-
-    async def call_tool(
-        self, name: str, arguments: dict[str, Any] | None = None
-    ) -> CallToolResult:
-        return self.result
-
-
-@dataclass(frozen=True)
 class _Remote(Generic[Output]):
-    """A function of another app, and the arguments to call it with."""
+    """A function of another app."""
 
     peer: _Peer
     generated: type[Generated]
     method: Callable[..., Coroutine[Any, Any, Output]]
     name: str
-    arguments: dict[str, Any]
 
     @classmethod
     def of(
         cls,
         use: str,
+        need: Literal["task", "read", "now"] | None,
         function: Callable[..., Coroutine[Any, Any, Output]],
         /,
         *args: Any,
         **arguments: Any,
-    ) -> _Remote[Output]:
+    ) -> tuple[_Remote[Output], dict[str, Any]]:
         client, generated, method = _generated_method(
             function, f"{use}(apps.<app>.<function>, ...)"
         )
@@ -1033,52 +932,27 @@ class _Remote(Generic[Output]):
             raise TypeError(
                 f"{client._name}.{name} is this app's own: {use} takes a function of another app."
             )
-        return cls(client._peer, generated, method, name, sent)
-
-    @property
-    def app(self) -> str:
-        return self.peer.name
+        if need is not None:
+            marks = client._peer.marks(name)
+            declared, how = {
+                "task": ("task" in marks, "task=True"),
+                "read": (marks.get("effect") == "read", "app.fn.read"),
+                "now": ("now" in marks, "now"),
+            }[need]
+            if not declared:
+                raise TypeError(
+                    f"{client._name}.{name} is not declared with {how} in the contract that holon.apps was generated from."
+                )
+        return cls(client._peer, generated, method, name), sent
 
     @property
     def label(self) -> str:
-        return f"{self.app}.{self.name}"
+        return f"{self.peer.name}.{self.name}"
 
-    def needs(self, declared: bool, how: str) -> None:
-        if not declared:
-            raise TypeError(
-                f"{self.label} is not declared with {how} in the contract that holon.apps was generated from."
-            )
-
-    async def start(self) -> str:
-        marks = {TASK: True}
-        try:
-            started = await self.peer.call(
-                self.name, self.arguments, [FILES, TASKS], STARTED, marks=marks
-            )
-        except MCPError as error:
-            if (meant := unstarted(error, self.label)) is None:
-                raise
-            raise meant from error
-        if isinstance(started, CreateTaskResult):
-            return started.task_id
-        if isinstance(started, InputRequiredResult) or started.is_error:
-            raise ToolCallError(self.app, self.name, started)
-        raise NotATask(f"{self.label} ran as a plain call, not as a task.")
-
-    async def get(self, task_id: str) -> DetailedTask:
-        return await self.peer.task("tasks/get", TaskParams(task_id=task_id), DETAILED)
-
-    async def cancel(self, task_id: str) -> None:
-        params = TaskParams(task_id=task_id)
-        await self.peer.task("tasks/cancel", params, EmptyResult)
-
-    async def decode(self, result: CallToolResult) -> Output:
+    async def decode(self, result: types.CallToolResult) -> Output:
         """What calling the function returns when it is answered with ``result``."""
         self.peer.check(self.name, result)
-        return await self.method(self.generated(_Answer(result)))
-
-    def check_row(self, row: object) -> None:
-        validate(self.generated, self.name, row, f"event from {self.label}", row=True)
+        return await self.method(self.generated(_Direct(result)))
 
 
 async def start(
@@ -1100,9 +974,24 @@ async def start(
         TaskLimitError: Too many tasks are running.
         NotATask: The function is no longer declared with ``task=True``. It did not run.
     """
-    remote = _Remote.of("start", function, *args, **arguments)
-    remote.needs("task" in remote.peer.marks(remote.name), "task=True")
-    return Task(await remote.start(), remote)
+    remote, sent = _Remote.of("start", "task", function, *args, **arguments)
+    try:
+        started = await remote.peer.call(
+            remote.name,
+            sent,
+            [FILES, _tasks.TASKS],
+            _tasks.STARTED,
+            marks={_tasks.TASK: True},
+        )
+    except MCPError as error:
+        if (meant := _tasks.unstarted(error, remote.label)) is None:
+            raise
+        raise meant from error
+    if isinstance(started, CreateTaskResult):
+        return Task(started.task_id, remote)
+    if isinstance(started, types.InputRequiredResult) or started.is_error:
+        raise ToolCallError(remote.peer.name, remote.name, started)
+    raise NotATask(f"{remote.label} ran as a plain call, not as a task.")
 
 
 def task(
@@ -1111,7 +1000,8 @@ def task(
     /,
 ) -> Task[Output]:
     """Return the task that :func:`start` started, from its ``id`` and the function it runs. This asks nothing."""
-    return Task(task_id, _Remote.of("task", function))
+    remote, _ = _Remote.of("task", None, function)
+    return Task(task_id, remote)
 
 
 def watch(
@@ -1132,9 +1022,8 @@ def watch(
     ends with the caller's context, after 5 minutes at most. Work of the app's own watches with
     ``apps.act_as(...)`` or ``apps.as_app()``.
     """
-    remote = _Remote.of("watch", function, *args, **arguments)
-    remote.needs(remote.peer.marks(remote.name).get("effect") == "read", "app.fn.read")
-    sent = repeatable(remote.arguments)
+    remote, args_sent = _Remote.of("watch", "read", function, *args, **arguments)
+    sent = repeatable(args_sent)
     return watching(
         lambda: remote.peer.call_tool(remote.name, sent),
         remote.peer.changes,
@@ -1168,9 +1057,14 @@ async def subscribe(
         MCPError: The app refused, now or later. While the app is out of reach this waits, and when a
             connection is lost it opens another.
     """
-    remote = _Remote.of("subscribe", function, *args, **arguments)
-    remote.needs("now" in remote.peer.marks(remote.name), "now")
-    cursor = remote.arguments.pop("since", None)
-    opening = partial(remote.peer.events, remote.name, remote.arguments)
-    timeout = remote.peer.options.timeout
-    return await subscribed(remote.label, opening, cursor, remote.check_row, timeout)
+    remote, sent = _Remote.of("subscribe", "now", function, *args, **arguments)
+    cursor = sent.pop("since", None)
+    return await _events.subscribed(
+        remote.label,
+        partial(remote.peer.events, remote.name, sent),
+        cursor,
+        lambda row: validate(
+            remote.generated, remote.name, row, f"event from {remote.label}", row=True
+        ),
+        remote.peer.link._options.timeout,
+    )

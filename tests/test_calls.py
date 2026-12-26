@@ -5,22 +5,23 @@ from generated import generated, index
 from helpers import asgi_binding, asynchronous
 from mcp import RequestTimeoutError
 from mcp.server.lowlevel import Server
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
-from holon.client import (
-    App,
-    Apps,
-    Link,
-    Own,
-    ToolCall,
-    ToolCallError,
-    Unread,
-    prepare,
-)
+from holon.client import App, Link, Own, ToolCall, ToolCallError, Unread, prepare
 from holon.ext.files import File
 from holon.testing import decline
 
-IDENTITY = {"name": "planner", "version": "1"}
-FILES = "io.modelcontextprotocol/files"
+IDENTITY, FILES = {"name": "planner", "version": "1"}, "io.modelcontextprotocol/files"
+
+
+def tool(name, props=None):
+    return {"name": name, "inputSchema": {"type": "object", "properties": props or {}}}
+
+
+def page(name, props=None, **more):
+    base = {"resultType": "complete", "ttlMs": 0, "cacheScope": "public"}
+    return {**base, "tools": [tool(name, props)], **more}
 
 
 def answering(middleware):
@@ -31,7 +32,7 @@ def answering(middleware):
 
 
 @asynchronous
-async def test_a_prepared_call_travels_as_data_and_the_app_that_receives_it_runs_it():
+async def test_prepared_calls_travel_as_data_and_reject_misuse():
     received = []
 
     async def record(ctx, call_next):
@@ -40,140 +41,115 @@ async def test_a_prepared_call_travels_as_data_and_the_app_that_receives_it_runs
 
     app = answering(record)
     bindings = dict.fromkeys(("approvals", "planner"), asgi_binding(app))
-    request = {"name": "request", "inputSchema": {"type": "object"}}
-    apps = index(Link(IDENTITY, bindings), {"approvals": [request]})
-    plan_week = {"name": "plan.week", "inputSchema": {"type": "object"}}
-    week = generated(plan_week)
+    apps = index(Link(IDENTITY, bindings), {"approvals": [tool("request")]})
+    week = generated(tool("plan.week"))
     own = type("Client", (Own, week), {})("planner", week)
     planner = App(Link(IDENTITY, bindings), "planner")
-    arguments = dict.fromkeys(("listed", "method", "name", "self", "tool"), 12)
+    args = dict.fromkeys(("listed", "method", "name", "self", "tool"), 12)
 
     async with app.router.lifespan_context(app):
-        prepared = prepare(own.plan_week, **arguments)
+        prepared = prepare(own.plan_week, **args)
         await apps.approvals.request(calls=[prepared])
-        [(_, sent)] = received
-        [carried] = sent["calls"]
-        assert carried == {
-            "app": "planner",
-            "name": "plan.week",
-            "arguments": arguments,
-        }
+        [carried] = received[0][1]["calls"]
+        assert carried == {"app": "planner", "name": "plan.week", "arguments": args}
         await planner.tools.call(ToolCall(carried))
-        assert received[1:] == [("plan.week", arguments)]
-
+        assert received[1:] == [("plan.week", args)]
         with pytest.raises(ValueError, match="targets app 'planner'"):
             await apps.approvals.tools.call(prepared)
         with pytest.raises(TypeError, match="carries its own arguments"):
             await planner.tools.call(prepared, {"week": 13})
         with pytest.raises(TypeError, match="call the function itself"):
             await own.plan_week(week=12)
-    assert len(received) == 2
 
+    p = apps.approvals
 
-def test_only_a_tool_of_a_client_is_prepared():
-    listed = {"name": "ping", "inputSchema": {"type": "object"}}
-    peer = index(Link(IDENTITY), {"peer": [listed]}).peer
+    async def ping(): ...
 
-    async def ping():
-        """Ping."""
-
-    for other in (
-        ping,
-        peer.tools.call,
-        peer.__getattr__,
-        peer.__repr__,
-        type(peer).ping,
-        "ping",
-    ):
+    bad = (ping, p.tools.call, p.__getattr__, p.__repr__, type(p).request, "ping")
+    for other in bad:
         with pytest.raises(TypeError, match="not a method of a client"):
             prepare(other)
-    assert isinstance(prepare(Unread().ping, week=12), ToolCall)
+    assert isinstance(prepare(Unread().ping, week=12), ToolCall) and len(received) == 2
 
 
 @asynchronous
-async def test_a_list_reads_every_page_and_a_file_call_reads_none():
+async def test_pagination_file_calls_and_timeouts():
     calls, table = [], {"file": {"type": "object", "x-mcp-file": {}}}
-
-    def page(name, properties, **more):
-        schema = {"type": "object", "properties": properties}
-        tools = [{"name": name, "inputSchema": schema}]
-        cached = {"ttlMs": 0, "cacheScope": "public"}
-        return {"resultType": "complete", "tools": tools, **cached, **more}
-
-    async def paged(cursor):
-        if cursor is None:
-            return page("health", {}, nextCursor="")
-        return page("save", table)
-
-    async def looping(cursor):
-        return page("health", {}, nextCursor="again")
-
-    listing, stalled = paged, False
+    looping, stalled = False, False
 
     async def handle(ctx, call_next):
         if stalled:
             await asyncio.Event().wait()
         if ctx.method == "tools/list":
-            return await listing((ctx.params or {}).get("cursor"))
+            if looping:
+                return page("health", nextCursor="again")
+            cur = (ctx.params or {}).get("cursor")
+            return page("health", nextCursor="") if cur is None else page("save", table)
+        if ctx.method == "events/list":
+            ev = [{"name": "e", "delivery": ["stream"]}]
+            return {"resultType": "complete", "events": ev, "nextCursor": "again"}
         if ctx.method == "tools/call":
             calls.append(ctx.params["arguments"])
             return {"resultType": "complete", "content": []}
         return await call_next(ctx)
 
     app = answering(handle)
-
-    class Unlisted(Apps):
-        def __init__(self, link):
-            super().__init__(link)
-            self.files = App(link, "files")
-
-    apps = Unlisted(Link(IDENTITY, {"files": asgi_binding(app)}))
+    link = Link(IDENTITY, {"files": asgi_binding(app)})
+    files = App(link, "files")
+    slow = index(link, {"files": [tool("health")]}).using(timeout=0.05).files
     save = "save", {"file": File(b"hi", name="a.txt")}
-
     async with app.router.lifespan_context(app):
-        listed = await apps.files.tools.list()
-        assert [tool.name for tool in listed] == ["health", "save"]
-        await apps.files.tools.call(*save)
-        listing = looping
-        with pytest.raises(RuntimeError, match="repeated cursor 'again'"):
-            await apps.files.tools.list()
-        await apps.files.tools.call(*save)
-        stalled, hurried = True, apps.using(timeout=0.05).files
-        for waiting in (
-            hurried.tools.list(),
-            hurried.tools.call("health"),
-            hurried.tasks.start("health"),
-            hurried.tasks.get("1"),
+        assert [t.name for t in await files.tools.list()] == ["health", "save"]
+        await files.tools.call(*save)
+        looping = True
+        for method, call in (
+            ("tools/list", files.tools.list),
+            ("events/list", files.events.list),
         ):
+            with pytest.raises(RuntimeError, match=f"{method} .* cursor 'again'"):
+                await call()
+        await files.tools.call(*save)
+        stalled = True
+        waits = (
+            slow.tools.list(),
+            slow.tools.call("health"),
+            slow.tasks.start("health"),
+            slow.tasks.get("1"),
+        )
+        for waiting in waits:
             with pytest.raises(RequestTimeoutError):
                 await waiting
-
     assert [sent["file"]["name"] for sent in calls] == ["a.txt", "a.txt"]
 
 
 @asynchronous
-async def test_a_server_that_keeps_asking_raises_the_question():
-    question = {
-        "mode": "form",
-        "message": "Allow checkout to use refund?",
-        "requestedSchema": {"type": "object", "properties": {}},
+async def test_elicitation_cap_and_http_status_classification():
+    replies = []
+
+    async def asgi(scope, receive, send):
+        req_id = (await Request(scope, receive).json())["id"]
+        status, payload = replies.pop(0)
+        body = {"jsonrpc": "2.0", "id": req_id, **payload}
+        await JSONResponse(body, status_code=status)(scope, receive, send)
+
+    def err(code):
+        return {"error": {"code": code, "message": "err"}}
+
+    schema = {"type": "object", "properties": {}}
+    prompt = {"mode": "form", "message": "Allow?", "requestedSchema": schema}
+    asks = {"c": {"method": "elicitation/create", "params": prompt}}
+    asking = {
+        "resultType": "input_required",
+        "inputRequests": asks,
+        "requestState": "asked",
     }
-    asks = {"choice": {"method": "elicitation/create", "params": question}}
-
-    async def ask(ctx, call_next):
-        return {
-            "resultType": "input_required",
-            "inputRequests": asks,
-            "requestState": "asked",
-        }
-
-    app = answering(ask)
-    refund = {"name": "refund", "inputSchema": {"type": "object"}}
-    link = Link(IDENTITY, {"orders": asgi_binding(app)})
-    apps = index(link, {"orders": [refund]})
-
-    async with app.router.lifespan_context(app):
-        with pytest.raises(ToolCallError) as refused:
-            await apps.using(elicit=decline).orders.refund()
-    assert refused.value.result.input_requests
-    assert refused.value.result.request_state == "asked"
+    link = Link(IDENTITY, {"orders": asgi_binding(asgi)})
+    apps = index(link, {"orders": [tool("refund")]})
+    replies[:] = [(200, {"result": asking})] * 11
+    with pytest.raises(ToolCallError) as capped:
+        await apps.using(elicit=decline).orders.refund()
+    assert (
+        capped.value.result.input_requests
+        and capped.value.result.request_state == "asked"
+    )
+    assert not replies

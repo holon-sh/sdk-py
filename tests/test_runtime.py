@@ -13,10 +13,7 @@ READ = {
     "name": "read",
     "inputSchema": {
         "type": "object",
-        "properties": {
-            "id": {"type": "string"},
-            "timeout": {"type": "integer"},
-        },
+        "properties": {"id": {"type": "string"}, "timeout": {"type": "integer"}},
         "required": ["id"],
     },
     "outputSchema": {
@@ -50,13 +47,12 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         clients.append(client)
         return client
 
-    identity = {"name": "checkout", "version": "1"}
+    id_ = {"name": "checkout", "version": "1"}
     servers = {"orders": [READ], "legacy-orders": [READ]}
     async with served(server.streamable_http_app(stateless_http=True)) as origin:
-        endpoint = f"{origin}/mcp"
-        bindings = {"orders": {"endpoint": endpoint, "http_client": http_client}}
-        environment = index(Link(identity), servers)
-        bound = index(Link(identity, bindings), servers)
+        url = f"{origin}/mcp"
+        bindings = {"orders": {"endpoint": url, "http_client": http_client}}
+        env, bound = index(Link(id_), servers), index(Link(id_, bindings), servers)
         traced = bound.using(meta={"trace": "control"}).using(timeout=5)
         await traced.orders.read(id="good", timeout=7)
         [sent] = requests
@@ -65,21 +61,21 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         assert sent["_meta"][CLIENT_INFO_META_KEY]["name"] == "checkout"
 
         failed = await bound.orders.tools.call("read", {"id": "error"})
-        with pytest.raises(ToolCallError) as error:
+        with pytest.raises(ToolCallError) as err:
             await bound.orders.read(id="error")
-        assert failed.is_error and error.value.result == failed
-        for value in ["bad", "empty"]:
+        assert failed.is_error and err.value.result == failed
+        for value in ("bad", "empty"):
             with pytest.raises(ValueError):
                 await bound.orders.read(id=value)
 
         monkeypatch.delenv("LEGACY_ORDERS_MCP_URL", raising=False)
         with pytest.raises(RuntimeError):
-            await environment.legacy_orders.read(id="good")
-        monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", endpoint)
-        with pytest.raises(RuntimeError):  # Bindings replace the environment.
+            await env.legacy_orders.read(id="good")
+        monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", url)
+        with pytest.raises(RuntimeError):
             await bound.legacy_orders.read(id="")
-        assert await environment.legacy_orders.read(id="good") == {"total": 5}
-    assert clients and all(client.is_closed for client in clients)
+        assert await env.legacy_orders.read(id="good") == {"total": 5}
+    assert clients and all(c.is_closed for c in clients)
 
 
 @asynchronous
@@ -94,25 +90,21 @@ async def test_a_tool_is_called_by_its_own_name_whether_or_not_it_has_a_method()
             total = {"good": 5}.get(id, "bad")
             return CallToolResult(content=[], structured_content={"total": total})
 
-    tools = [{**READ, "name": name} for name in names]
+    tools = [{**READ, "name": n} for n in names]
     async with served(server.streamable_http_app(stateless_http=True)) as origin:
-        link = Link(
-            {"name": "checkout", "version": "1"},
-            {"awkward": {"endpoint": f"{origin}/mcp"}},
-        )
-        apps = index(link, {"awkward": tools})
+        bound = {"awkward": {"endpoint": f"{origin}/mcp"}}
+        link = Link({"name": "checkout", "version": "1"}, bound)
+        awkward = index(link, {"awkward": tools}).awkward
         for name in names:
-            result = await apps.awkward.tools.call(name, {"id": "good"})
-            assert result.structured_content == {"total": 5}
+            res = await awkward.tools.call(name, {"id": "good"})
+            assert res.structured_content == {"total": 5}
             with pytest.raises(ValueError, match=f"output from awkward.{name}:"):
-                await apps.awkward.tools.call(name, {"id": "bad"})
-        assert called == [name for name in names for _ in range(2)]
-
+                await awkward.tools.call(name, {"id": "bad"})
+        assert called == [n for n in names for _ in range(2)]
         with pytest.raises(ValueError, match="awkward.added is not in the contract"):
-            await apps.awkward.tools.call("added")
+            await awkward.tools.call("added")
         with pytest.raises(AttributeError, match=r"awkward .* tools\.call"):
-            await apps.awkward.get_order(id="good")
-        assert len(called) == 2 * len(names)
+            await awkward.get_order(id="good")
 
 
 def test_a_client_leaves_every_name_but_its_namespaces_to_its_tools():

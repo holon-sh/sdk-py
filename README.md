@@ -88,7 +88,7 @@ await apps.using(meta={"example.com/person": "theo"}).slack.search(query="q")
 await apps.using(elicit=ask).slack.post_message(channel=channel, text=text)
 ```
 
-`prepare` returns a call as data, for another app to run with `tools.call`:
+`prepare` returns a call as data, for another app to run with `tools.call`, or with `tasks.start` if the function has `task`:
 
 ```python
 from holon.client import prepare
@@ -238,7 +238,7 @@ A subscription waits for an app that is away and reconnects by itself. `apps.sho
 
 ## Acting on behalf of a user or the app
 
-Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, say so on the set of apps:
+Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks, after a request ends or to wait longer than that, say so on the set of apps:
 
 ```python
 await apps.act_as(subject).agent.run(prompt=prompt)

@@ -9,7 +9,7 @@ from generated import generated
 from helpers import asynchronous, behind_holon, peer_apps, tool_def
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, MISSING_REQUIRED_CLIENT_CAPABILITY
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict
 
 import holon.client as hc
 import holon.tasks as ht
@@ -29,10 +29,10 @@ class Export(TypedDict):
 def reports():
     app = App("com.example/reports", version="1", description="Reports")
     app.jobs = {}
+    ended = Completed[Export] | ht.Failed | ht.Cancelled
+    States = TypeAliasType("States", Working | ended)
 
-    async def export_state(
-        ctx: Context, id: str
-    ) -> Working | Completed[Export] | ht.Failed | ht.Cancelled | None:
+    async def export_state(ctx: Context, id: str) -> States | None:
         if id == "locked":
             raise ToolError(f"{ctx.principal.subject} may not see it.")
         return app.jobs.get(id)
@@ -103,6 +103,7 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
             await asyncio.wait_for(later.result(), 0.1)
         app.jobs["são:1"] = Completed({"url": "file"})
         assert await later.result() == {"url": "file"}
+        await later.cancel()  # which finds nothing to stop
         assert await later.status() == Completed({"url": "file"})
         assert await export(store="quick") == {"url": "quick"}
 
@@ -141,9 +142,8 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
         assert crash.value.error.code == INTERNAL_ERROR
 
         began = run.id.removesuffix("sf")
-        other = began.replace("export_orders", "pack")
-        for unknown in (f"{began}la", began, f"{other}sf", "sf"):
-            for ask in (Task(export, unknown).result, Task(export, unknown).cancel):
+        for bad in (f"{began}la", began, run.id.replace("export_orders", "pack"), "sf"):
+            for ask in (Task(export, bad).result, Task(export, bad).cancel):
                 with pytest.raises(MCPError, match="Task not found") as gone:
                     await ask()
                 assert gone.value.error.code == INVALID_PARAMS
@@ -198,11 +198,9 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
             created, updated = wire.pop("createdAt"), wire.pop("lastUpdatedAt")
             assert created <= updated
             wire.pop("_meta")
-            expected = {"taskId": held, "status": status, "ttlMs": None}
-            assert wire == {**expected, **more}
-        locked = held.replace(":sf", ":locked")
+            assert wire == {"taskId": held, "status": status, "ttlMs": None, **more}
         with pytest.raises(MCPError, match="ada may not see it") as refused:
-            await ada.tasks.get(locked)
+            await ada.tasks.get(held.replace(":sf", ":locked"))
         assert refused.value.error.code == INVALID_PARAMS
 
         asked = ada.confirm("Print it?")

@@ -276,7 +276,12 @@ async def test_a_function_says_that_it_is_an_event_source():
 async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
     app = shop()
 
-    @app.fn.read(now=lambda: None)
+    async def elsewhere() -> str:
+        async with connect(shop()) as it:  # which runs in this process too
+            read = await it.tools.call("order_placed", {"store": "sf"})
+        return read.content[0].text
+
+    @app.fn.read(now=elsewhere)
     async def quiet(since: Cursor | None = None) -> Page:
         """Say nothing."""
         return {}
@@ -304,6 +309,7 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
         assert await poll(cursor="9") == (["10"], "10", True)
         assert await poll(cursor="10") == ([], "10", False)
         assert await poll("quiet", cursor="start", arguments={}) == ([], "start", False)
+        assert await poll("quiet", arguments={}) == ([], "[]", False)
 
         app.closed = True
         assert [await refused(), await refused(cursor="8")] == [-32024, -32024]

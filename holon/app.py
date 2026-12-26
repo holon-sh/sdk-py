@@ -626,8 +626,7 @@ class _Function(FuncMetadata):
         result = returns.json_schema(mode="serialization", schema_generator=_Schema)
         if marks_file(result):
             raise TypeError("a File is returned only by itself, as -> File.")
-        root = resolved(result, result)
-        if root.get("type") != "object":
+        if resolved(result, result).get("type") != "object":
             self.wrap_output = True
             returns = TypeAdapter(create_model(function.__name__, result=(shape, ...)))
             result = returns.json_schema(mode="serialization", schema_generator=_Schema)
@@ -668,6 +667,7 @@ class _Function(FuncMetadata):
     ) -> Any:
         if _asks_now.get():
             assert self.start is not None
+            _asks_now.set(False)  # other apps may run in this process
             return await self.start(arguments)
         result = await super().call_fn(
             fn, fn_is_async, arguments, arguments_to_pass_directly
@@ -988,7 +988,7 @@ class _Tasks(Extension):
                 raise ToolError("Task not found")
             if ctx.method == "tasks/get":
                 return _task(told[0], int(told[2]), **await declared.told(state))
-            if cancel := declared.cancel:
+            if isinstance(state, tasks.Working) and (cancel := declared.cancel):
                 stopping = _Running("cancel", "destructive", self._changed)
                 await _run(stopping, cancel, get_context(), id)
             return {}

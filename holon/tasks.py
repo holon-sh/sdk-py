@@ -71,7 +71,8 @@ def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _St
     function, and ``cancel`` as one that may destroy something.
     """
     hint = typing.get_type_hints(get, include_extras=True).get("return")
-    states = (hint, *get_args(hint))
+    states = [getattr(it, "__value__", it) for it in (hint, *get_args(hint))]
+    states += [state for it in states for state in get_args(it)]
     values = [get_args(it)[0] for it in states if typing.get_origin(it) is Completed]
     if not values:
         raise TypeError("task: get needs a return type with Completed[...] in it.")

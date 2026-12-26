@@ -42,6 +42,10 @@ _RESERVED_APPS = frozenset(
     }
 )
 _RESERVED_SESSIONS = frozenset({"dev", "admin", "console"})
+_ENDED = (
+    "The request that this call was made for is over, so the call was ended. "
+    "Work that outlives its request must call with act_as(...) or as_app()."
+)
 
 
 def _valid_app_name(app: str) -> bool:
@@ -175,6 +179,8 @@ class _Request:
     @contextmanager
     def carrying(self, *, stream: bool) -> Iterator[None]:
         """End what runs inside when the request's caller hangs up. A ``stream`` ends with the request."""
+        if self.ended and stream:
+            raise RuntimeError(_ENDED)
         with anyio.CancelScope() as scope:
             self._calls[scope] = stream
             try:
@@ -182,10 +188,7 @@ class _Request:
             finally:
                 del self._calls[scope]
         if scope.cancelled_caught:
-            raise RuntimeError(
-                "The request that this call was made for is over, so the call was ended. "
-                "Work that outlives its request must call with act_as(...) or as_app()."
-            )
+            raise RuntimeError(_ENDED)
 
     def end(self, *, hung_up: bool) -> None:
         self.ended = True

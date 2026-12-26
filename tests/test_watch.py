@@ -28,11 +28,18 @@ from typing_extensions import TypedDict
 import holon._watch
 from holon.app import App, File
 from holon.client import Link, ToolCallError, watch
+from holon.context import _Request, _request
 from holon.ext.files import MaxSize
 from holon.serve import App as Served
 from holon.serve import _asgi
 
 CHANGES = "holon://changes"
+CLOCK_TOOL = {
+    "name": "clock",
+    "inputSchema": {"type": "object"},
+    "outputSchema": {"type": "object"},
+    "annotations": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read"}},
+}
 
 
 class Order(TypedDict):
@@ -151,11 +158,8 @@ async def test_a_watch_sends_the_same_arguments_each_time(monkeypatch):
     assert app.read == [(b"abc", "u", "f", "c")] * 4
 
 
-@asynchronous
-async def test_a_watch_reads_again_when_its_stream_is_lost_and_works_without_one(
-    monkeypatch,
-):
-    monkeypatch.setattr(random, "uniform", lambda *_: 0.05)
+@asynccontextmanager
+async def clock_server(on_subscriptions_listen=None):
     answers, listens = iter(range(100)), []
 
     async def answer(ctx, call_next):
@@ -165,30 +169,52 @@ async def test_a_watch_reads_again_when_its_stream_is_lost_and_works_without_one
         told = {"content": [], "structuredContent": {"at": next(answers)}}
         return {"resultType": "complete", **told}
 
-    def reading(server):
-        read = {
-            "name": "clock",
-            "inputSchema": {"type": "object"},
-            "outputSchema": {"type": "object"},
-            "annotations": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read"}},
-        }
-        bound = {"shop": {"endpoint": f"{server}/mcp"}}
-        return index(Link({"name": "c", "version": "1"}, bound), {"shop": [read]}).shop
+    server = Server("shop", on_subscriptions_listen=on_subscriptions_listen)
+    server.middleware.insert(0, answer)
+    async with served(server.streamable_http_app(stateless_http=True)) as origin:
+        yield f"{origin}/mcp", listens
 
-    # This server ends each stream as it begins, as one that is stopping does.
-    ending = Server("shop", on_subscriptions_listen=_ended)
-    unable = Server("shop")
+
+@asynchronous
+async def test_a_watch_reads_again_when_its_stream_is_lost_and_works_without_one(
+    monkeypatch,
+):
+    monkeypatch.setattr(random, "uniform", lambda *_: 0.05)
     monkeypatch.setattr(holon._watch, "_LONGEST", 0.2)
-    for server, least in ((ending, 3), (unable, 1)):
-        listens.clear()
-        server.middleware.insert(0, answer)
-        async with served(server.streamable_http_app(stateless_http=True)) as origin:
-            watching = watch(reading(origin).clock)
+    for handler, least in ((_ended, 3), (None, 1)):
+        async with clock_server(handler) as (url, listens):
+            bound = {"shop": {"endpoint": url}}
+            apps = index(
+                Link({"name": "c", "version": "1"}, bound), {"shop": [CLOCK_TOOL]}
+            )
+            watching = watch(apps.shop.clock)
             seen = [(await anext(watching))["at"] for _ in range(4)]
             await watching.aclose()
         assert seen == sorted(set(seen))
         assert len(listens) >= least
     assert len(listens) == 1
+
+
+@asynchronous
+async def test_a_watch_stops_listening_on_non_passing_error_after_open(monkeypatch):
+    monkeypatch.setattr(random, "uniform", lambda *_: 0.01)
+    monkeypatch.setattr(holon._watch, "_LONGEST", 60.0)
+    async with clock_server(ListenHandler(InMemorySubscriptionBus())) as (url, listens):
+        monkeypatch.setenv("SHOP_MCP_URL", url)
+        apps = index(Link({"name": "c", "version": "1"}), {"shop": [CLOCK_TOOL]})
+        request = _Request(token="", authenticated=False)
+        token = _request.set(request)
+        try:
+            watching = watch(apps.shop.clock)
+            assert (await anext(watching))["at"] == 0
+            assert len(listens) == 1
+            request.end(hung_up=False)
+            assert await asyncio.wait_for(anext(watching), timeout=1.0) == {"at": 1}
+            await asyncio.sleep(0.05)
+            await watching.aclose()
+        finally:
+            _request.reset(token)
+        assert len(listens) == 1
 
 
 async def _ended(ctx, params):

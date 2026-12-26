@@ -34,7 +34,7 @@ from starlette.responses import RedirectResponse
 
 from holon.client import App as Dependency
 from holon.client import Link
-from holon.context import Caller, Principal, RequestContext, get_context
+from holon.context import Caller, Principal, RequestContext, _Request, get_context
 from holon.serve import App, _asgi, load
 from holon.testing import connect
 
@@ -560,3 +560,25 @@ frontend = "web"
         for span in scoped.spans
     }
     assert "tools/call ping" in exported
+
+
+@asynchronous
+async def test_carrying_a_stream_on_an_ended_request_raises_immediately():
+    for hung_up in (False, True):
+        req = _Request("tok")
+        req.end(hung_up=hung_up)
+        entered = False
+        with (
+            pytest.raises(
+                RuntimeError, match="request that this call was made for is over"
+            ),
+            req.carrying(stream=True),
+        ):
+            entered = True
+        assert not entered and not req._calls
+    req = _Request("tok")
+    req.end(hung_up=False)
+    ran = False
+    with req.carrying(stream=False):
+        ran = True
+    assert ran

@@ -18,7 +18,6 @@ CHANGES = "holon://changes"
 _CONNECTING = 1.0
 _LONGEST = 60.0
 _STEADY = 10.0
-"""Seconds a stream stays open before its end counts as the first in a row."""
 
 Output = TypeVar("Output")
 Notices = AbstractAsyncContextManager[AsyncIterator[object]]
@@ -35,8 +34,7 @@ async def _listen(open_notices: Callable[[], Notices], woken: asyncio.Event) -> 
                 async for _ in notices:
                     woken.set()
         except Exception as error:  # noqa: BLE001
-            if opened is None and not passing(error):
-                # The read says what is wrong, or works without notices.
+            if not passing(error):
                 woken.set()
                 return
         if opened is not None and now() - opened > _STEADY:
@@ -56,12 +54,11 @@ async def watching(
     decode: Callable[[CallToolResult], Awaitable[Output]],
 ) -> AsyncGenerator[Output, None]:
     """Yield what ``read`` returns, each time it differs from the last."""
-    woken = asyncio.Event()
+    woken, waits = asyncio.Event(), Waits()
     listening = asyncio.create_task(_listen(open_notices, woken))
     last: object = None
-    waits = Waits()
     try:
-        # A change after the notices are open is not missed, so they come before the first read.
+        # Open notices before the first read so changes during startup are not missed.
         await _wait(woken, _CONNECTING)
         while True:
             woken.clear()

@@ -3,7 +3,7 @@
 import asyncio
 import gc
 import random
-from contextlib import suppress
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 import pytest
@@ -111,9 +111,10 @@ class Happened(Notification[dict, str]):
     pass
 
 
-def scripted(*streams):
-    """A server whose each ``events/stream`` tells the next of ``streams``, and what each was asked."""
-    left, asked = list(streams), []
+@asynccontextmanager
+async def scripted_shop(*streams, tools=()):
+    """A served shop whose each ``events/stream`` tells the next of ``streams``."""
+    left, asked, closed = list(streams), [], asyncio.Event()
 
     async def reply(ctx, call_next):
         if ctx.method == "events/list":
@@ -124,24 +125,36 @@ def scripted(*streams):
         if ctx.method != "events/stream":
             return await call_next(ctx)
         asked.append({k: v for k, v in ctx.params.items() if k != "_meta"})
-        for method, fields in left.pop(0):
-            if method == "hold":
-                await asyncio.sleep(60)
-            if method == "wait":
-                await asyncio.sleep(fields)
-                continue
-            if method == "fail":
-                raise fields
-            method = f"notifications/events/{method}"
-            await ctx.session.send_notification(
-                Happened(method=method, params=fields),
-                related_request_id=ctx.request_id,
-            )
+        try:
+            for method, fields in left.pop(0):
+                if method == "hold":
+                    await asyncio.sleep(60)
+                if method == "wait":
+                    await asyncio.sleep(fields)
+                    continue
+                if method == "fail":
+                    raise fields
+                if method == "raw":
+                    method, fields = fields
+                else:
+                    method = f"notifications/events/{method}"
+                await ctx.session.send_notification(
+                    Happened(method=method, params=fields),
+                    related_request_id=ctx.request_id,
+                )
+        finally:
+            closed.set()
         return {"resultType": "complete"}
 
     server = Server("shop")
     server.middleware.insert(0, reply)
-    return server.streamable_http_app(stateless_http=True), asked
+    async with served(server.streamable_http_app(stateless_http=True)) as origin:
+        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
+        yield (
+            index(Link({"name": "c", "version": "1"}, bound), {"shop": tools}),
+            asked,
+            closed,
+        )
 
 
 def active(cursor, **more):
@@ -149,8 +162,7 @@ def active(cursor, **more):
 
 
 def happened(at, data):
-    when = "2026-12-25T19:00:00Z"
-    told = {"eventId": at, "name": "order_placed", "timestamp": when}
+    told = {"eventId": at, "name": "order_placed", "timestamp": "2026-12-25T19:00:00Z"}
     return "event", {**told, "data": data, "cursor": at}
 
 
@@ -161,18 +173,16 @@ HOLD = ("hold", None)
 async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
     monkeypatch.setattr(random, "uniform", lambda *_: 0)
     down = ("fail", MCPError(INTERNAL_ERROR, "Restarting"))
-    app, asked = scripted(
+    streams = (
         [down],  # The app is not up yet.
         [active("a", heartbeatMs=20), happened("b", 1), HOLD],
         [down],
         [active("b"), ("heartbeat", {"cursor": "c"})],
         [active("c"), ("error", {"error": {"code": -32603, "message": "Late"}}), HOLD],
     )
-    async with served(app) as origin:
-        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
-        shop = index(Link({"name": "c", "version": "1"}, bound), {"shop": []}).shop
-        assert [event.name for event in await shop.events.list()] == ["first", "second"]
-        placed = await shop.events.subscribe("order_placed", {"store": "sf"})
+    async with scripted_shop(*streams) as (apps, asked, _):
+        assert [e.name for e in await apps.shop.events.list()] == ["first", "second"]
+        placed = await apps.shop.events.subscribe("order_placed", {"store": "sf"})
         assert await anext(placed) == Event(
             "b", "order_placed", "2026-12-25T19:00:00Z", 1
         )
@@ -189,47 +199,76 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
 @asynchronous
 async def test_a_subscription_that_cannot_begin_is_raised():
     late = ("error", {"error": {"code": -32603, "message": "Late"}})
-    app, asked = scripted([("wait", 0.15), late, ("wait", 0.15), active("a"), HOLD])
-    async with served(app) as origin:
-        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
-        apps = index(Link({"name": "c", "version": "1"}, bound), {"shop": []})
+    flood = [
+        ("raw", ("active", {"cursor": "x"})),
+        *[happened(str(i), i) for i in range(80)],
+        HOLD,
+    ]
+    ended = [("terminated", {"error": {"code": -32024, "message": "Refused"}})]
+    streams = (
+        [("wait", 0.15), late, ("wait", 0.15), active("a"), HOLD],
+        flood,
+        ended,
+    )
+    async with scripted_shop(*streams) as (apps, asked, _):
         with pytest.raises(TypeError, match=r"shop\.order_placed .* no File"):
             await apps.shop.events.subscribe("order_placed", {"of": File(b"sf")})
         assert asked == []
-        with pytest.raises(RequestTimeoutError, match=r"shop\.order_placed"):
-            async with asyncio.timeout(5):
-                await apps.using(timeout=0.2).shop.events.subscribe("order_placed")
+        for _ in range(2):
+            with pytest.raises(RequestTimeoutError, match=r"shop\.order_placed"):
+                async with asyncio.timeout(5):
+                    await apps.using(timeout=0.2).shop.events.subscribe("order_placed")
+        with pytest.raises(MCPError, match="Refused"):
+            await apps.shop.events.subscribe("order_placed")
+        assert len(asked) == 3
+
+
+@asynchronous
+async def test_pre_active_frames_are_ignored_and_non_positive_heartbeat_uses_default():
+    stream = [
+        ("raw", ("active", {"cursor": "bad"})),
+        happened("9", 99),
+        ("heartbeat", {"cursor": "9"}),
+        active("1", heartbeatMs=-1000),
+        ("wait", 0.1),
+        happened("2", 2),
+        HOLD,
+    ]
+    async with scripted_shop(stream) as (apps, asked, _):
+        async with await apps.shop.events.subscribe("order_placed") as placed:
+            assert placed.cursor == "1"
+            event = await anext(placed)
+            assert (event.id, event.data, placed.cursor) == ("2", 2, "2")
         assert len(asked) == 1
 
 
 @asynchronous
-async def test_a_subscription_that_nothing_holds_is_closed(monkeypatch):
-    app, _ = scripted([active("a"), HOLD])
-    async with served(app) as origin:
-        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
-        shop = index(Link({"name": "c", "version": "1"}, bound), {"shop": []}).shop
-        placed = await shop.events.subscribe("order_placed")
-        reading = placed._reading
+async def test_a_subscription_that_nothing_holds_is_closed():
+    async with scripted_shop([active("a"), HOLD]) as (apps, _, closed):
+        placed = await apps.shop.events.subscribe("order_placed")
         del placed
         gc.collect()
-        with suppress(asyncio.CancelledError):
-            await reading
-        assert reading.cancelled()
+        await asyncio.wait_for(closed.wait(), timeout=2)
 
 
 @asynchronous
-async def test_a_row_that_the_contract_does_not_allow_is_refused(monkeypatch):
-    app, _ = scripted([active("a"), happened("1", {"id": "x"}), HOLD])
-    async with served(app) as origin:
-        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
-        tools = await contract(shop())
-        apps = index(Link({"name": "c", "version": "1"}, bound), {"shop": tools})
-        async with await subscribe(apps.shop.order_placed, store="sf") as placed:
-            with pytest.raises(
-                ValueError, match="Invalid event from shop.order_placed"
-            ):
-                await anext(placed)
-            assert placed.cursor == "a"
+async def test_a_row_that_the_contract_does_not_allow_is_refused():
+    stream = [
+        active("a"),
+        happened("1", {"id": "x"}),
+        happened("2", {"id": 2, "item": "tea"}),
+        HOLD,
+    ]
+    async with (
+        scripted_shop(stream, tools=await contract(shop())) as (apps, _, _),
+        await subscribe(apps.shop.order_placed, store="sf") as placed,
+    ):
+        with pytest.raises(ValueError, match="Invalid event from shop.order_placed"):
+            await anext(placed)
+        assert placed.cursor == "a"
+        with pytest.raises(StopAsyncIteration):
+            await anext(placed)
+        assert placed.cursor == "a"
 
 
 @asynchronous
@@ -257,26 +296,8 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
         assert schema["required"] == ["store"]
 
 
-ROWS = list[Order]
-
-
-def declare(app, hint, returns, now=lambda store: 1, store=str, **options):
-    async def source(store, since=None):
-        """Rows."""
-
-    source.__annotations__ = {"store": store, "since": hint, "return": returns}
-    app.fn.read(now=now, **options)(source)
-
-
 class NoId(TypedDict):
     name: str
-
-
-SMALL = Annotated[File, MaxSize(9)]
-
-
-def named(*, ctx: Context, store: str) -> int:
-    return 1
 
 
 class Two(TypedDict):
@@ -284,6 +305,11 @@ class Two(TypedDict):
     names: list[str]
 
 
+def named(*, ctx: Context, store: str) -> int:
+    return 1
+
+
+ROWS = list[Order]
 REFUSED = {
     "since: Cursor": (str | None, ROWS, {}),
     "exactly one list, and this one holds 2": (Cursor | None, Two, {}),
@@ -292,7 +318,11 @@ REFUSED = {
     "by the same names": (Cursor | None, ROWS, {"now": lambda since: 1}),
     "a Context before them, by position": (Cursor | None, ROWS, {"now": named}),
     "cannot go together": (Cursor | None, ROWS, {"task": True}),
-    "a subscription carries no File": (Cursor | None, ROWS, {"store": SMALL}),
+    "a subscription carries no File": (
+        Cursor | None,
+        ROWS,
+        {"store": Annotated[File, MaxSize(9)]},
+    ),
 }
 
 
@@ -300,5 +330,14 @@ REFUSED = {
 def test_an_event_source_that_cannot_work_is_refused(said, declared):
     app = App("com.example/shop", version="1", description="Shop")
     hint, returns, options = declared
+
+    async def source(store, since=None):
+        """Rows."""
+
+    source.__annotations__ = {
+        "store": options.pop("store", str),
+        "since": hint,
+        "return": returns,
+    }
     with pytest.raises(TypeError, match=f"source: .*{said}"):
-        declare(app, hint, returns, **options)
+        app.fn.read(now=options.pop("now", lambda store: 1), **options)(source)

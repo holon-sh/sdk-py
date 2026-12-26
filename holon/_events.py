@@ -10,8 +10,6 @@ from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, Self, TypeVar
 
-import anyio
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.shared.exceptions import MCPError, RequestTimeoutError
 from mcp.types import (
     REQUEST_TIMEOUT,
@@ -34,21 +32,16 @@ STREAM = "events/stream"
 _logger = logging.getLogger(__name__)
 _HEARTBEAT = 30.0
 _STEADY = 10.0
-"""Seconds a stream stays open before its end counts as the first in a row."""
 _AHEAD = 64
-"""Events read from the server before the subscriber asks for them."""
 
 Row = TypeVar("Row")
 Row_co = TypeVar("Row_co", covariant=True)
 
 
-class _Wire(BaseModel):
-    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
-
-
-class ListedEvent(_Wire):
+class ListedEvent(BaseModel):
     """An event that a server offers."""
 
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
     name: str
     description: str | None = None
     delivery: list[str] = []
@@ -62,24 +55,6 @@ class EventsListRequest(Request[PaginatedRequestParams, Literal["events/list"]])
 
 class EventsPage(PaginatedResult):
     events: list[ListedEvent]
-
-
-class _Active(_Wire):
-    cursor: str | None = None
-    truncated: bool = False
-    heartbeat_ms: int | None = None
-
-
-class _Occurrence(_Wire):
-    event_id: str
-    name: str
-    timestamp: str
-    data: Any = None
-    cursor: str | None = None
-
-
-class _Problem(_Wire):
-    error: ErrorData
 
 
 @dataclass(frozen=True)
@@ -101,87 +76,81 @@ class Event(Generic[Row_co]):
 
 Frames = AsyncIterator[JSONRPCNotification]
 Opening = Callable[[str | None], AbstractAsyncContextManager[Frames]]
-_Next = tuple[str | None, Event[Any] | None]
+_Item = tuple[str | None, Event[Any] | None] | Exception
+_Queue = asyncio.Queue[_Item | None]
+_Check = Callable[[Any], None] | None
 
 
-class _Ended(Exception):
-    """The server ended the subscription for good."""
+def _text(params: dict[str, Any], key: str) -> str:
+    if not isinstance(value := params.get(key), str):
+        raise TypeError(f"Expected string {key!r}")
+    return value
 
-    def __init__(self, error: ErrorData) -> None:
-        self.error = MCPError.from_error_data(error)
+
+def _cursor(params: dict[str, Any]) -> str | None:
+    return _text(params, "cursor") if params.get("cursor") is not None else None
 
 
-class _Stream:
-    """Keeps a subscription's connection, and opens another from the last cursor when it is lost."""
+def _heartbeat(ms: object) -> float:
+    if isinstance(ms, int | float) and not isinstance(ms, bool) and ms > 0:
+        return ms / 1000
+    return _HEARTBEAT
 
-    def __init__(
-        self,
-        name: str,
-        opening: Opening,
-        cursor: str | None,
-        ahead: MemoryObjectSendStream[_Next],
-    ) -> None:
-        self._name, self._opening, self._ahead = name, opening, ahead
-        self._cursor, self._active = cursor, False
-        self.error: Exception | None = None
 
-    async def run(self) -> None:
-        waits, now = Waits(), asyncio.get_running_loop().time
-        async with self._ahead:
-            while True:
-                started, self._active = now(), False
-                try:
-                    async with self._opening(self._cursor) as frames:
-                        await self._relay(frames)
-                except _Ended as ended:
-                    self.error = ended.error
-                    return
-                except Exception as error:  # noqa: BLE001
-                    if not passing(error):
-                        self.error = error
-                        return
-                if self._active and now() - started > _STEADY:
-                    waits = Waits()
-                await waits.next()
-
-    async def _relay(self, frames: Frames) -> None:
-        longest = 3 * _HEARTBEAT
-        while True:
-            async with asyncio.timeout(longest):
-                frame = await anext(frames, None)
-            if frame is None:
+async def _relay(name: str, frames: Frames) -> AsyncIterator[_Item]:
+    active, longest = False, 3 * _HEARTBEAT
+    while True:
+        async with asyncio.timeout(longest):
+            frame = await anext(frames, None)
+        if frame is None:
+            return
+        p = frame.params or {}
+        match frame.method:
+            case "notifications/events/active":
+                at = _cursor(p)
+                longest, active = 3 * _heartbeat(p.get("heartbeatMs")), True
+                if p.get("truncated"):
+                    _logger.warning("%s: events after cursor were missed.", name)
+                yield (at, None)
+            case "notifications/events/event" if active:
+                id_, ev, ts = (_text(p, k) for k in ("eventId", "name", "timestamp"))
+                yield (_cursor(p), Event(id_, ev, ts, p.get("data")))
+            case "notifications/events/heartbeat" if active:
+                yield (_cursor(p), None)
+            case "notifications/events/error":
+                msg = ErrorData.model_validate(p.get("error")).message
+                _logger.warning("%s: the server could not read events: %s", name, msg)
+            case "notifications/events/terminated":
+                yield MCPError.from_error_data(ErrorData.model_validate(p.get("error")))
                 return
-            params = frame.params or {}
-            match frame.method.removeprefix("notifications/events/"):
-                case "active":
-                    active = _Active.model_validate(params)
-                    longest = 3 * ((active.heartbeat_ms or 0) / 1000 or _HEARTBEAT)
-                    self._active = True
-                    if active.truncated:
-                        _logger.warning(
-                            "%s: events after the cursor are gone, so some were missed.",
-                            self._name,
-                        )
-                    await self._hand_over(active.cursor, None)
-                case "event":
-                    seen = _Occurrence.model_validate(params)
-                    event = Event(seen.event_id, seen.name, seen.timestamp, seen.data)
-                    await self._hand_over(seen.cursor, event)
-                case "heartbeat":
-                    await self._hand_over(_Active.model_validate(params).cursor, None)
-                case "error":
-                    problem = _Problem.model_validate(params).error
-                    _logger.warning(
-                        "%s: the server could not read events: %s",
-                        self._name,
-                        problem.message,
-                    )
-                case "terminated":
-                    raise _Ended(_Problem.model_validate(params).error)
 
-    async def _hand_over(self, cursor: str | None, event: Event[Any] | None) -> None:
-        self._cursor = cursor or self._cursor
-        await self._ahead.send((self._cursor, event))
+
+async def _read(name: str, opening: Opening, cursor: str | None, ahead: _Queue) -> None:
+    waits, now = Waits(), asyncio.get_running_loop().time
+    try:
+        while True:
+            started, active = now(), False
+            ended: Exception | None = None
+            try:
+                async with opening(cursor) as frames:
+                    async for item in _relay(name, frames):
+                        if isinstance(item, Exception):
+                            ended = item
+                            continue
+                        cursor, active = item[0] or cursor, True
+                        await ahead.put((cursor, item[1]))
+            except Exception as error:  # noqa: BLE001
+                if not passing(error):
+                    ended = error
+            if ended is not None:
+                await ahead.put(ended)
+                return
+            if active and now() - started > _STEADY:
+                waits = Waits()
+            await waits.next()
+    finally:
+        with suppress(asyncio.QueueFull):
+            ahead.put_nowait(None)
 
 
 class Subscription(Generic[Row]):
@@ -195,39 +164,44 @@ class Subscription(Generic[Row]):
     """
 
     def __init__(
-        self,
-        stream: _Stream,
-        ahead: MemoryObjectReceiveStream[_Next],
-        reading: asyncio.Task[None],
-        check: Callable[[Any], None] | None,
+        self, ahead: _Queue, reading: asyncio.Task[None], check: _Check
     ) -> None:
         self.cursor: str | None = None
-        self._stream, self._ahead = stream, ahead
+        self._ahead: _Queue | None = ahead
         self._reading, self._check = reading, check
-        loop = asyncio.get_running_loop()
-        self._forgotten = weakref.finalize(self, _let_go, loop, reading, ahead)
+        self._forgotten = weakref.finalize(
+            self, _let_go, asyncio.get_running_loop(), reading
+        )
         self._forgotten.atexit = False
 
     def __aiter__(self) -> Self:
         return self
 
     async def __anext__(self) -> Event[Row]:
-        while True:
-            try:
-                cursor, event = await self._ahead.receive()
-            except (anyio.EndOfStream, anyio.ClosedResourceError):
-                error, self._stream.error = self._stream.error, None
-                raise error or StopAsyncIteration from None
+        while (ahead := self._ahead) is not None:
+            item = await ahead.get()
+            if self._ahead is None or not isinstance(item, tuple):
+                closed = self._ahead is None
+                await self.aclose()
+                if not closed and isinstance(item, Exception):
+                    raise item
+                break
+            cursor, event = item
             if event is not None and self._check is not None:
-                self._check(event.data)
+                try:
+                    self._check(event.data)
+                except Exception:
+                    await self.aclose()
+                    raise
             self.cursor = cursor
             if event is not None:
                 return event
+        raise StopAsyncIteration
 
     async def aclose(self) -> None:
         """End the subscription."""
+        self._ahead = None
         self._forgotten.detach()
-        self._ahead.close()
         self._reading.cancel()
         await asyncio.wait([self._reading])
 
@@ -238,46 +212,41 @@ class Subscription(Generic[Row]):
         await self.aclose()
 
 
-def _let_go(
-    loop: asyncio.AbstractEventLoop,
-    reading: asyncio.Task[None],
-    ahead: MemoryObjectReceiveStream[_Next],
-) -> None:
-    def end() -> None:
-        ahead.close()
-        reading.cancel()
-
-    with suppress(RuntimeError):  # The loop is closed, and everything in it with it.
-        loop.call_soon_threadsafe(end)
+def _let_go(loop: asyncio.AbstractEventLoop, reading: asyncio.Task[None]) -> None:
+    with suppress(RuntimeError):
+        loop.call_soon_threadsafe(reading.cancel)
 
 
 async def subscribed(
     name: str,
     opening: Opening,
     cursor: str | None,
-    check: Callable[[Any], None] | None,
+    check: _Check,
     timeout: float | None,
 ) -> Subscription[Any]:
     """Return a subscription once the server confirms it, within ``timeout`` seconds.
 
     It waits for a server that is away. Without a ``cursor``, it starts from now.
     """
-    send, receive = anyio.create_memory_object_stream[_Next](_AHEAD)
-    stream = _Stream(name, opening, cursor, send)
-    placed = Subscription[Any](
-        stream, receive, asyncio.create_task(stream.run()), check
-    )
+    ahead: _Queue = asyncio.Queue(_AHEAD)
+    reading = asyncio.create_task(_read(name, opening, cursor, ahead))
+    sub = Subscription[Any](ahead, reading, check)
     try:
         async with asyncio.timeout(timeout):
-            placed.cursor, _ = await receive.receive()
+            first = await ahead.get()
+        if not isinstance(first, tuple):
+            raise first or RequestTimeoutError(
+                REQUEST_TIMEOUT, f"The subscription to {name} timed out."
+            )
+        sub.cursor = first[0]
     except BaseException as error:
-        await placed.aclose()
-        if isinstance(error, (anyio.EndOfStream, TimeoutError)):
-            raise stream.error or RequestTimeoutError(
+        await sub.aclose()
+        if isinstance(error, TimeoutError):
+            raise RequestTimeoutError(
                 REQUEST_TIMEOUT, f"The subscription to {name} timed out."
             ) from None
         raise
-    return placed
+    return sub
 
 
 async def frames_of(read: Any) -> AsyncGenerator[JSONRPCNotification, None]:

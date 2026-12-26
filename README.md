@@ -161,7 +161,7 @@ async def stop_export(export_id: str) -> None:
 
 The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone.
 
-A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what else became of it: `ToolCallError` when the function failed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
+A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what else became of it: `ToolCallError` when the function refused, `MCPError` when it crashed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
 
 ### Watching a read
 
@@ -221,7 +221,7 @@ async def reserve_new_orders() -> None:
         await save_cursor("order_placed", placed.cursor)  # the place after this order
 ```
 
-A subscription reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=cursor)` does the same by name.
+A subscription waits for an app that is away and reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=cursor)` does the same by name.
 
 ## Acting on behalf of a user or the app
 

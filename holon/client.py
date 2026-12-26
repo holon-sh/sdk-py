@@ -1163,8 +1163,8 @@ async def subscribe(
     An event can come again after a restart, if it was handled and its cursor was not stored.
 
     Raises:
-        MCPError: The app refused, or is out of reach. Once it has begun, a subscription is raised out of
-            only when the app refuses to go on. When a connection is lost it opens another.
+        MCPError: The app refused, now or later. While the app is out of reach this waits, and when a
+            connection is lost it opens another.
     """
     remote = _Remote.of("subscribe", function, *args, **arguments)
     remote.needs("now" in remote.peer.marks(remote.name), "now")

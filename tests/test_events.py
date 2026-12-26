@@ -162,6 +162,7 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
     monkeypatch.setattr(random, "uniform", lambda *_: 0)
     down = ("fail", MCPError(INTERNAL_ERROR, "Restarting"))
     app, asked = scripted(
+        [down],  # The app is not up yet.
         [active("a", heartbeatMs=20), happened("b", 1), HOLD],
         [down],
         [active("b"), ("heartbeat", {"cursor": "c"})],
@@ -182,7 +183,7 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
         assert placed.cursor == "c"
         await placed.aclose()
     called = {"name": "order_placed", "arguments": {"store": "sf"}}
-    assert asked == [called, *[{**called, "cursor": at} for at in "bbc"]]
+    assert asked == [called, called, *[{**called, "cursor": at} for at in "bbc"]]
 
 
 @asynchronous

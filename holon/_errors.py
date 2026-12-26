@@ -17,9 +17,6 @@ from mcp.types import (
     TextContent,
 )
 
-FAILED = "sh.holon/failed"
-"""Marks, in a result's ``_meta``, an error the function did not raise on purpose."""
-
 
 class ToolCallError(ToolError, RuntimeError):
     """Raised by ``apps.<app>.<tool>`` when a tool fails or needs input.
@@ -98,15 +95,8 @@ class Rejected(MCPError):
         self.status = status
 
 
-def failed(result: object) -> bool:
-    """Whether a result says that its function crashed."""
-    return isinstance(result, CallToolResult) and bool((result.meta or {}).get(FAILED))
-
-
 def passing(error: Exception) -> bool:
     """Whether asking again may work: the server was out of reach or failed, and refused nothing."""
-    if isinstance(error, ToolCallError):
-        return failed(error.result)
     if isinstance(error, Rejected):
         return error.status >= 500 or error.status in (408, 425, 429)
     if isinstance(error, MCPError):

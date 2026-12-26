@@ -197,7 +197,7 @@ async def test_a_question_can_name_a_file_and_only_the_function_can_read_it():
     async with connect(app) as client:
         sure = client.confirm("Import q3.csv, 3 bytes?")
         assert await sure.call(load, table) == "a,b"
-        with pytest.raises(ToolCallError):
+        with pytest.raises(MCPError, match="pry failed"):
             await client.using(elicit=accept).call(pry, table)
 
 
@@ -231,8 +231,9 @@ async def test_a_file_counts_wherever_the_function_holds_it():
         sent = {"cover": entry(), "batch": {"table": entry(file_id="g")}}
         merged = await client.tools.call("merge", sent)
         assert merged.structured_content == {"result": "a,ba,b-"}
-        pried = await client.tools.call("pry", sent)
-        assert pried.is_error and seen == ["q3.csv"]
+        with pytest.raises(MCPError, match="pry failed"):
+            await client.tools.call("pry", sent)
+        assert seen == ["q3.csv"]
         shared = await client.tools.call("merge", {**sent, "batch": {"table": entry()}})
         assert shared.is_error
 
@@ -276,7 +277,8 @@ async def test_a_read_function_changes_nothing_while_its_file_is_read():
         return File(rows(), size=3)
 
     async with connect(app) as client:
-        assert (await client.tools.call("export")).is_error
+        with pytest.raises(MCPError, match="export failed"):
+            await client.tools.call("export")
     assert removed == []
 
 

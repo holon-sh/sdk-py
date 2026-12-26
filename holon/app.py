@@ -129,6 +129,7 @@ from mcp.types import (
     TextContent,
     ToolAnnotations,
 )
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
@@ -896,12 +897,14 @@ class _Events(Extension):
         self._sources = sources
 
     def methods(self) -> Sequence[MethodBinding]:
-        # The server refuses a poll whose Mcp-Name header does not hold its name. Holon lets a caller in by the
-        # access rule of the function that the header names.
+        # The server refuses a poll whose Mcp-Name header does not hold its name, on the protocol versions that have
+        # the header. Holon lets a caller in by the access rule of the function that the header names.
         poll: Method[Any, Any] = Method("events/poll", _Poll, Result, name_param="name")
         return [
             MethodBinding("events/list", PaginatedRequestParams, self._list),
-            poll.server_binding(self._poll),
+            poll.server_binding(
+                self._poll, protocol_versions=frozenset(MODERN_PROTOCOL_VERSIONS)
+            ),
         ]
 
     async def _list(self, *_: Any) -> HandlerResult:

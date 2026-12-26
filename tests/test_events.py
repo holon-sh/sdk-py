@@ -364,6 +364,9 @@ async def test_a_poll_whose_header_names_another_function_is_refused():
             request["headers"]["mcp-name"] = name
             answer = await web.post(f"{origin}/mcp", **request)
             assert answer.status_code == status, (name, answer.text)
+        del request["headers"]["mcp-protocol-version"]
+        answer = await web.post(f"{origin}/mcp", **request)
+        assert '"code":-32601' in answer.text, "an older version has no such header"
 
 
 REFUSED = {

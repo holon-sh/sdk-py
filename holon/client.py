@@ -1127,14 +1127,15 @@ def watch(
             print(orders["result"])
 
     It reads again when the app says that something changed, and at least once a minute. A read that is
-    refused ends it by raising, as a call would. A read that fails is tried again. Inside a tool call it
-    ends with the caller's context, after 5 minutes at most. Work of the app's own watches with
-    ``apps.act_as(...)`` or ``apps.as_app()``.
+    refused ends it by raising, as a call would. A read that fails is tried again, the first one too, and
+    the log says so. Inside a tool call it ends with the caller's context, after 5 minutes at most. Work
+    of the app's own watches with ``apps.act_as(...)`` or ``apps.as_app()``.
     """
     remote = _Remote.of("watch", function, *args, **arguments)
     remote.needs(remote.peer.marks(remote.name).get("effect") == "read", "app.fn.read")
     sent = repeatable(remote.arguments)
     return watching(
+        remote.label,
         lambda: remote.peer.call_tool(remote.name, sent),
         remote.peer.changes,
         remote.decode,
@@ -1164,8 +1165,8 @@ async def subscribe(
     An event can come again after a restart, if it was handled and its cursor was not stored.
 
     Raises:
-        MCPError: The app refused, or is out of reach. Once it has begun, a subscription is raised out of
-            only when the app refuses to go on. When a connection is lost it opens another.
+        MCPError: The app refused, now or later. While the app is out of reach this waits, and when a
+            connection is lost it opens another.
     """
     remote = _Remote.of("subscribe", function, *args, **arguments)
     remote.needs("now" in remote.peer.marks(remote.name), "now")

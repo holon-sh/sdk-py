@@ -15,6 +15,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, Notification
 from typing_extensions import TypedDict
 
+from holon._waits import Waits
 from holon.app import App, Context, Cursor, File, ToolError
 from holon.client import Event, Link, subscribe, watch
 from holon.ext.files import MaxSize
@@ -183,6 +184,38 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
         await placed.aclose()
     called = {"name": "order_placed", "arguments": {"store": "sf"}}
     assert asked == [called, *[{**called, "cursor": at} for at in "bbc"]]
+
+
+@asynchronous
+async def test_a_subscription_waits_for_an_app_that_is_away_and_says_so_once(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(random, "uniform", lambda *_: 0)
+    down = ("fail", MCPError(INTERNAL_ERROR, "Starting"))
+    app, asked = scripted([down], [down], [active("a"), happened("b", 1), HOLD])
+    async with served(app) as origin:
+        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
+        shop = index(Link({"name": "c", "version": "1"}, bound), {"shop": []}).shop
+        placed = await shop.events.subscribe("order_placed")
+        assert placed.cursor == "a"
+        assert (await anext(placed)).data == 1
+        await placed.aclose()
+    assert len(asked) == 3
+    (warned,) = caplog.records
+    assert "shop.order_placed: subscribing failed" in warned.getMessage()
+
+
+@asynchronous
+async def test_the_waits_of_an_outage_that_lasts_for_days_stay_at_half_a_minute(
+    monkeypatch,
+):
+    longest: list[float] = []
+    monkeypatch.setattr(random, "uniform", lambda _, most: longest.append(most) or 0)
+    waits = Waits()
+    for _ in range(5000):
+        await waits.next()
+    assert longest[:7] == [0.5, 1, 2, 4, 8, 16, 30]
+    assert set(longest[7:]) == {30}
 
 
 @asynchronous

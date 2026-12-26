@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, suppress
 from typing import TypeVar
@@ -15,6 +16,7 @@ from holon._waits import Waits
 CHANGES = "holon://changes"
 """The resource whose update says that something in the app changed."""
 
+_logger = logging.getLogger(__name__)
 _CONNECTING = 1.0
 _LONGEST = 60.0
 _STEADY = 10.0
@@ -51,6 +53,7 @@ async def _wait(woken: asyncio.Event, longest: float) -> None:
 
 
 async def watching(
+    name: str,
     read: Callable[[], Awaitable[CallToolResult]],
     open_notices: Callable[[], Notices],
     decode: Callable[[CallToolResult], Awaitable[Output]],
@@ -70,6 +73,10 @@ async def watching(
             except Exception as error:
                 if not passing(error):
                     raise
+                if not waits.count:
+                    _logger.warning(
+                        "%s failed and is tried again until it works: %r", name, error
+                    )
                 await waits.next()
                 continue
             waits = Waits()

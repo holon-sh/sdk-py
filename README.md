@@ -175,7 +175,7 @@ async for orders in watch(apps.shop.orders, store="sf"):
     print(orders["result"])
 ```
 
-It reads again when a function that writes has run in that app, and at least once a minute. While the app is away, the loop waits, also for its first answer. For a change that no function of the app made, such as a payment provider's webhook, the app calls `await app.changed()`.
+It reads again when a function that writes has run in that app, and at least once a minute. For a change that no function of the app made, such as a payment provider's webhook, the app calls `await app.changed()`.
 
 ### Subscribing to events
 
@@ -221,7 +221,7 @@ async def reserve_new_orders() -> None:
         await save_cursor("order_placed", placed.cursor)  # the place after this order
 ```
 
-`subscribe` waits for `shop` if that is not up yet, and a subscription reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=cursor)` does the same by name.
+A subscription waits for an app that is away and reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=cursor)` does the same by name.
 
 ## Acting on behalf of a user or the app
 

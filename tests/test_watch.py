@@ -9,12 +9,13 @@ from typing import Annotated
 
 import httpx2
 import pytest
-from generated import index
 from helpers import (
     asynchronous,
     behind_holon,
     mcp_request,
     served,
+    served_apps,
+    tool_def,
     txn_token,
 )
 from mcp import Client
@@ -26,13 +27,12 @@ from mcp.types import LATEST_PROTOCOL_VERSION
 from typing_extensions import TypedDict
 
 import holon._watch
+from holon._watch import CHANGES
 from holon.app import App, File
-from holon.client import Link, ToolCallError, watch
+from holon.client import ToolCallError, watch
 from holon.ext.files import MaxSize
 from holon.serve import App as Served
 from holon.serve import _asgi
-
-CHANGES = "holon://changes"
 
 
 class Order(TypedDict):
@@ -165,16 +165,11 @@ async def test_a_watch_reads_again_when_its_stream_is_lost_and_works_without_one
         told = {"content": [], "structuredContent": {"at": next(answers)}}
         return {"resultType": "complete", **told}
 
-    def reading(server):
-        read = {
-            "name": "clock",
-            "inputSchema": {"type": "object"},
-            "outputSchema": {"type": "object"},
-            "annotations": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read"}},
-        }
-        bound = {"shop": {"endpoint": f"{server}/mcp"}}
-        return index(Link({"name": "c", "version": "1"}, bound), {"shop": [read]}).shop
-
+    read = tool_def(
+        "clock",
+        outputSchema={"type": "object"},
+        annotations={"readOnlyHint": True, "sh.holon/fn": {"effect": "read"}},
+    )
     # This server ends each stream as it begins, as one that is stopping does.
     ending = Server("shop", on_subscriptions_listen=_ended)
     unable = Server("shop")
@@ -182,8 +177,9 @@ async def test_a_watch_reads_again_when_its_stream_is_lost_and_works_without_one
     for server, least in ((ending, 3), (unable, 1)):
         listens.clear()
         server.middleware.insert(0, answer)
-        async with served(server.streamable_http_app(stateless_http=True)) as origin:
-            watching = watch(reading(origin).clock)
+        app = server.streamable_http_app(stateless_http=True)
+        async with served_apps(app, {"shop": [read]}) as apps:
+            watching = watch(apps.shop.clock)
             seen = [(await anext(watching))["at"] for _ in range(4)]
             await watching.aclose()
         assert seen == sorted(set(seen))

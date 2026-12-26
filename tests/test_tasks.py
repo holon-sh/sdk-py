@@ -1,10 +1,6 @@
 import pytest
-from generated import index
-from helpers import asgi_binding, asynchronous
-from mcp.server.lowlevel import Server
+from helpers import asynchronous, peer_apps, tool_def
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
-
-from holon.client import Link
 
 TASKS, ID = "io.modelcontextprotocol/tasks", "786512e2-9e0d-44bd-8f29-789f320fe840"
 SHIPPED = {"content": [{"type": "text", "text": "Ok"}], "structuredContent": {"ok": 1}}
@@ -95,13 +91,7 @@ async def test_each_call_sends_one_request_and_returns_the_answer_unchanged(
         log.append((ctx.method, ctx.request.headers.get("mcp-name"), ext, params))
         return reply
 
-    server = Server("orders")
-    server.middleware.insert(0, answer)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
-    link = Link({"name": "checkout", "version": "1"}, {"orders": asgi_binding(app)})
-    ship = {"name": "ship", "inputSchema": {"type": "object"}}
-    apps = index(link, {"orders": [ship]})
-    async with app.router.lifespan_context(app):
+    async with peer_apps("orders", answer, [tool_def("ship")]) as apps:
         outcome = await ACTIONS[op](apps.orders)
     dumped = outcome and outcome.model_dump(by_alias=True, exclude_none=True)
     assert (outcome and (type(outcome).__name__, dumped)) == expected

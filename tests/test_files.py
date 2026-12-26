@@ -11,12 +11,10 @@ from typing import Annotated
 from urllib.parse import quote
 
 import pytest
-from generated import index
-from helpers import asgi_binding, asynchronous, served
+from helpers import asynchronous, peer_apps, served, tool_def
 from mcp import Client
 from mcp.client.extension import advertise
 from mcp.client.sse import sse_client
-from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     BlobResourceContents,
@@ -29,7 +27,7 @@ from pydantic import BaseModel, Discriminator, Field, RootModel, Tag
 from pydantic.dataclasses import dataclass
 
 from holon.app import App, ToolError, ask
-from holon.client import Link, prepare
+from holon.client import prepare
 from holon.ext.files import Accept, File, MaxSize, downloads
 from holon.serve import App as Served
 from holon.serve import _asgi
@@ -510,10 +508,7 @@ def peer(received, *, settings=None, approved=True):
         "x-mcp-file": {},
         "properties": {"id": {"type": "string"}},
     }
-    save = {
-        "name": "save",
-        "inputSchema": {"type": "object", "properties": {"table": table}},
-    }
+    save = tool_def("save", {"table": table})
 
     async def answer(ctx, call_next):
         nonlocal approved
@@ -530,13 +525,8 @@ def peer(received, *, settings=None, approved=True):
         asked = {"allow": {"method": "elicitation/create", "params": params}}
         return {"resultType": "input_required", "inputRequests": asked}
 
-    server = Server("reports")
-    if settings is not None:
-        server.extensions[EXTENSION] = settings
-    server.middleware.insert(0, answer)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
-    link = Link({"name": "shop", "version": "1"}, {"reports": asgi_binding(app)})
-    return app, index(link, {"reports": [save]})
+    extensions = None if settings is None else {EXTENSION: settings}
+    return peer_apps("reports", answer, [save], extensions=extensions)
 
 
 class Scans(RootModel[list[File]]):
@@ -552,7 +542,6 @@ class Memo:
 @asynchronous
 async def test_a_file_is_sent_wherever_the_arguments_hold_one():
     received = []
-    app, apps = peer(received, settings={"maxInlineBytes": 6})
     text = File(b"hi", name="note.txt")
     note = {
         "id": "file-1",
@@ -569,7 +558,7 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
         "digest": {"algorithm": "sha-256", "value": sha256_b64url(b"")},
     }
 
-    async with app.router.lifespan_context(app):
+    async with peer(received, settings={"maxInlineBytes": 6}) as apps:
         save, memo = apps.reports.save, Memo(Scans([text]))
         for given, expected in [
             (text, note),
@@ -597,8 +586,7 @@ async def test_a_call_whose_file_cannot_be_sent_does_not_run():
         ({"maxInlineBytes": 1}, "over 1 bytes"),
     ]:
         received = []
-        app, apps = peer(received, settings=settings)
-        async with app.router.lifespan_context(app):
+        async with peer(received, settings=settings) as apps:
             with pytest.raises(
                 ToolError, match=f"reports.save did not run: .*{reason}"
             ):
@@ -609,13 +597,11 @@ async def test_a_call_whose_file_cannot_be_sent_does_not_run():
 @asynchronous
 async def test_a_file_is_sent_once_the_approval_its_discovery_needs_is_given():
     received, limits = [], {"maxInlineBytes": 9}
-    app, apps = peer(received, settings=limits, approved=False)
-    async with app.router.lifespan_context(app):
+    async with peer(received, settings=limits, approved=False) as apps:
         await apps.using(elicit=accept).reports.save(table=File(b"hi"))
     assert ["data" in each["table"] for each in received] == [False, True]
 
-    app, apps = peer(received, settings=limits, approved=False)
-    async with app.router.lifespan_context(app):
+    async with peer(received, settings=limits, approved=False) as apps:
         with pytest.raises(ToolCallError, match="Allow it?.*console.example") as asked:
             await apps.reports.save(table=File(b"hi"))
     assert isinstance(asked.value.result, InputRequiredResult)

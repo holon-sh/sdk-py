@@ -8,23 +8,28 @@ from typing import Annotated, NotRequired
 
 import httpx2
 import pytest
-from generated import contract, index
-from helpers import asynchronous, behind_holon, mcp_request, served
+from generated import contract
+from helpers import (
+    asynchronous,
+    behind_holon,
+    mcp_request,
+    middleware_app,
+    served,
+    served_apps,
+)
 from mcp import Client, RequestTimeoutError
-from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     INTERNAL_ERROR,
     LATEST_PROTOCOL_VERSION,
-    Notification,
     PaginatedRequestParams,
 )
-from relay import Poll, Polled
+from relay import Happened, Poll, Polled
 from typing_extensions import TypedDict
 
 from holon._events import EventsListRequest, EventsPage
 from holon.app import App, Context, Cursor, File, ToolError
-from holon.client import Event, Link, subscribe, watch
+from holon.client import Event, subscribe, watch
 from holon.ext.files import MaxSize
 from holon.serve import App as Serve
 from holon.serve import _asgi
@@ -124,10 +129,6 @@ async def test_an_event_source_is_called_and_watched_as_any_read(monkeypatch):
         await watching.aclose()
 
 
-class Happened(Notification[dict, str]):
-    pass
-
-
 def scripted(*streams):
     """A server whose each ``events/stream`` tells the next of ``streams``, and what each was asked."""
     left, asked = list(streams), []
@@ -156,9 +157,7 @@ def scripted(*streams):
             )
         return {"resultType": "complete"}
 
-    server = Server("shop")
-    server.middleware.insert(0, reply)
-    return server.streamable_http_app(stateless_http=True), asked
+    return middleware_app("shop", reply, json_response=False), asked
 
 
 def active(cursor, **more):
@@ -185,9 +184,8 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
         [active("b"), ("heartbeat", {"cursor": "c"})],
         [active("c"), ("error", {"error": {"code": -32603, "message": "Late"}}), HOLD],
     )
-    async with served(app) as origin:
-        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
-        shop = index(Link({"name": "c", "version": "1"}, bound), {"shop": []}).shop
+    async with served_apps(app, {"shop": []}) as apps:
+        shop = apps.shop
         assert [event.name for event in await shop.events.list()] == ["first", "second"]
         placed = await shop.events.subscribe("order_placed", {"store": "sf"})
         assert await anext(placed) == Event(
@@ -207,9 +205,7 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
 async def test_a_subscription_that_cannot_begin_is_raised():
     late = ("error", {"error": {"code": -32603, "message": "Late"}})
     app, asked = scripted([("wait", 0.15), late, ("wait", 0.15), active("a"), HOLD])
-    async with served(app) as origin:
-        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
-        apps = index(Link({"name": "c", "version": "1"}, bound), {"shop": []})
+    async with served_apps(app, {"shop": []}) as apps:
         with pytest.raises(TypeError, match=r"shop\.order_placed .* no File"):
             await apps.shop.events.subscribe("order_placed", {"of": File(b"sf")})
         assert asked == []
@@ -222,10 +218,8 @@ async def test_a_subscription_that_cannot_begin_is_raised():
 @asynchronous
 async def test_a_subscription_that_nothing_holds_is_closed(monkeypatch):
     app, _ = scripted([active("a"), HOLD])
-    async with served(app) as origin:
-        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
-        shop = index(Link({"name": "c", "version": "1"}, bound), {"shop": []}).shop
-        placed = await shop.events.subscribe("order_placed")
+    async with served_apps(app, {"shop": []}) as apps:
+        placed = await apps.shop.events.subscribe("order_placed")
         reading = placed._reading
         del placed
         gc.collect()
@@ -237,16 +231,13 @@ async def test_a_subscription_that_nothing_holds_is_closed(monkeypatch):
 @asynchronous
 async def test_a_row_that_the_contract_does_not_allow_is_refused(monkeypatch):
     app, _ = scripted([active("a"), happened("1", {"id": "x"}), HOLD])
-    async with served(app) as origin:
-        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
-        tools = await contract(shop())
-        apps = index(Link({"name": "c", "version": "1"}, bound), {"shop": tools})
-        async with await subscribe(apps.shop.order_placed, store="sf") as placed:
-            with pytest.raises(
-                ValueError, match="Invalid event from shop.order_placed"
-            ):
-                await anext(placed)
-            assert placed.cursor == "a"
+    async with (
+        served_apps(app, {"shop": await contract(shop())}) as apps,
+        await subscribe(apps.shop.order_placed, store="sf") as placed,
+    ):
+        with pytest.raises(ValueError, match="Invalid event from shop.order_placed"):
+            await anext(placed)
+        assert placed.cursor == "a"
 
 
 @asynchronous

@@ -22,19 +22,20 @@ from holon.app import (
     Cancelled,
     Completed,
     Context,
-    Cursor,
     Failed,
     ToolError,
     Working,
+    task,
 )
 from holon.client import (
     Done,
     Link,
     Own,
+    Task,
     TaskCancelled,
     ToolCallError,
     start,
-    task,
+    watch,
 )
 from holon.ext.files import File
 from holon.serve import App as Serve
@@ -46,10 +47,6 @@ TASKS = "io.modelcontextprotocol/tasks"
 
 class Export(TypedDict):
     url: str
-
-
-class Exported(TypedDict):
-    id: int
 
 
 def reports():
@@ -66,7 +63,10 @@ def reports():
     def cancel_export(ctx: Context, id: str) -> None:
         app.jobs[id] = Cancelled()
 
-    @app.fn.write(destructive=False, task=export_state, cancel=cancel_export)
+    export_task = task(get=export_state, cancel=cancel_export)
+
+    @export_task
+    @app.fn.write(destructive=False)
     async def export_orders(store: str) -> str:
         """Export a store's orders."""
         if store == "none":
@@ -78,7 +78,15 @@ def reports():
     def file_state(ctx: Context, id: str) -> Completed[File]:
         return Completed(File(b"a,b", name=f"{id}.csv"))
 
-    @app.fn.write(task=file_state, confirm=lambda ctx, id: "Print it?")
+    @export_task
+    @app.fn.read
+    def audit(store: str) -> str:
+        """Audit a store's orders."""
+        app.jobs[store] = Working()
+        return store
+
+    @task(get=file_state)
+    @app.fn.write(confirm=lambda ctx, id: "Print it?")
     def print_orders(id: str) -> str:
         """Print orders."""
         return id
@@ -104,8 +112,7 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
         assert re.fullmatch(r"export_orders:\d{13}:são:1", run.id)
         assert await run.status() == Working(None)
         app.jobs["são:1"] = Working("Reading orders")
-        later = task(export, run.id)
-        assert later == run
+        later = Task(export, run.id)
         assert await later.status() == Working("Reading orders")
 
         # Leaving the wait leaves the work.
@@ -122,6 +129,16 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
         for ask in (run.status, run.result):
             with pytest.raises(TaskCancelled, match="reports.export_orders"):
                 await ask()
+
+        # A read can start work too. Its cancel changes nothing that a watch could see.
+        run = await start(apps.reports.audit, store="ny")
+        assert await run.status() == Working(None)
+        await run.cancel()
+        with pytest.raises(TaskCancelled):
+            await run.result()
+        assert heard == ["changed"]
+        with pytest.raises(TypeError, match="app.fn.read alone"):
+            watch(apps.reports.audit, store="ny")
     # Tasks go to the app itself.
     assert holon.seen == []
 
@@ -149,7 +166,7 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
         other = began.replace("export_orders", "pack")
         for unknown in (f"{began}la", began, f"{other}sf", "sf"):
             with pytest.raises(MCPError, match="Task not found") as gone:
-                await task(export, unknown).result()
+                await Task(export, unknown).result()
             assert gone.value.error.code == INVALID_PARAMS
 
 
@@ -182,9 +199,12 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
                 required = {"requiredCapabilities": {"extensions": {TASKS: {}}}}
                 assert no.value.error.data == required
         assert app.jobs == {}
-        [listed, *_] = await ada.tools.list()
-        assert listed.meta["sh.holon/fn"]["task"] is True
-        assert listed.output_schema["required"] == ["url"]
+        exporting, auditing, *_ = await ada.tools.list()
+        for listed, effect in ((exporting, "write"), (auditing, "read")):
+            told = {"effect": effect, "output": "object", "confirm": False}
+            assert listed.meta["sh.holon/fn"] == {**told, "task": True}
+            assert listed.annotations.read_only_hint is (effect == "read")
+            assert listed.output_schema["required"] == ["url"]
 
         held = await ada.call(app.export_orders, store="sf")
         for state, status, more in [
@@ -198,12 +218,8 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
             created, updated = wire.pop("createdAt"), wire.pop("lastUpdatedAt")
             assert created <= updated
             wire.pop("_meta")
-            assert wire == {
-                "taskId": held,
-                "status": status,
-                "ttlMs": None,
-                **more,
-            }
+            expected = {"taskId": held, "status": status, "ttlMs": None}
+            assert wire == {**expected, **more}
         locked = held.replace(":sf", ":locked")
         with pytest.raises(MCPError, match="ada may not see it") as refused:
             await ada.tasks.get(locked)
@@ -213,9 +229,8 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
         with pytest.raises(MCPError, match="print_orders failed"):
             await asked.call(app.print_orders, id="")
         printing = await asked.call(app.print_orders, id="sf")
-        await ada.tasks.cancel(
-            printing
-        )  # Nothing stops it, and MCP asks only for this.
+        # Nothing stops it, and MCP asks only for this answer.
+        await ada.tasks.cancel(printing)
         _, embedded = (await ada.tasks.get(printing)).result.content
         assert embedded.resource.uri == "file:///sf.csv"
 
@@ -227,25 +242,12 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
 @asynchronous
 async def test_a_header_that_names_another_function_is_refused():
     # Holon checks the access rule of the function that the header names.
-    app = reports()
-
-    @app.fn.read(now=lambda: None)
-    async def exported(since: Cursor | None = None) -> list[Exported]:
-        """Orders exported."""
-        return []
-
-    app.jobs["sf"] = Working()
-    held = {"taskId": "export_orders:1:sf"}
-    able = {"extensions": {TASKS: {}}}
-    async with served(_asgi(Serve(app.server))) as origin, httpx2.AsyncClient() as web:
-        for method, params in [
-            ("tasks/get", held),
-            ("tasks/cancel", held),
-            ("events/poll", {"name": "exported"}),
-        ]:
-            request = mcp_request(method, params, capabilities=able)
-            [named] = params.values()
-            for name, status in ((named, 200), ("print_orders:1:sf", 400)):
+    server, able = Serve(reports().server), {"extensions": {TASKS: {}}}
+    held = {"taskId": "export_orders:1:locked"}
+    async with served(_asgi(server)) as origin, httpx2.AsyncClient() as web:
+        for method in ("tasks/get", "tasks/cancel"):
+            request = mcp_request(method, held, capabilities=able)
+            for name, status in ((held["taskId"], 200), ("print_orders:1:sf", 400)):
                 request["headers"]["mcp-name"] = name
                 answer = await web.post(f"{origin}/mcp", **request)
                 assert answer.status_code == status, (method, name, answer.text)
@@ -301,7 +303,7 @@ async def test_what_another_server_may_answer_about_a_task_is_raised():
         serving, reports = scripted(ending)
         async with serving:
             with pytest.raises(raised, match=said):
-                await task(reports.export_orders, ID).result()
+                await Task(reports.export_orders, ID).result()
 
 
 @asynchronous
@@ -312,12 +314,12 @@ async def test_waiting_goes_on_while_the_task_is_out_of_reach(monkeypatch):
     done = told("completed", result=result)
     serving, reports = scripted(*unreachable, told("working"), *unreachable, done)
     async with serving:
-        assert await task(reports.export_orders, ID).result() == {"url": "u"}
+        assert await Task(reports.export_orders, ID).result() == {"url": "u"}
 
     serving, reports = scripted(*[MCPError(INTERNAL_ERROR, "Down")] * 11)
     async with serving:
         with pytest.raises(MCPError, match="Down"):
-            await task(reports.export_orders, ID).result()
+            await Task(reports.export_orders, ID).result()
 
 
 def test_only_a_function_of_another_app_is_started():
@@ -325,6 +327,6 @@ def test_only_a_function_of_another_app_is_started():
     module = generated(listed)
     own = type("Client", (Own, module), {})("reports", module)
     with pytest.raises(TypeError, match=r"reports.export_orders is this app's own"):
-        task(own.export_orders, ID)
+        Task(own.export_orders, ID)
     with pytest.raises(TypeError, match="is not a method of a client"):
-        task(told, ID)
+        Task(told, ID)

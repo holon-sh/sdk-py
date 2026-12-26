@@ -98,7 +98,7 @@ call = prepare(apps.slack.post_message, channel=channel, text=text)
 
 ### Starting long work
 
-A call lasts as long as its caller waits. For work that should go on without the caller, write a function that starts the work and returns an id for it, and say with `task` how to look it up:
+A call lasts as long as its caller waits. For work that should go on without the caller, write a function that starts the work and returns an id for it, and put `task` above `app.fn`, which says how to look it up:
 
 ```python
 # reports/server.py
@@ -106,7 +106,7 @@ from typing_extensions import TypedDict
 
 # reports' own table of exports, and the worker that does them
 from exports import add_export, find_export, stop_export
-from holon.app import App, Completed, Context, Failed, Working
+from holon.app import App, Completed, Context, Failed, Working, task
 
 app = App()
 
@@ -131,7 +131,8 @@ async def cancel_export(ctx: Context, id: str) -> None:
 
 
 # cancel is optional
-@app.fn.write(destructive=False, task=export_state, cancel=cancel_export)
+@task(get=export_state, cancel=cancel_export)
+@app.fn.write(destructive=False)
 async def export_orders(ctx: Context, store: str) -> str:
     """Export a store's orders to a file."""
     # Adds a row for the worker, and returns its random id.
@@ -146,7 +147,7 @@ Callers see a function that returns an `Export`. They can wait for it, or `start
 # admin/server.py
 from holon.app import App
 from holon.apps import apps  # typed clients of the apps that admin requires
-from holon.client import Done, start, task
+from holon.client import Done, Task, start
 
 app = App()
 
@@ -170,7 +171,7 @@ async def start_export(store: str) -> str:
 async def get_export(export_id: str) -> str | None:
     """The file of an export, or null while it still runs."""
     # The id is the one that start_export returned.
-    run = task(apps.reports.export_orders, export_id)
+    run = Task(apps.reports.export_orders, export_id)
     state = await run.status()  # asks once; `await run.result()` waits for the end
     return state.value["url"] if isinstance(state, Done) else None
 
@@ -178,14 +179,14 @@ async def get_export(export_id: str) -> str | None:
 @app.fn.write
 async def stop_export(export_id: str) -> None:
     """Stop an export."""
-    await task(apps.reports.export_orders, export_id).cancel()
+    await Task(apps.reports.export_orders, export_id).cancel()
 ```
 
 A call, `result` and `status` raise `ToolCallError` for a task that failed, as for a function that refused, and `TaskCancelled` for one that was cancelled. An MCP client that does not support tasks cannot call such a function.
 
 ### Watching a read
 
-Every `app.fn.read` can be watched. `watch` gives its answer at once, and again each time the answer changes. Here `orders` is a read of the app `shop` that returns a list, which arrives under `"result"` as in a plain call:
+Every `app.fn.read` without `task` can be watched. `watch` gives its answer at once, and again each time the answer changes. Here `orders` is a read of the app `shop` that returns a list, which arrives under `"result"` as in a plain call:
 
 ```python
 from holon.apps import apps

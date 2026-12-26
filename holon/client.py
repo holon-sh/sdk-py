@@ -159,7 +159,6 @@ __all__ = [
     "prepare",
     "start",
     "subscribe",
-    "task",
     "watch",
 ]
 
@@ -220,11 +219,11 @@ class _Mark:
 
 
 class ReadMark(_Mark):
-    """Marks a function declared with ``app.fn.read``, which :func:`watch` takes."""
+    """Marks a function declared with ``app.fn.read`` and no ``task``, which :func:`watch` takes."""
 
 
 class TaskMark(_Mark):
-    """Marks a function declared with ``task``, which :func:`start` and :func:`task` take."""
+    """Marks a function declared with ``task``, which :func:`start` and :class:`Task` take."""
 
 
 class EventMark(_Mark, Generic[Row_co]):
@@ -1088,18 +1087,24 @@ class Done(Generic[Output]):
     value: Output
 
 
-@dataclass(frozen=True)
 class Task(Generic[Output]):
-    """A task that another app's function started, from :func:`start` or :func:`task`.
+    """A task that another app's function started, from :func:`start`.
 
-    The work goes on without this object. ``id`` is safe to store, and :func:`task` makes another from it.
+    The work goes on without this object. ``id`` is safe to store, and with the function it makes the same
+    task again, which asks nothing: ``Task(apps.reports.export_orders, id)``.
 
     ``result`` and ``status`` raise :class:`ToolCallError` for a task that failed, :class:`TaskCancelled`
     for one that was cancelled, and ``MCPError`` for one that the app does not know.
     """
 
-    id: str
-    _remote: _Remote[Output] = field(repr=False, compare=False)
+    def __init__(
+        self,
+        function: Callable[Concatenate[TaskMark, ...], Coroutine[Any, Any, Output]],
+        id: str,
+        /,
+    ) -> None:
+        self.id = id
+        self._remote = _Remote.of("Task", function)
 
     async def result(self) -> Output:
         """Wait for the task to end, and return what it came to. Cancelling this ends only the wait."""
@@ -1144,18 +1149,9 @@ async def start(
         remote.name, remote.arguments, [FILES, TASKS], STARTED
     )
     if isinstance(started, CreateTaskResult):
-        return Task(started.task_id, remote)
+        return Task(function, started.task_id)
     remote.peer.succeeded(remote.name, started)
     raise RuntimeError(f"{remote.label} ran, but not as a task.")
-
-
-def task(
-    function: Callable[Concatenate[TaskMark, ...], Coroutine[Any, Any, Output]],
-    task_id: str,
-    /,
-) -> Task[Output]:
-    """Return the task that :func:`start` started, from its ``id`` and the function it runs. This asks nothing."""
-    return Task(task_id, _Remote.of("task", function))
 
 
 def watch(
@@ -1177,7 +1173,9 @@ def watch(
     ``apps.act_as(...)`` or ``apps.as_app()``.
     """
     remote = _Remote.of("watch", function, *args, **arguments)
-    remote.needs(remote.peer.marks(remote.name).get("effect") == "read", "app.fn.read")
+    marks = remote.peer.marks(remote.name)
+    reads = marks.get("effect") == "read" and "task" not in marks
+    remote.needs(reads, "app.fn.read alone")
     sent = repeatable(remote.arguments)
     return watching(
         lambda: remote.peer.call_tool(remote.name, sent),

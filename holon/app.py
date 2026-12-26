@@ -166,6 +166,7 @@ __all__ = [
     "ToolError",
     "Working",
     "ask",
+    "task",
 ]
 
 _PAGE_URI = "ui://page"
@@ -179,6 +180,7 @@ _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_O
 P = ParamSpec("P")
 R = TypeVar("R")
 _F = TypeVar("_F", bound=Callable[..., Any])
+_Starts = TypeVar("_Starts", bound=Callable[..., str | Awaitable[str]])
 
 Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
 """Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
@@ -245,8 +247,6 @@ class _ReadOptions(_Options, total=False):
 class _WriteOptions(_Options, total=False):
     destructive: bool
     idempotent: bool | None
-    task: _Get | None
-    cancel: _Cancel | None
 
 
 def _is_async(function: Callable[..., Any]) -> bool:
@@ -298,18 +298,6 @@ def _loaded_with(function: Callable[..., Any]) -> Any:
     return getattr(inspect.unwrap(function), "__globals__", None)
 
 
-def _has_decorator_above(function: Callable[..., Any]) -> bool:
-    # https://docs.python.org/3/reference/datamodel.html#codeobject.co_firstlineno
-    caller = inspect.currentframe()
-    while caller and caller.f_globals is globals():
-        caller = caller.f_back
-    code = getattr(inspect.unwrap(function), "__code__", None)
-    if not caller or not code or caller.f_code.co_filename != code.co_filename:
-        return False
-    last = max(line for *_, line in code.co_lines() if line)
-    return bool(code.co_firstlineno < caller.f_lineno <= last)
-
-
 class _Fn:
     def __init__(self, offer: Callable[..., Tool], changed: Callable[[], None]) -> None:
         self._offer = offer
@@ -331,10 +319,6 @@ class _Fn:
             name = function.__name__
             if hasattr(function, "__holon__"):
                 raise TypeError(f"{name} is already declared.")
-            if _has_decorator_above(function):
-                raise TypeError(
-                    f"{name}: put app.fn outermost, above every other decorator."
-                )
 
             @functools.wraps(function)
             def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
@@ -640,7 +624,7 @@ class _Function(FuncMetadata):
     effect: _Effect
     returns: TypeAdapter[Any] | None
     start: _Start | None = None
-    task: _Get | None = None
+    get: _Get | None = None
     cancel: _Cancel | None = None
 
     def validate_arguments(
@@ -679,7 +663,7 @@ class _Function(FuncMetadata):
         result = await super().call_fn(
             fn, fn_is_async, arguments, arguments_to_pass_directly
         )
-        if self.task:
+        if self.get:
             return _created(fn.__name__, result)
         if isinstance(result, InputRequiredResult):
             return result
@@ -734,14 +718,50 @@ def _output(
     return output, returns, result
 
 
-def _value(task: _Get) -> Any:
-    hint = typing.get_type_hints(task, include_extras=True).get("return")
-    for each in (hint, *get_args(hint)):
-        if typing.get_origin(each) is Completed:
-            return get_args(each)[0]
-    raise TypeError(
-        "task says what callers get, by a return type with Completed[...] in it."
-    )
+def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _Starts]:
+    """Declare that a function of ``app.fn`` starts work, and returns an id for it that nobody can guess::
+
+        @task(get=export_state, cancel=cancel_export)
+        @app.fn.write(destructive=False)
+        async def export_orders(store: str) -> str: ...
+
+    The app does that work and keeps its state itself. ``get`` takes the ``Context`` and an id, and returns
+    how that work is, or ``None`` when this caller has no such task. ``cancel`` takes the same, and stops
+    the work. What callers get of the function is the value of the completed task, whose type the return
+    type of ``get`` names, as in ``Working | Completed[Export] | Failed | None``.
+
+    ``get`` runs as a read function, and ``cancel`` as what the function is declared as.
+    """
+    hint = typing.get_type_hints(get, include_extras=True).get("return")
+    values = [
+        get_args(each)[0]
+        for each in (hint, *get_args(hint))
+        if typing.get_origin(each) is Completed
+    ]
+    if not values:
+        raise TypeError(
+            "task: get says what callers get, by a return type with Completed[...] in it."
+        )
+
+    def decorate(function: _Starts) -> _Starts:
+        name = function.__name__
+        tool: Tool | None = getattr(function, "__holon__", None)
+        if tool is None:
+            raise TypeError(f"{name}: put task above app.fn, which declares it.")
+        if typing.get_type_hints(function)["return"] is not str:
+            raise TypeError(
+                f"{name}: with task, return the id of the task that it starts, "
+                "a str that nobody can guess."
+            )
+        declared: _Function = tool.fn_metadata  # type: ignore[assignment]
+        output, declared.returns, declared.output_schema = _output(name, values[0])
+        declared.wrap_output = output == "value"
+        declared.get, declared.cancel = get, cancel
+        assert tool.meta is not None
+        tool.meta["sh.holon/fn"] |= {"output": output, "task": True}
+        return function
+
+    return decorate
 
 
 def _build(
@@ -752,8 +772,6 @@ def _build(
     page: bool = False,
     meta: Mapping[str, Any] | None = None,
     idempotent: bool | None = None,
-    task: _Get | None = None,
-    cancel: _Cancel | None = None,
     now: _Now | None = None,
 ) -> Tool:
     name: str = function.__name__
@@ -779,16 +797,6 @@ def _build(
     if untyped := [each for each in (*parameters, "return") if each not in hints]:
         raise TypeError(
             f"write the type of {', '.join(untyped)}, so callers know what to send and expect."
-        )
-    if task and effect == "read":
-        raise TypeError(
-            "task is for app.fn.write, because starting work changes something."
-        )
-    if cancel and not task:
-        raise TypeError("cancel goes with task, which says how the work is doing.")
-    if task and hints["return"] is not str:
-        raise TypeError(
-            "with task, return the id of the task that it starts, a str that nobody can guess."
         )
     if now and effect != "read":
         raise TypeError("now is for app.fn.read.")
@@ -860,7 +868,7 @@ def _build(
             raise TypeError("write async def, because reading a File is awaited.")
     inline_bytes(schema)
 
-    output, returns, result = _output(name, _value(task) if task else hints["return"])
+    output, returns, result = _output(name, hints["return"])
 
     start = None
     if now:
@@ -878,7 +886,6 @@ def _build(
             "effect": effect,
             "output": output,
             "confirm": bool(confirm),
-            **({"task": True} if task else {}),
             **({"now": True} if now else {}),
         }
     }
@@ -900,8 +907,6 @@ def _build(
             wrap_output=output == "value",
             returns=returns,
             start=start,
-            task=task,
-            cancel=cancel,
         ),
         is_async=_is_async(function),
         context_kwarg=context,
@@ -1041,10 +1046,10 @@ class _Tasks(Extension):
         self, ctx: ServerRequestContext[Any, Any], params: TaskParams
     ) -> HandlerResult:
         with self._about(ctx, params.task_id) as (name, declared, began, task_id):
-            assert declared.task is not None
+            assert declared.get is not None
             told = partial(_task, params.task_id, began)
             name = f"{name}'s task"
-            match await _asked(name, "read", declared.task, get_context(), task_id):
+            match await _asked(name, "read", declared.get, get_context(), task_id):
                 case None:
                     raise ToolError("Task not found")
                 case Working(message=message):
@@ -1203,8 +1208,8 @@ class App:
     def fn(self) -> _Fn:
         """Declares the functions this app offers: ``app.fn.read`` for one that changes nothing and
         ``app.fn.write`` for one that changes something; ``@app.fn`` is short for ``@app.fn.write``.
-        Each is the outermost decorator, and takes ``title``, ``page`` and ``meta``. A write also takes
-        ``idempotent``, ``task``, and ``destructive=False``, which promises that it only adds: without it callers
+        Only :func:`task` goes above it. It takes ``title``, ``page`` and ``meta``. A write also takes
+        ``idempotent``, and ``destructive=False``, which promises that it only adds: without it callers
         are told that it may destroy something. A function in another module is offered once that module
         is imported. It may take a ``Context`` first, which says who called.
 
@@ -1220,12 +1225,6 @@ class App:
         counts only for the question it was given to, so name in the question whatever must not change in
         between. A function with ``confirm`` runs only as a tool call; code it shares goes in an ordinary
         function.
-
-        A write with ``task`` starts work and returns an id for it that nobody can guess. The app does that
-        work and keeps its state itself. ``task`` takes the ``Context`` and an id, and returns how that task
-        is, or ``None`` when this caller has no such task. ``cancel`` takes the same, and stops the work.
-        What callers get of the function is the value of the completed task, whose type the return type of
-        ``task`` names, as in ``Working | Completed[Export] | Failed | None``.
 
         Callers can subscribe to a read with ``now``, an event source. It returns one list of rows, oldest
         first, each with an ``id`` that is its position: those after ``since``, or the first ones without
@@ -1298,6 +1297,12 @@ class App:
             )
             extensions.append(apps)
         lifespan, tools = self._lifespan, list(self._tools.values())
+        for tool in tools:
+            bound = _loaded_with(tool.fn).get(tool.name)
+            if hasattr(getattr(bound, "__wrapped__", None), "__holon__"):
+                raise TypeError(
+                    f"{tool.name}: only task goes above app.fn; put other decorators below it."
+                )
         if any(marks_file(tool.parameters) for tool in tools):
             extensions.append(files := Files(tools))
             middleware.append(files.list_tools)
@@ -1310,7 +1315,7 @@ class App:
             name: each.start for name, each in declared.items() if each.start
         }:
             extensions.append(events := _Events(sources))
-        if tasks := {name: each for name, each in declared.items() if each.task}:
+        if tasks := {name: each for name, each in declared.items() if each.get}:
             extensions.append(_Tasks(tasks, self._changes.tell))
         server = _Server(
             **self._options,

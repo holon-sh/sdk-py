@@ -58,7 +58,7 @@ MARKS = {
     "open": "_: ReadMark = ...",
     "placed": "_: ReadMark = ..., _event: EventMark[OutputId] = ...",
     "export": "_: TaskMark = ...",
-    "count": "_: ReadMark | TaskMark = ...",
+    "count": "_: ReadMark = ...",
 }
 APPS = """
 from collections.abc import Mapping as _Mapping
@@ -97,7 +97,7 @@ from holon.apps import apps, create_apps
 from holon.apps.orders import Inputs, Outputs
 from holon.binding import Binding, EgressDestination, current_caller
 from holon.apps import shop
-from holon.client import App, CreateTaskResult, DetailedTask, Done, Event, Link, Subscription, Task, ToolCall, ToolResult, Working, prepare, start, subscribe, task, watch
+from holon.client import App, CreateTaskResult, DetailedTask, Done, Event, Link, Subscription, Task, ToolCall, ToolResult, Working, prepare, start, subscribe, watch
 from holon.context import Caller
 
 async def ask(asked: ElicitRequestParams) -> ElicitResult:
@@ -131,18 +131,17 @@ async def run() -> float:
 
 async def run_tasks(saved: str | None) -> str:
     started: Task[shop.Outputs.export] = await start(apps.shop.export, store="sf")
-    found: Task[shop.Outputs.export] = task(apps.shop.export, started.id)
+    found: Task[shop.Outputs.export] = Task(apps.shop.export, started.id)
     match await found.status():
         case Done(value=export):
             return export["url"]
         case Working(message=message):
             said: str | None = message
-    counted: int = (await (await start(apps.shop.count)).result())["total"]
     opened: list[int] = [order["id"] for order in (await apps.shop.open(store="sf"))["orders"]]
     async for now in watch(apps.as_app().shop.open, store="sf"):
         opened = [order["id"] for order in now["orders"]]
     async for total in watch(apps.shop.count):
-        counted = total["total"]
+        counted: int = total["total"]
     async for rows in watch(apps.shop.placed, store="sf"):
         opened = [order["id"] for order in rows["result"]]
     placed: Subscription[shop.OutputId] = await subscribe(apps.shop.placed, store="sf", since="1")
@@ -184,14 +183,14 @@ REFUSED = {
     "await start(apps.shop.export, store=1)": "arg-type",
     "await start(apps.shop.open, store='sf')": "arg-type",
     "await start(apps.orders.ping)": "arg-type",
-    "task(apps.shop.open, 'id')": "arg-type",
+    "Task(apps.shop.open, 'id')": "arg-type",
     "watch(apps.shop.export, store='sf')": "arg-type",
     "await subscribe(apps.shop.open, store='sf')": "arg-type",
     "await subscribe(apps.shop.placed, store='sf', since=1)": "arg-type",
 }
 MISUSE = """from check import prepared
 from holon.apps import apps, create_apps
-from holon.client import TaskMark, prepare, start, subscribe, task, watch
+from holon.client import Task, TaskMark, prepare, start, subscribe, watch
 def price_of(item: str) -> int: return 450
 async def refused() -> None:
 """
@@ -242,7 +241,7 @@ from orders import app, confirm_remove, price_of
 
 from typing_extensions import TypedDict
 
-from holon.app import App, Completed, Context, Cursor, Working
+from holon.app import App, Completed, Context, Cursor, Working, task
 from holon.testing import connect
 
 
@@ -273,14 +272,20 @@ async def arrived(ctx: Context, id: str) -> Working | Completed[int] | None:
 def give_up(ctx: Context, id: str) -> None: ...
 
 
-@app.fn.write(destructive=False, task=arrived, cancel=give_up)
+restocking = task(get=arrived, cancel=give_up)
+
+
+@restocking
+@app.fn.write(destructive=False)
 async def restock(item: str) -> str:
     \"\"\"Order more of an item.\"\"\"
     await app.changed()
     return item
 
 
-app.fn.write(task=newest)  # type: ignore[arg-type]
+task(get=newest)  # type: ignore[arg-type]
+task()  # type: ignore[call-arg]
+restocking(app.fn.read(sold))  # type: ignore[type-var]
 app.fn.write(now=newest)  # type: ignore[call-overload]
 
 

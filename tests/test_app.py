@@ -45,7 +45,7 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon.app import App, Completed, Context, Cursor, ToolError, ask
+from holon.app import App, Completed, Context, Cursor, ToolError, ask, task
 from holon.client import App as Dependency
 from holon.client import Link, prepare
 from holon.context import Caller, Principal, RequestContext, get_context
@@ -465,14 +465,6 @@ def spread(*it: str) -> str:
     return ""
 
 
-def guarded(fn):
-    @print
-    @fn.read
-    def find() -> str:
-        """Find."""
-        return ""
-
-
 User = TypeAliasType("User", Annotated[str, Resolve(lambda: "ada")])
 
 
@@ -555,13 +547,11 @@ def bad_header(
             "the function's",
         ),
         (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
-        (guarded, "outermost"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
-        (lambda fn: fn.read(task=exported)(giving()), "task is for app.fn.write"),
-        (lambda fn: fn.write(task=lambda ctx, id: None)(giving()), "with Completed"),
-        (lambda fn: fn.write(task=exported)(counting), "return the id of the task"),
-        (lambda fn: fn.write(cancel=exported)(giving()), "cancel goes with task"),
+        (lambda _: task(get=exported)(giving()), "put task above app.fn"),
+        (lambda fn: task(get=lambda ctx, id: None)(fn.read(giving())), "Completed"),
+        (lambda fn: task(get=exported)(fn.read(counting)), "return the id of the task"),
         (lambda fn: fn.write(now=lambda: 1)(giving()), "now is for app.fn.read"),
         (lambda _: taking(Cursor | None), "is the parameter since"),
     ],
@@ -571,6 +561,14 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
 ):
     with pytest.raises(TypeError, match=message):
         declare(offering().fn)
+
+
+def test_a_decorator_above_app_fn_is_refused_when_the_app_starts(monkeypatch):
+    app = offering()
+    above = functools.cache(app.fn.read(giving()))
+    monkeypatch.setitem(globals(), "give", above)
+    with pytest.raises(TypeError, match="give: only task goes above app.fn"):
+        _ = app.server
 
 
 def test_a_question_says_something():

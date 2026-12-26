@@ -87,8 +87,8 @@ from typing_extensions import TypeVar
 
 import holon.context as _holon_context
 from holon._errors import (
-    NotATask,
     Rejected,
+    TaskCancelled,
     TaskEnded,
     TaskLimitError,
     ToolCallError,
@@ -148,11 +148,11 @@ __all__ = [
     "InputRequiredTask",
     "Link",
     "ListedEvent",
-    "NotATask",
     "Own",
     "ReadMark",
     "Subscription",
     "Task",
+    "TaskCancelled",
     "TaskEnded",
     "TaskLimitError",
     "TaskMark",
@@ -1049,14 +1049,12 @@ class _Remote(Generic[Output]):
                 self.name, self.arguments, [FILES, TASKS], STARTED, marks=marks
             )
         except MCPError as error:
-            if (meant := unstarted(error, self.label)) is None:
-                raise
-            raise meant from error
+            raise unstarted(error, self.label)
         if isinstance(started, CreateTaskResult):
             return started.task_id
         if isinstance(started, InputRequiredResult) or started.is_error:
             raise ToolCallError(self.app, self.name, started)
-        raise NotATask(f"{self.label} ran as a plain call, not as a task.")
+        raise RuntimeError(f"{self.label} ran as a plain call, not as a task.")
 
     async def get(self, task_id: str) -> DetailedTask:
         return await self.peer.task("tasks/get", TaskParams(task_id=task_id), DETAILED)
@@ -1091,7 +1089,6 @@ async def start(
         ToolCallError: The function asks its caller something first. Answer it with
             ``apps.using(elicit=...)``. What the function itself raises comes from ``result``.
         TaskLimitError: Too many tasks are running.
-        NotATask: The function is no longer declared with ``task=True``. It did not run.
     """
     remote = _Remote.of("start", function, *args, **arguments)
     remote.needs("task" in remote.peer.marks(remote.name), "task=True")

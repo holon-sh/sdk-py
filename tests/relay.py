@@ -86,7 +86,7 @@ class Relay:
         marked = listed[name].meta["sh.holon/fn"].get("task")
         if not marked:
             assert ctx.meta[TASK]
-            raise MCPError(INVALID_PARAMS, "Not a task", {"reason": "not_a_task"})
+            raise MCPError(INVALID_PARAMS, "Not a task")
         run = f"run-{next(self._ids)}"
         call = asyncio.create_task(self._call(app, name, arguments, **{RUN: run}))
         # An error or a question in this time is the answer to the start. A result is the task's, if it is an error too.

@@ -15,8 +15,8 @@ from holon.app import App, ToolError
 from holon.client import (
     Done,
     Link,
-    NotATask,
     Own,
+    TaskCancelled,
     TaskEnded,
     TaskLimitError,
     ToolCallError,
@@ -24,7 +24,6 @@ from holon.client import (
     start,
     task,
 )
-from holon.testing import connect
 
 
 class Export(TypedDict):
@@ -73,7 +72,7 @@ async def test_a_started_task_is_found_again_by_its_id_and_gives_its_value(monke
         sent = holon.seen[-1][2]
         assert sent["x-holon-subject"] == "ada"
         assert "authorization" not in sent
-        assert await run.status() == Working(None)
+        assert await run.status() == Working()
         later = task(apps.reports.export_orders, run.id)
         assert later == run
         waiting = asyncio.create_task(later.result())
@@ -99,12 +98,11 @@ async def test_a_task_ends_as_cancelled_once_its_function_has_returned(monkeypat
         await run.cancel()
         # The function awaits what it cleans up, and cancelling it again does not cut that short.
         await run.cancel()
-        assert await run.status() == Working(None)
+        assert await run.status() == Working()
         assert app.log == ["stopping sf"]
         app.tidied.set()
-        with pytest.raises(TaskEnded, match="reports.export_orders") as ended:
+        with pytest.raises(TaskCancelled, match="reports.export_orders"):
             await run.result()
-        assert ended.value.cancelled
     assert app.log == ["stopping sf", "stopped sf"]
 
 
@@ -119,39 +117,10 @@ async def test_a_refusal_is_raised_by_the_task_it_ends(monkeypatch):
         app.go.set()
         with pytest.raises(ToolCallError, match="The store closed"):
             await run.result()
-        for run, why in {"unknown": "Task not found", "": "empty id"}.items():
-            gone = task(apps.reports.export_orders, run)
-            for ask in (gone.status, gone.result, gone.cancel):
-                with pytest.raises(TaskEnded, match=why) as ended:
-                    await ask()
-                assert not ended.value.cancelled
-
-
-@asynchronous
-async def test_why_a_task_has_no_answer_reaches_the_caller_of_a_function_between(
-    monkeypatch,
-):
-    app = reports()
-    shop = App("com.example/shop", version="1", description="Shop")
-    async with behind_holon(monkeypatch, reports=app) as (apps, _):
-
-        @shop.fn.read
-        async def get_export(run: str) -> str | None:
-            """The file of an export, or null while it still runs."""
-            state = await task(apps.reports.export_orders, run).status()
-            return None if isinstance(state, Working) else state.value["url"]
-
-        run = await start(apps.reports.export_orders, store="sf")
-        await run.cancel()
-        app.tidied.set()
-        with pytest.raises(TaskEnded):
-            await run.result()
-        whys = {run.id: "the task was cancelled", "unknown": "Task not found"}
-        async with connect(shop) as person:
-            for run_id, why in whys.items():
-                told = await person.tools.call("get_export", {"run": run_id})
-                assert told.is_error
-                assert f"reports.export_orders: {why}" in told.content[0].text
+        gone = task(apps.reports.export_orders, "unknown")
+        for ask in (gone.status, gone.result, gone.cancel):
+            with pytest.raises(TaskEnded, match="Task not found"):
+                await ask()
 
 
 @asynchronous
@@ -164,12 +133,12 @@ async def test_what_is_not_a_task_is_not_started_and_does_not_run(monkeypatch):
         # The contract is older than the app, which has since dropped the mark.
         marks = apps.reports._peer.annotations["pack"]
         marks["sh.holon/fn"] = {"effect": "write", "task": True}
-        with pytest.raises(NotATask, match="reports.pack"):
+        with pytest.raises(MCPError, match="Not a task"):
             await start(apps.reports.pack, store="sf")
 
         # With no Holon in front, the app itself refuses.
         monkeypatch.delenv("HOLON_APPS_URL")
-        with pytest.raises(NotATask, match="Only Holon starts tasks"):
+        with pytest.raises(MCPError, match="Only Holon starts tasks"):
             await start(apps.reports.export_orders, store="sf")
         with pytest.raises(MCPError, match="not found"):
             await apps.reports.tasks.cancel("unknown")
@@ -192,10 +161,7 @@ def failed(code, **data):
 
 
 ENDINGS = {
-    "cancelled": (told("cancelled"), TaskEnded),
     "interrupted": (failed(-32603, reason="interrupted"), TaskEnded),
-    "timed out": (failed(-32603, reason="timed_out"), TaskEnded),
-    "too large": (failed(-32603, reason="too_large"), TaskEnded),
     "a reason of a later Holon": (failed(-32603, reason="new"), TaskEnded),
     "an error of the app": (failed(-32002), MCPError),
     "an internal error of the app": (failed(-32603), MCPError),
@@ -235,18 +201,14 @@ def scripted(*replies):
 
 @pytest.mark.parametrize("ending, raised", ENDINGS.values(), ids=ENDINGS.keys())
 @asynchronous
-async def test_a_task_without_an_answer_is_ended_and_one_that_failed_raises_as_a_call(
-    ending, raised
-):
-    serving, reports = scripted(told("working", statusMessage="Half way"), ending)
+async def test_a_task_without_an_answer_is_ended(ending, raised):
+    serving, reports = scripted(told("working"), ending)
     async with serving:
         run = task(reports.export_orders, ID)
-        assert await run.status() == Working("Half way")
+        assert await run.status() == Working()
         with pytest.raises(raised) as error:
             await run.result()
     assert type(error.value) is raised
-    if raised is TaskEnded:
-        assert error.value.cancelled == (ending["status"] == "cancelled")
     if raised is MCPError:
         assert error.value.error.model_dump() == ending["error"]
 

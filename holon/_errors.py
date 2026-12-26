@@ -53,33 +53,20 @@ class ToolCallError(ToolError, RuntimeError):
         super().__init__(f"{app}.{tool}: {message}")
 
 
-class _TaskError(ToolError, RuntimeError):
-    pass
-
-
-class NotATask(_TaskError):
-    """Raised by ``start`` when the function is no longer declared with ``task=True``. It did not run."""
-
-
-class TaskLimitError(_TaskError):
+class TaskLimitError(ToolError):
     """Raised by ``start`` when too many tasks are running. The function did not run."""
 
 
-class TaskEnded(_TaskError):
-    """The task has no answer and never will have one, so its id can be forgotten.
+class TaskEnded(ToolError):
+    """The task has no answer and never will have one, so its id can be forgotten. The message says why.
 
-    The message says why: somebody cancelled it, a crash or a deploy cut it, it ran for too long, its
-    result was too large to keep, or Holon has no such task of this caller. As a ``ToolError`` it
-    reaches the caller of a function that does not catch it.
-
-    Attributes:
-        cancelled: Whether somebody cancelled it. How much the function did before it ended is
-            unknown either way.
+    A crash or a deploy cut it, it ran for too long, its result was too large to keep, or Holon has no
+    such task of this caller. A function that does not catch it passes the message on.
     """
 
-    def __init__(self, message: str, *, cancelled: bool = False) -> None:
-        self.cancelled = cancelled
-        super().__init__(message)
+
+class TaskCancelled(TaskEnded):
+    """Somebody cancelled the task, and its function has returned."""
 
 
 class Rejected(MCPError):

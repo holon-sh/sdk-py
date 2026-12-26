@@ -135,8 +135,8 @@ async def run_tasks(saved: str | None) -> str:
     match await found.status():
         case Done(value=export):
             return export["url"]
-        case Working(message=message):
-            said: str | None = message
+        case Working():
+            pass
     counted: int = (await (await start(apps.shop.count)).result())["total"]
     opened: list[int] = [order["id"] for order in (await apps.shop.open(store="sf"))["orders"]]
     async for now in watch(apps.as_app().shop.open, store="sf"):

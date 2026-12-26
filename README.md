@@ -126,7 +126,7 @@ async def export_orders(store: str) -> Export:
 # admin/server.py
 from holon.app import App
 from holon.apps import apps  # typed clients of the apps that admin requires
-from holon.client import Working, start, task
+from holon.client import Done, start, task
 
 app = App()
 
@@ -150,9 +150,7 @@ async def get_export(export_id: str) -> str | None:
     """The file of an export, or null while it still runs."""
     run = task(apps.reports.export_orders, export_id)
     state = await run.status()  # asks once; `await run.result()` waits for the end
-    if isinstance(state, Working):
-        return None
-    return state.value["url"]
+    return state.value["url"] if isinstance(state, Done) else None
 
 
 @app.fn.write
@@ -161,37 +159,9 @@ async def stop_export(export_id: str) -> None:
     await task(apps.reports.export_orders, export_id).cancel()
 ```
 
-The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone.
+The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused where no Holon is in front of the app, as under `python -m holon.serve` alone.
 
-A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends.
-
-`result` and `status` raise what a call of the function raises, such as a `ToolCallError` when it failed. A task that has no answer, and never will have one, raises a `TaskEnded`, and its id can be forgotten. The message says why:
-
-- Somebody cancelled it. `cancelled` is `True` then, and `False` for the others.
-- A crash, a deploy or a restart cut it, or it ran for too long. What it did before that is unknown.
-- Its result is too large to keep.
-- Holon has no such task for you: its result expired, or someone else started it.
-
-A `TaskEnded` is a `ToolError`, which reaches the caller of a function that does not catch it. So `get_export` above needs no code for it: its caller reads, for example, "reports.export_orders: the task was cancelled". To do something else, catch it:
-
-```python
-# admin/server.py, continued
-from holon.client import TaskEnded
-
-
-@app.fn.write(destructive=False)
-async def restart_export(export_id: str, store: str) -> str:
-    """The id of an export, or of a new one if that one was cut."""
-    try:
-        await task(apps.reports.export_orders, export_id).status()
-    except TaskEnded as ended:
-        if ended.cancelled:
-            raise
-        return await start_export(store)
-    return export_id
-```
-
-`start` raises a `TaskLimitError` when too many tasks are running, and a `NotATask` when the function is not a task. Nothing ran then.
+A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what a call of the function raises. A task that has no answer, and never will have one, raises a `TaskEnded`. Its message says why: somebody cancelled it (the error is then a `TaskCancelled`), a crash, a deploy or the time limit cut it, its result is too large to keep, or Holon has no such task for you. A caller of `get_export` above reads that message, because a function that does not catch a `TaskEnded` passes it on.
 
 ### Watching a read
 

@@ -12,11 +12,14 @@ import posixpath
 import re
 import socket
 import sys
+import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Annotated, Any
 from urllib.parse import quote
 
+import httpx2
 import uvicorn
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import auth_context_var
@@ -205,15 +208,37 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
         current = _request.set(request)
         auth_token = auth_context_var.set(user)
         active = tracing.attach(propagate.extract(Headers(scope=scope)))
+        keeping = asyncio.create_task(_keep_identity(request))
         try:
             await mcp(scope, listen, answer)
         finally:
+            keeping.cancel()
             request.end(hung_up=hung_up)
             tracing.detach(active)
             auth_context_var.reset(auth_token)
             _request.reset(current)
 
     return dispatch
+
+
+async def _keep_identity(request: _Request) -> None:
+    """Exchange the identity of a call that goes on for the next one, which Holon gives only while the call is a task that runs (RFC 8693)."""
+    while (left := (request.expires_at or 0) - time.time()) > 0:
+        await asyncio.sleep(max(1, left / 2))
+        form = {
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token": request.token,
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        }
+        with suppress(httpx2.HTTPError):
+            async with httpx2.AsyncClient(trust_env=False) as client:
+                holon = os.environ.get("HOLON_APPS_URL")
+                answer = await client.post(f"{holon}/auth/token", data=form)
+            if answer.status_code == 400:
+                return
+            issued = answer.raise_for_status().json()
+            request.token = issued["access_token"]
+            request.expires_at = time.time() + issued["expires_in"]
 
 
 class _Principal(BaseModel, strict=True):

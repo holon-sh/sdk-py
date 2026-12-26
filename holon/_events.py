@@ -139,6 +139,8 @@ class Subscription(Generic[Row]):
                 return None
             raise
         self._raised = True
+        self._forgotten.detach()
+        self._ahead.close()
         return error
 
     async def __anext__(self) -> Event[Row]:

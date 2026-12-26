@@ -77,7 +77,7 @@ def inspector(seen):
         trace = {}
         propagate.inject(trace)
         access = get_access_token()
-        seen.append((get_context(), access and access.token, ctx.headers, trace))
+        seen.append((get_context(), access, ctx.headers, trace))
         return "seen"
 
     return server
@@ -89,7 +89,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
 ):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
     known = {"scope": " read  write ", "act": AGENT, "tctx": {"claims": PROFILE}}
-    nobody = txn_token(sub="spiffe://holon/gateway", scope="", tctx={"session": "1"})
+    nobody = txn_token(sub="spiffe://holon/gateway", scope="read", tctx={})
     ann = ("https://id.example", "ann", "web")
     reporter = Caller("reporter", "session")
     forged = {"x-holon-other": "forged", "authorization": "Bearer forged"}
@@ -112,9 +112,9 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
         ]:
             headers = {**headers, **forged, "traceparent": TRACEPARENT}
             await call(origin + path, "inspect", headers)
-            admitted, token, names, trace = seen.pop()
+            admitted, access, names, trace = seen.pop()
             assert admitted == expected
-            assert not token  # The signed context is not for the tool.
+            assert not access.token and (access.subject or not access.scopes)
             assert not {n for n in names if n.startswith("x-holon-")}
             assert not {"authorization", TOKEN} & {*names}
             assert trace["traceparent"] == TRACEPARENT

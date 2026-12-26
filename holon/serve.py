@@ -267,7 +267,7 @@ def _admit(
     admitted = AccessToken(
         token="",
         client_id=client_id,
-        scopes=[each for each in (claims.scope or "").split(" ") if each],
+        scopes=(claims.scope or "").split() if person else [],
         subject=person.sub if person else None,
         claims=extra,
     )

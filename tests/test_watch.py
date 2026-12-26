@@ -27,12 +27,13 @@ from mcp.types import LATEST_PROTOCOL_VERSION
 from typing_extensions import TypedDict
 
 import holon._watch
-from holon._watch import CHANGES
 from holon.app import App, File
 from holon.client import ToolCallError, watch
 from holon.ext.files import MaxSize
 from holon.serve import App as Served
 from holon.serve import _asgi
+
+CHANGES = "holon://changes"
 
 
 class Order(TypedDict):

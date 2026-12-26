@@ -255,7 +255,7 @@ A subscription reconnects by itself. `apps.shop.events.subscribe("order_placed",
 
 ## Acting on behalf of a user or the app
 
-Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request, after which a call raises a `ToolError` that says so). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, say so on the set of apps:
+Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (for up to 5 minutes, or in a task until it ends; a call after that raises a `ToolError` that says so). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, say so on the set of apps:
 
 ```python
 await apps.act_as(subject).agent.run(prompt=prompt)

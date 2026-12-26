@@ -4,6 +4,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -29,9 +30,12 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 from pydantic import BaseModel
+from starlette.applications import Starlette
 from starlette.datastructures import Headers
-from starlette.responses import RedirectResponse
+from starlette.responses import JSONResponse, RedirectResponse
+from starlette.routing import Route
 
+from holon.app import App as DeclaredApp
 from holon.client import App as Dependency
 from holon.client import Link
 from holon.context import Caller, Principal, RequestContext, get_context
@@ -42,6 +46,7 @@ PERSON = {"iss": "https://id.example", "sub": "ann", "client_id": "web"}
 PROFILE = {"email": "ann@example.com", "address": {"country": "US"}}
 AGENT = {"sub": "agent", "act": {"sub": "scheduler"}}
 CONTEXT, CALLER = "x-holon-context", "x-holon-caller"
+OAUTH = "urn:ietf:params:oauth"
 REPORTER = "session/reporter"
 TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 IDENTITY = {"name": "caller", "version": "1"}
@@ -264,6 +269,62 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         apps.act_as("   ")
     with pytest.raises(TypeError):
         explicit.act_as("bob")
+
+
+@asynchronous
+async def test_a_task_goes_on_as_its_caller_while_holon_renews_their_identity(
+    monkeypatch,
+):
+    monkeypatch.setenv("HOLON_PLATFORM", "1")
+    renewed, asked, seen = holon_context(principal=PERSON), [], []
+    answering, serving = (
+        MCPServer("peer"),
+        DeclaredApp("com.example/app", version="1", description="App"),
+    )
+
+    @answering.tool()
+    async def ping(ctx: Context) -> str:
+        seen.append(ctx.headers[CONTEXT])
+        return "pong"
+
+    async def token(request):
+        form = dict(await request.form())
+        assert form.pop("grant_type") == f"{OAUTH}:grant-type:token-exchange"
+        assert form.pop("subject_token_type") == f"{OAUTH}:token-type:jwt"
+        asked.append(form.pop("subject_token"))
+        assert not form
+        if asked[-1] == renewed:  # The task has been cancelled.
+            return JSONResponse({"error": "invalid_request"}, 400)
+        issued = {"issued_token_type": f"{OAUTH}:token-type:jwt", "token_type": "N_A"}
+        return JSONResponse({"access_token": renewed, "expires_in": 2, **issued})
+
+    peer = index(Link(IDENTITY), {"peer": [tool("ping")]}).peer
+
+    @serving.fn.read
+    async def last() -> str:
+        """Call another app until that fails."""
+        while True:
+            await asyncio.sleep(0.2)
+            await peer.ping()
+
+    holon = Starlette(routes=[Route("/auth/token", token, methods=["POST"])])
+    async with (
+        served(answering.streamable_http_app(stateless_http=True)) as origin,
+        served(holon) as platform,
+        served(_asgi(App(serving.server))) as app,
+        httpx2.AsyncClient() as http,
+    ):
+        monkeypatch.setenv("PEER_MCP_URL", origin + "/mcp")
+        monkeypatch.setenv("HOLON_APPS_URL", platform)
+        for run, ends_as in [(None, None), ("run-1", renewed)]:
+            first = holon_context(principal=PERSON, exp=time.time() + 3)
+            request = mcp_request("tools/call", {"name": "last", "arguments": {}})
+            request["json"]["params"]["_meta"]["sh.holon/run"] = run
+            request["headers"][CONTEXT] = first
+            answer = await http.post(app + "/mcp", **request, timeout=15)
+            assert "The caller's identity has expired" in answer.text
+            assert seen[-1] == (ends_as or first)
+            assert asked[:2] == ([first, renewed] if run else [])
 
 
 @asynchronous

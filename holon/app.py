@@ -50,6 +50,7 @@ import dataclasses
 import functools
 import inspect
 import json
+import logging
 import os
 import sys
 import typing
@@ -115,6 +116,7 @@ from mcp.shared.exceptions import MCPError, NoBackChannelError
 from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
+    INTERNAL_ERROR,
     INVALID_PARAMS,
     CallToolResult,
     ElicitResult,
@@ -129,7 +131,6 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
 
-from holon._errors import ToolCallError, failed
 from holon._generated import RESERVED, resolved, rows
 from holon._serving import NOW, Call, Calls, Changes
 from holon._serving import call as _call
@@ -158,6 +159,7 @@ __all__ = [
 
 _PAGE_URI = "ui://page"
 _CONFIRMED = "sh.holon/confirmed"
+_logger = logging.getLogger(__name__)
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
 P = ParamSpec("P")
@@ -862,11 +864,6 @@ def _build(
     )
 
 
-def _failed() -> None:
-    if (call := _call.get()) is not None:
-        call.failed = True
-
-
 class _Server(MCPServer[Any]):
     page: Path | None = None
 
@@ -907,14 +904,11 @@ class _Server(MCPServer[Any]):
                 f"{name} asks its caller first, and this connection cannot carry the question."
             ) from error
         except UnexpectedToolError as error:
-            _failed()
-            raise UnexpectedToolError(
-                f"{name} failed. The app's logs have the cause, under {uuid4()}."
-            ) from error
+            crash = f"{name} failed. The app's logs have the cause, under {uuid4()}."
+            _logger.exception(crash)
+            raise MCPError(INTERNAL_ERROR, crash) from error
         except ToolError as error:
             cause = error.__cause__
-            if isinstance(cause, ToolCallError) and failed(cause.result):
-                _failed()
             if not isinstance(cause, ValidationError):
                 raise ToolError(str(cause or error)) from cause
             wrong = "; ".join(

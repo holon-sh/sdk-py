@@ -26,6 +26,7 @@ from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Resolve
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    INTERNAL_ERROR,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     ElicitationCapability,
     ElicitResult,
@@ -256,7 +257,8 @@ async def test_a_result_carries_only_what_the_return_type_declares():
         assert result.content[0].text == json.dumps(shown)
     app, _ = returning(Wallet, Wallet([{"number": "4242", "secret": "SECRET"}]))
     async with connect(app) as client:
-        assert (await client.tools.call("give")).is_error
+        with pytest.raises(MCPError, match="give failed"):
+            await client.tools.call("give")
 
 
 @asynchronous
@@ -758,12 +760,10 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     async with connect(app) as client:
         for function, refusal in rows:
             caplog.clear()
-            result = await client.using(elicit=accept).tools.call(function.__name__)
-            shown = f"{function.__name__} failed."
-            assert [part.text.partition(" The")[0] for part in result.content] == (
-                ["null"] if function is hide else [shown]
-            )
-            logged = [each.message for each in caplog.records if "holon" in each.name]
+            shown = pytest.raises(MCPError, match=f"^{function.__name__} failed")
+            with contextlib.nullcontext() if function is hide else shown:
+                await client.using(elicit=accept).call(function)
+            logged = [r.message for r in caplog.records if r.name == "holon.context"]
             assert (logged, changed) == ([refusal], [])
         await client.call(visit)
         await left_behind.pop()
@@ -1165,17 +1165,16 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
         (lambda: {"n": float("nan")}, None),
     ]:
         async with connect(running(body)) as client:
-            result = await client.tools.call("run")
-        assert result.is_error
-        assert result.meta.get("sh.holon/failed") == (None if message else True)
-        said = result.content[0].text
-        if message:
-            assert said == message
-        else:
-            assert re.fullmatch(
-                r"run failed\. .* have the cause, under [-\w]{36}\.", said
-            )
-            assert said in caplog.text
+            if message:
+                result = await client.tools.call("run")
+                assert (result.is_error, result.content[0].text) == (True, message)
+                continue
+            with pytest.raises(MCPError) as crash:
+                await client.tools.call("run")
+        said = crash.value.error.message
+        assert crash.value.error.code == INTERNAL_ERROR
+        assert re.fullmatch(r"run failed\. .* have the cause, under [-\w]{36}\.", said)
+        assert said in caplog.text
 
 
 @asynchronous
@@ -1198,7 +1197,6 @@ async def test_a_failure_of_another_app_is_not_mistaken_for_a_refusal():
         listed = {"name": "look", "inputSchema": {"type": "object"}}
         link = Link({"name": "app", "version": "1"}, {"peer": reached.binding})
         peers = index(link, {"peer": [listed]}).peer
-        for it, marked in (("refused", None), ("lost", True)):
-            result = await client.tools.call("relay", {"it": it})
-            assert result.is_error
-            assert result.meta.get("sh.holon/failed") is marked
+        assert (await client.tools.call("relay", {"it": "refused"})).is_error
+        with pytest.raises(MCPError, match="look failed"):
+            await client.tools.call("relay", {"it": "lost"})

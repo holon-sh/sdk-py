@@ -21,7 +21,6 @@ from mcp.types import (
 from holon._tasks import TaskParams, TaskRequest
 
 TASK, RUN, NOW = "sh.holon/task", "sh.holon/run", "sh.holon/now"
-FAILED = "sh.holon/failed"
 CHANGES = "holon://changes"
 
 
@@ -143,11 +142,11 @@ class Relay:
             await tell("active", cursor=since, truncated=False, heartbeatMs=500)
             while True:
                 read = await self._call(app, name, {**arguments, "since": since})
-                if read.is_error and FAILED not in read.meta:
+                if read.is_error:
                     error = {"code": -32024, "message": read.content[0].text}
                     await tell("terminated", error=error)
                     return {"resultType": "complete"}
-                [rows] = read.structured_content.values() if not read.is_error else [[]]
+                [rows] = read.structured_content.values()
                 for row in rows:
                     since = str(row["id"])
                     at = {"eventId": since, "timestamp": "2026-12-25T19:00:00Z"}

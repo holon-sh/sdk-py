@@ -21,6 +21,7 @@ from mcp import Client
 from mcp.server.lowlevel import Server
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler
+from mcp.shared.exceptions import MCPError
 from mcp.types import LATEST_PROTOCOL_VERSION
 from typing_extensions import TypedDict
 
@@ -80,7 +81,7 @@ async def test_a_watch_gives_the_answer_at_once_and_after_each_change_until_it_i
         await apps.shop.place(id=1)
         # The second read crashes, so it is tried again.
         assert await anext(watching) == {"result": [{"id": 1}]}
-        with pytest.raises(ToolCallError):
+        with pytest.raises(MCPError):
             await apps.shop.fail()
         assert await anext(watching) == {"result": [{"id": 1}, {"id": -1}]}
         app.placed.append(2)

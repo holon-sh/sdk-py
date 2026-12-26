@@ -80,7 +80,7 @@ class Task(Generic[Output]):
     The work goes on without this object. ``id`` is safe to store, and ``task`` makes another from it.
 
     ``result`` and ``status`` raise how the task ended when it did not return a value:
-    :class:`ToolCallError` if the function failed, :class:`TaskCancelled`, :class:`TaskInterrupted`,
+    :class:`ToolCallError` if the function refused, :class:`TaskCancelled`, :class:`TaskInterrupted`,
     :class:`TaskTimedOut`, :class:`TaskLimitError` or :class:`TaskGone`.
     """
 

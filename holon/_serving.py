@@ -21,7 +21,6 @@ from mcp.server.subscriptions import (
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, METHOD_NOT_FOUND
 
-from holon._errors import FAILED
 from holon._started import NOT_A_TASK, TASK
 from holon._watch import CHANGES
 from holon.context import _request
@@ -40,7 +39,6 @@ class Call:
     """The tool call being answered."""
 
     now: bool = False
-    failed: bool = False
     cancelled: bool = False
     _running: asyncio.Task[Any] | None = None
 
@@ -104,14 +102,11 @@ class Calls:
             self._held[run] = current
         within = call.set(current)
         try:
-            result = await call_next(ctx)
+            return await call_next(ctx)
         finally:
             call.reset(within)
             if isinstance(run, str):
                 self._held.pop(run, None)
-        if current.failed and isinstance(result, dict):
-            return {**result, "_meta": {**(result.get("_meta") or {}), FAILED: True}}
-        return result
 
     async def _cancel(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext

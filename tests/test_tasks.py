@@ -96,7 +96,7 @@ def get(orders):
 
 
 def start(orders):
-    return orders.tasks.start("ship", {"id": "A-1"})
+    return orders.tasks.call("ship", {"id": "A-1"})
 
 
 CASES = {
@@ -106,19 +106,19 @@ CASES = {
         ("CallToolResult", RETURNED),
         ("tools/call", "ship", False, CALLED),
     ),
-    "tasks.start declares tasks and returns the task unchanged": (
+    "tasks.call declares tasks and returns the task unchanged": (
         start,
         {**task("working"), "resultType": "task"},
         ("CreateTaskResult", {**task("working"), "resultType": "task"}),
         ("tools/call", "ship", True, CALLED),
     ),
-    "tasks.start returns a direct answer unchanged": (
+    "tasks.call returns a direct answer unchanged": (
         start,
         {"resultType": "complete", **SHIPPED},
         ("CallToolResult", RETURNED),
         ("tools/call", "ship", True, CALLED),
     ),
-    "tasks.start returns a question sent beside content as the question": (
+    "tasks.call returns a question sent beside content as the question": (
         start,
         {"resultType": "input_required", "content": [], **QUESTION},
         ("InputRequiredResult", {"resultType": "input_required", **QUESTION}),

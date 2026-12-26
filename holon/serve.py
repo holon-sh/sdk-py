@@ -51,6 +51,8 @@ _INDEX_MD = "index.md"
 _DRAIN = 50
 """Seconds that calls in flight get to finish once the server is told to stop. Holon kills it after 60, and
 waits 5 of them before it says so."""
+_CLEANUP = 3
+"""Seconds that the functions of the calls that are cut then have to clean up."""
 _MALFORMED = PlainTextResponse(
     "Malformed Holon context\n",
     status_code=400,
@@ -106,7 +108,8 @@ async def serve(app: App) -> None:
     ``OTEL_EXPORTER_OTLP_ENDPOINT`` set (and ``OTEL_SDK_DISABLED`` not ``true``), the MCP SDK's spans for
     each request and each call to a dependency are exported there, the last of them as the server stops.
 
-    On SIGTERM it takes no new calls and finishes those in flight, for up to 50 seconds.
+    On SIGTERM it takes no new calls and finishes those in flight, for up to 50 seconds. It then cancels those that are
+    left, and gives them 3 seconds to clean up before the app's lifespan ends.
     """
     provider: TracerProvider | None = None
     disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
@@ -123,7 +126,7 @@ async def serve(app: App) -> None:
         access_log=False,
         proxy_headers=False,
         ws="none",
-        timeout_graceful_shutdown=_DRAIN,
+        timeout_graceful_shutdown=_DRAIN + _CLEANUP,
     )
 
     class Server(uvicorn.Server):
@@ -133,9 +136,15 @@ async def serve(app: App) -> None:
             )
             if listen is not None and isinstance(listen.handler, ListenHandler):
                 listen.handler.close()
+            cut = asyncio.get_running_loop().call_later(_DRAIN, self._cut)
             await super().shutdown(sockets)
+            cut.cancel()
             if provider is not None:
                 provider.shutdown()
+
+        def _cut(self) -> None:
+            for answering in self.server_state.tasks:
+                answering.cancel()
 
     await Server(config).serve()
 

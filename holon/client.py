@@ -243,7 +243,7 @@ class ToolCall(dict[str, object], Generic[Output_co]):
     """A tool call as data, ``{"app", "name", "arguments"}``, from :func:`prepare`.
 
     It never runs here: pass it in another tool call's arguments, and the receiving app runs it
-    with ``tools.call`` or ``tasks.start``.
+    with ``tools.call`` or ``tasks.call``.
     """
 
 
@@ -763,7 +763,7 @@ class _Tasks:
     _peer: _Peer
 
     @overload
-    async def start(
+    async def call(
         self,
         call: ToolCall[CallToolResult],
         /,
@@ -772,7 +772,7 @@ class _Tasks:
         request_state: str | None = None,
     ) -> ToolResult[object] | CreateTaskResult: ...
     @overload
-    async def start(
+    async def call(
         self,
         call: ToolCall[Output],
         /,
@@ -781,7 +781,7 @@ class _Tasks:
         request_state: str | None = None,
     ) -> ToolResult[Output] | CreateTaskResult: ...
     @overload
-    async def start(
+    async def call(
         self,
         name: str,
         arguments: Mapping[str, object] | None = None,
@@ -789,7 +789,7 @@ class _Tasks:
         input_responses: InputResponses | None = None,
         request_state: str | None = None,
     ) -> CallToolResult | InputRequiredResult | CreateTaskResult: ...
-    async def start(
+    async def call(
         self,
         name: str | ToolCall[Any],
         arguments: Mapping[str, object] | None = None,

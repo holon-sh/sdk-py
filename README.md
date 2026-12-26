@@ -75,8 +75,8 @@ Beside a method per tool, the client of another app has `tools` and `tasks`:
 result = await apps.huggingface.tools.call("hub_repo_search", {"query": "llama"})
 catalog = await apps.huggingface.tools.list()
 
-# A result or a CreateTaskResult, as the server decides:
-started = await apps.video.tasks.start("render", {"scene": scene})
+# A result or a CreateTaskResult, as the server decides. To start a function of another app, use `start` below.
+started = await apps.video.tasks.call("render", {"scene": scene})
 task = await apps.video.tasks.get(task_id)
 ```
 
@@ -94,6 +94,22 @@ await apps.using(elicit=ask).slack.post_message(channel=channel, text=text)
 from holon.client import prepare
 
 call = prepare(apps.slack.post_message, channel=channel, text=text)
+```
+
+### From a script
+
+Holon tells an app where the apps it requires are. A script that you run yourself reads the address of each from an environment variable, `<NAME>_MCP_URL`:
+
+```sh
+REPORTS_MCP_URL=https://holon.example.com/mcp/reports uv run scripts/export.py
+```
+
+Or give the address in code:
+
+```python
+from holon.apps import create_apps
+
+apps = create_apps({"reports": {"endpoint": "https://holon.example.com/mcp/reports"}})
 ```
 
 ### Starting long work
@@ -163,6 +179,10 @@ The id works for the same person through the same app, until an hour after the t
 
 A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what else became of it: `ToolCallError` when the function failed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
 
+A deploy gives the calls that are running, tasks included, 50 seconds to finish. It then cancels those that are left, and gives them 3 seconds to clean up. As when a caller goes away, a clean-up that awaits needs `with anyio.CancelScope(shield=True)`.
+
+A start is refused only when Holon has no memory left for another task. Then nothing ran, so start it again later. Holon keeps a task's result for up to an hour, and drops the oldest ones sooner if it runs out of memory. A result may be 1 MiB as MCP sends it, which is about 500 KiB of data, because a value is sent twice, as text and as data. For more, return a link.
+
 ### Watching a read
 
 Every `app.fn.read` can be watched. `watch` gives its answer at once, and again each time the answer changes. Here `orders` is a read of the app `shop` that returns a list, which arrives under `"result"` as in a plain call:
@@ -222,6 +242,45 @@ async def reserve_new_orders() -> None:
 ```
 
 A subscription reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=cursor)` does the same by name.
+
+## Functions
+
+An app's functions are MCP tools, described by their annotations and docstrings:
+
+```python
+# shop/server.py
+from typing_extensions import TypedDict
+
+from db import cancel, open_orders  # shop's own database
+from holon.app import App, Context
+
+app = App()
+
+
+class Order(TypedDict):
+    id: str
+    item: str
+
+
+@app.fn.read
+async def list_orders() -> list[Order]:
+    """List the open orders."""
+    return await open_orders()
+
+
+def confirm_cancel(ctx: Context, order_id: str) -> str:
+    return f"Cancel order {order_id}?"
+
+
+@app.fn.write(confirm=confirm_cancel)
+async def cancel_order(order_id: str) -> None:
+    """Cancel an order."""  # runs once the caller accepts
+    await cancel(order_id)
+```
+
+A function returns any JSON value, a `File` or `None`. Over MCP a value that is not an object is the member `result`, so the callers of `list_orders` get `{"result": [...]}`.
+
+`confirm` gets the function's arguments and returns the question to ask, or `None` to ask nothing. With `ask("Cancel every order?", typed="cancel")`, from `holon.app`, the caller accepts by typing that text. Another app answers the question with `apps.using(elicit=...)`, and gets a `ToolCallError` when it does not.
 
 ## Acting on behalf of a user or the app
 

@@ -252,7 +252,10 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
         assert marks["count"]["task"] is True
         assert marks["place"].keys() == {"effect", "output", "confirm"}
         schema = listed["order_placed"].input_schema
-        assert schema["properties"]["since"] == {"type": "string"}
+        assert schema["properties"]["since"] == {
+            "type": "string",
+            "description": "The id of the last row the caller has",
+        }
         assert schema["required"] == ["store"]
 
 

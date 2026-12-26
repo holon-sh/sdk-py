@@ -839,7 +839,7 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
                 catalog.clear,
                 partial(catalog.tools.call, "clear"),
                 partial(catalog.tools.call, prepare(catalog.clear)),
-                partial(catalog.tasks.start, "clear"),
+                partial(catalog.tasks.call, "clear"),
             ]:
                 refusal = "order is declared read and called catalog.clear, which may be destructive"
                 with pytest.raises(RuntimeError, match=refusal):

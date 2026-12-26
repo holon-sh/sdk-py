@@ -603,7 +603,7 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
             await save(table=given)
             assert received.pop() == {"table": expected}
 
-        await apps.reports.tasks.start(prepare(save, table=text))
+        await apps.reports.tasks.call(prepare(save, table=text))
         assert received.pop() == {"table": note}
         await save(table=[text, File(b"")])
         [sent] = received

@@ -803,7 +803,7 @@ def _build(
         told = schema["properties"]["since"].get("description")
         schema["properties"]["since"] = {
             "type": "string",
-            **({"description": told} if told else {}),
+            "description": told or "The id of the last row the caller has",
         }
     elif now:
         raise TypeError("now needs the parameter since: Cursor | None = None.")

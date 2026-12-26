@@ -566,3 +566,71 @@ frontend = "web"
         for span in scoped.spans
     }
     assert "tools/call ping" in exported
+
+
+def test_a_function_that_a_deploy_cuts_can_clean_up_before_the_apps_lifespan_ends(
+    tmp_path,
+):
+    (tmp_path / "server.py").write_text(
+        """import asyncio, os, signal
+from contextlib import asynccontextmanager
+
+import anyio
+import holon.serve
+from mcp.server import MCPServer
+
+@asynccontextmanager
+async def lifespan(_):
+    yield
+    print("closed")
+
+server = MCPServer("cut", lifespan=lifespan)
+
+@server.tool()
+async def work() -> None:
+    os.kill(os.getpid(), signal.SIGTERM)
+    try:
+        await asyncio.sleep(60)
+    finally:
+        with anyio.CancelScope(shield=True):
+            await asyncio.sleep(0.2)
+            print("cleaned up")
+
+holon.serve._DRAIN = 0.2
+asyncio.run(holon.serve.serve(holon.serve.App(server)))
+"""
+    )
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    process = subprocess.Popen(
+        [sys.executable, "server.py"],
+        cwd=tmp_path,
+        env={**os.environ, "PORT": str(port)},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+    async def exercise():
+        while True:
+            try:
+                _, writer = await asyncio.open_connection("127.0.0.1", port)
+                break
+            except ConnectionRefusedError:
+                await asyncio.sleep(0.05)
+        writer.close()
+        async with Client(
+            f"http://127.0.0.1:{port}/mcp", mode=LATEST_PROTOCOL_VERSION
+        ) as client:
+            with pytest.raises(MCPError):
+                await client.call_tool("work", {})
+
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+        assert process.communicate(timeout=10)[0].split("\n") == [
+            "cleaned up",
+            "closed",
+            "",
+        ]
+    finally:
+        process.kill()

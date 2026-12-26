@@ -118,12 +118,12 @@ async def run() -> float:
     if result.result_type == "complete" and not result.is_error:
         total: float = result.structured_content["total"]
     untyped: ToolResult[object] = await apps.orders.tools.call(prepare(apps.orders.ping))
-    started = await apps.orders.tasks.start("read", {"id": "order-1"})
+    started = await apps.orders.tasks.call("read", {"id": "order-1"})
     if isinstance(started, CreateTaskResult):
         task: DetailedTask = await apps.orders.tasks.get(started.task_id)
         await apps.orders.tasks.update(started.task_id, {})
         await apps.orders.tasks.cancel(started.task_id)
-    begun = await apps.orders.tasks.start(prepare(apps.orders.get_order, id="order-1"))
+    begun = await apps.orders.tasks.call(prepare(apps.orders.get_order, id="order-1"))
     if not isinstance(begun, CreateTaskResult):
         answered: ToolResult[Outputs.get_order] = begun
     await create_apps({"orders": {"endpoint": "http://127.0.0.1:1"}}).orders.ping()

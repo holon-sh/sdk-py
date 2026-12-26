@@ -142,7 +142,7 @@ async def test_a_list_reads_every_page_and_a_file_call_reads_none():
         for waiting in (
             hurried.tools.list(),
             hurried.tools.call("health"),
-            hurried.tasks.start("health"),
+            hurried.tasks.call("health"),
             hurried.tasks.get("1"),
         ):
             with pytest.raises(RequestTimeoutError):

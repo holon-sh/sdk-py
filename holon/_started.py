@@ -68,7 +68,8 @@ class Done(Generic[Output_co]):
 
 @dataclass(frozen=True)
 class Working:
-    """The task is still running. ``message`` is the last progress its function reported."""
+    """The task is still running. ``message`` is what Holon last said of it, such as that it was asked to stop, or the
+    message of the last MCP progress notification its function sent."""
 
     message: str | None = None
 

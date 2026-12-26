@@ -469,12 +469,10 @@ class _Peer:
 
     async def finished(self, name: str, task_id: str) -> CallToolResult:
         """Wait for a task to end, and return its result. Cancelling this ends only the wait."""
-        waits = Waits()
+        params, waits = TaskParams(task_id=task_id), Waits()
         while True:
             try:
-                task = await self.task(
-                    "tasks/get", TaskParams(task_id=task_id), DETAILED
-                )
+                task = await self.task("tasks/get", params, DETAILED)
             except Exception as error:
                 if not passing(error) or waits.count == _PATIENCE:
                     raise
@@ -588,12 +586,12 @@ class _Peer:
         params: TaskParams,
         decode: TypeAdapter[Reply] | type[Reply],
     ) -> Reply:
+        if method == "tasks/cancel":
+            _check_call("destructive", f"{self.name}.{method}")
         params.meta = self.options.meta
         async with self._session([TASKS]) as client:
-            reply = await client.session.send_request(
-                TaskRequest(method=method, params=params), decode
-            )
-        return reply
+            request = TaskRequest(method=method, params=params)
+            return await client.session.send_request(request, decode)
 
     async def list_events(self) -> list[ListedEvent]:
         events: list[ListedEvent] = []
@@ -1115,10 +1113,9 @@ class Task(Generic[Output]):
         """Ask once how the task is."""
         peer = self._remote.peer
         task = await peer.task("tasks/get", TaskParams(task_id=self.id), DETAILED)
-        result = peer.ended(self._remote.name, task)
-        if result is None:
-            return Working(task.status_message)
-        return Done(await self._remote.decode(result))
+        if result := peer.ended(self._remote.name, task):
+            return Done(await self._remote.decode(result))
+        return Working(task.status_message)
 
     async def cancel(self) -> None:
         """Ask the app to stop the work. It may end otherwise all the same."""
@@ -1144,13 +1141,12 @@ async def start(
             ``apps.using(elicit=...)``.
     """
     remote = _Remote.of("start", function, *args, **arguments)
-    remote.needs("task" in remote.peer.marks(remote.name), "task")
-    started = await remote.peer.call(
-        remote.name, remote.arguments, [FILES, TASKS], STARTED
-    )
+    peer, name = remote.peer, remote.name
+    remote.needs("task" in peer.marks(name), "task")
+    started = await peer.call(name, remote.arguments, [FILES, TASKS], STARTED)
     if isinstance(started, CreateTaskResult):
         return Task(function, started.task_id)
-    remote.peer.succeeded(remote.name, started)
+    peer.succeeded(name, started)
     raise RuntimeError(f"{remote.label} ran, but not as a task.")
 
 

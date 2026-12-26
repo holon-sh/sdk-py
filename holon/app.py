@@ -51,6 +51,7 @@ import functools
 import inspect
 import json
 import logging
+import operator
 import os
 import re
 import sys
@@ -751,9 +752,7 @@ def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _St
         if typing.get_origin(each) is Completed
     ]
     if not values:
-        raise TypeError(
-            "task: get says what callers get, by a return type with Completed[...] in it."
-        )
+        raise TypeError("task: get needs a return type with Completed[...] in it.")
 
     def decorate(function: _Starts) -> _Starts:
         name = function.__name__
@@ -767,7 +766,8 @@ def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _St
                 "a str that nobody can guess."
             )
         declared: _Function = tool.fn_metadata  # type: ignore[assignment]
-        output, declared.returns, declared.output_schema = _output(name, values[0])
+        shape = functools.reduce(operator.or_, values)
+        output, declared.returns, declared.output_schema = _output(name, shape)
         declared.wrap_output = output == "value"
         declared.get, declared.cancel = get, cancel
         declared.outermost = not _has_decorator_above(function)
@@ -1072,7 +1072,8 @@ class _Tasks(Extension):
                 case Cancelled():
                     return told(status="cancelled")
                 case Completed(value=value):
-                    result = await declared.answer(value)
+                    with _Running("get", "read"):
+                        result = await declared.answer(value)
                 case Failed(message=message):
                     said = TextContent(type="text", text=message)
                     result = CallToolResult(content=[said], is_error=True)

@@ -559,6 +559,14 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
         declare(offering().fn)
 
 
+def test_callers_of_a_task_get_any_of_the_types_that_its_get_names():
+    def state(ctx: Context, id: str) -> Completed[int] | Completed[str]: ...
+
+    started = task(get=state)(offering().fn.read(giving()))
+    result = started.__holon__.output_schema["properties"]["result"]
+    assert [each["type"] for each in result["anyOf"]] == ["integer", "string"]
+
+
 def test_a_decorator_above_app_fn_is_refused_when_the_app_starts():
     app = offering()
 
@@ -851,8 +859,9 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
                 partial(catalog.tools.call, "clear"),
                 partial(catalog.tools.call, prepare(catalog.clear)),
                 partial(catalog.tasks.start, "clear"),
+                partial(catalog.tasks.cancel, "clear:1:a"),
             ]:
-                refusal = "order is declared read and called catalog.clear, which may be destructive"
+                refusal = r"declared read and called catalog.(clear|tasks/cancel), which may be d"
                 with pytest.raises(RuntimeError, match=refusal):
                     await order(read, call)
         reserve = partial(apps.catalog.reserve, quantity=1)

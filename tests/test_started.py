@@ -10,11 +10,7 @@ from generated import generated, index
 from helpers import asgi_binding, asynchronous, behind_holon, mcp_request, served
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import (
-    INTERNAL_ERROR,
-    INVALID_PARAMS,
-    MISSING_REQUIRED_CLIENT_CAPABILITY,
-)
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, MISSING_REQUIRED_CLIENT_CAPABILITY
 from typing_extensions import TypedDict
 
 from holon.app import (
@@ -77,8 +73,13 @@ def reports():
         app.jobs[store] = quick if store == "quick" else Working()
         return store
 
+    async def rows(id: str):
+        if id == "dropping":
+            drop(None, id)
+        yield b"a,b"
+
     def file_state(ctx: Context, id: str) -> Completed[File]:
-        return Completed(File(b"a,b", name=f"{id}.csv"))
+        return Completed(File(rows(id), name=f"{id}.csv", size=3))
 
     @export_task
     @app.fn.read
@@ -235,6 +236,9 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
         await ada.tasks.cancel(printing)
         _, embedded = (await ada.tasks.get(printing)).result.content
         assert embedded.resource.uri == "file:///sf.csv"
+        with pytest.raises(MCPError, match="print_orders's task failed"):
+            await ada.tasks.get("print_orders:1:dropping")
+        assert "dropping" not in app.jobs  # get only reads, also in the file it returns
 
     without = App("com.example/a", version="1", description="A")
     async with connect(without) as client, client.client() as plain:
@@ -260,9 +264,8 @@ ID = "signed.task.id"
 
 def told(status, **more):
     at = "2026-12-25T19:00:00Z"
-    held = {"taskId": ID, "createdAt": at, "lastUpdatedAt": at, "ttlMs": 3600000}
-    answer = {**held, "status": status, "pollIntervalMs": 1, **more}
-    return {"resultType": "complete", **answer}
+    task = {"taskId": ID, "createdAt": at, "lastUpdatedAt": at, "pollIntervalMs": 1}
+    return {"resultType": "complete", "ttlMs": None, **task, "status": status, **more}
 
 
 def scripted(*replies):
@@ -279,14 +282,11 @@ def scripted(*replies):
     server.middleware.insert(0, reply)
     app = server.streamable_http_app(stateless_http=True, json_response=True)
     link = Link({"name": "caller", "version": "1"}, {"reports": asgi_binding(app)})
+    url = {"url": {"type": "string"}}
     export = {
         "name": "export_orders",
         "inputSchema": {"type": "object"},
-        "outputSchema": {
-            "type": "object",
-            "properties": {"url": {"type": "string"}},
-            "required": ["url"],
-        },
+        "outputSchema": {"type": "object", "properties": url, "required": ["url"]},
         "annotations": {"sh.holon/fn": {"effect": "write", "task": True}},
     }
     return app.router.lifespan_context(app), index(link, {"reports": [export]}).reports

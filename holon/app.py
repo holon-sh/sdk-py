@@ -843,6 +843,7 @@ def _build(
             "output": output,
             "confirm": bool(confirm),
             **({"task": True} if task else {}),
+            **({"now": True} if now else {}),
         }
     }
     if ours.keys() & (own := meta or {}).keys():

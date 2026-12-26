@@ -7,15 +7,21 @@ from contextlib import suppress
 from typing import Annotated
 
 import pytest
-from generated import contract, index, listed_events
+from generated import contract, index
 from helpers import asynchronous, behind_holon, served
 from mcp import Client, RequestTimeoutError
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR, LATEST_PROTOCOL_VERSION, Notification
+from mcp.types import (
+    INTERNAL_ERROR,
+    LATEST_PROTOCOL_VERSION,
+    Notification,
+    PaginatedRequestParams,
+)
 from relay import Poll, Polled
 from typing_extensions import TypedDict
 
+from holon._events import EventsListRequest, EventsPage
 from holon.app import App, Context, Cursor, File, ToolError
 from holon.client import Event, Link, subscribe, watch
 from holon.ext.files import MaxSize
@@ -252,6 +258,7 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
             "effect": "read",
             "output": "value",
             "confirm": False,
+            "now": True,
         }
         assert marks["count"]["task"] is True
         assert marks["place"].keys() == {"effect", "output", "confirm"}
@@ -259,7 +266,9 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
         assert schema["properties"]["since"] == {"type": "string"}
         assert schema["required"] == ["store"]
 
-        [event] = await listed_events(app)
+    async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
+        asked = EventsListRequest(params=PaginatedRequestParams())
+        [event] = (await client.session.send_request(asked, EventsPage)).events
         assert (event.name, event.delivery) == ("order_placed", ["poll"])
         assert event.description == "Orders placed in a store, oldest first."
         assert event.input_schema.pop("properties").keys() == {"store"}

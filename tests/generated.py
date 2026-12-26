@@ -4,10 +4,6 @@ import sys
 from itertools import count
 from types import ModuleType
 
-from mcp import Client
-from mcp.types import LATEST_PROTOCOL_VERSION, PaginatedRequestParams
-
-from holon._events import EVENTS, EventsListRequest, EventsPage
 from holon._generated import RESERVED
 from holon.client import App, Apps
 from holon.testing import connect
@@ -35,25 +31,16 @@ def generate(name, tools):
     return json.loads(answered.stdout)
 
 
-async def listed_events(app):
-    async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
-        asked = EventsListRequest(params=PaginatedRequestParams())
-        return (await client.session.send_request(asked, EventsPage)).events
-
-
 async def contract(app):
     """The app's tools as the CLI writes them, with what ``app.fn`` says of each beside its annotations."""
     async with connect(app) as client:
         listed = await client.tools.list()
-    offers = EVENTS in app.server.extensions
-    events = {each.name for each in await listed_events(app)} if offers else ()
     tools = []
     for each in listed:
         tool = each.model_dump(by_alias=True, exclude_none=True)
         told = tool.pop("_meta")["sh.holon/fn"]
         if told["effect"] == "read" or "task" in told:
-            marks = {key: told[key] for key in ("effect", "task") if key in told}
-            marks |= {"now": True} if each.name in events else {}
+            marks = {key: told[key] for key in ("effect", "task", "now") if key in told}
             tool["annotations"]["sh.holon/fn"] = marks
         tools.append(tool)
     return tools

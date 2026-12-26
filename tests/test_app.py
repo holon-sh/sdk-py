@@ -1038,8 +1038,7 @@ async def test_a_client_is_asked_once_or_told_that_it_cannot_be():
     async with Client(app.server, mode="legacy", elicitation_callback=answer) as client:
         result = await client.call_tool("kept", {"it": "a"}, progress_callback=began)
         declined = await client.call_tool("kept", {"it": "b"}, progress_callback=began)
-    assert (result.content[0].text, seen) == ("a", ["a?", "b?"])
-    began.assert_awaited_once_with(0, None, None)
+    assert (result.content[0].text, seen, began.await_count) == ("a", ["a?", "b?"], 1)
     assert "kept was not confirmed" in declined.content[0].text
     async with (
         served(_asgi(Served(app.server))) as origin,

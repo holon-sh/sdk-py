@@ -53,7 +53,7 @@ class Folder(BaseModel):
 
 class Note(BaseModel):
     text: str
-    about: dict[str, str | int] = {}
+    about: dict[str, str | int | bool] = {}
 
 
 def shop():
@@ -125,32 +125,49 @@ async def test_a_file_is_saved_whole_or_not_at_all(tmp_path):
     with pytest.raises(FileExistsError):
         await File(b"xyz").save(path)
     assert path.read_bytes() == b"abc"
+    for bad in (lambda: File(chunks(), size=-1), lambda: MaxSize(-1)):
+        with pytest.raises(ValueError, match="negative"):
+            bad()
 
 
 @asynchronous
 async def test_a_file_is_refused_before_its_caller_is_asked_anything():
     app = shop()
+    Pdf = Annotated[File, Accept(".pdf"), MaxSize(16)]
+    AnyFile = Annotated[File, Accept("*/*"), MaxSize(16)]
 
-    @app.fn(confirm=lambda ctx, table, more: ask(f"Import {table.name}?"))
+    @app.fn(confirm=lambda ctx, table, more, extra=None: ask(f"Import {table.name}?"))
     async def load(
-        table: Csv,
+        table: Pdf | Csv,
         more: Annotated[dict[str, Csv], Field(max_length=2)] | dict[str, Note],
+        extra: AnyFile | None = None,
     ) -> None:
         """Import a table."""
 
     full = entry(b"x" * 16)
     three = {each: {**full, "id": each} for each in "abc"}
-    assert app.server.extensions == {EXTENSION: {"maxInlineBytes": 3 * 16}}
+    good_digest = {"algorithm": "sha-256", "value": sha256_b64url(b"a,b")}
+
+    def noted(about, **table):
+        return {
+            "table": entry(**table),
+            "more": {"a": {"text": "Late.", "about": about}},
+        }
+
+    assert app.server.extensions == {EXTENSION: {"maxInlineBytes": 4 * 16}}
     async with connect(app) as client:
         bad_tables = (
             without("data"),
             without("id"),
-            entry(data=None),
             entry(data=None, size=0),
             entry(data="YSxi!"),
             entry(size=4),
             entry(b"x" * 17),
-            entry(name="q3.pdf", mimeType="application/pdf"),
+            entry(name="q3.png", mimeType="image/png"),
+            entry(digest={"algorithm": "sha-256", "value": "bad"}),
+            entry(digest={"algorithm": "md5", "value": "x"}),
+            entry(digest={**good_digest, "extra": 1}),
+            entry(extra="no"),
         )
         for arguments in [
             *({"table": bad, "more": {}} for bad in bad_tables),
@@ -161,16 +178,17 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             assert refused.is_error, arguments
             assert refused.content[0].text.startswith("Invalid arguments"), arguments
 
+        any_pic = entry(file_id="e", name="pic", mimeType="image/png")
         for arguments in [
             {"table": entry(mimeType="application/octet-stream"), "more": {}},
             {"table": entry(name="q3", mimeType="text/csv; charset=utf-8"), "more": {}},
+            {"table": entry(digest=good_digest), "more": {}},
             {"table": without("data") | {"size": 0}, "more": {}},
             {"table": full, "more": {k: three[k] for k in "ab"}},
-            {"table": entry(), "more": {"a": {"text": "Late."}}},
-            {
-                "table": entry(),
-                "more": {"a": {"text": "Late.", "about": without("data")}},
-            },
+            {"table": entry(), "more": {}, "extra": any_pic},
+            noted({"id": "f", "mimeType": "text/csv", "size": 0}),
+            noted({"id": "f", "mimeType": "text/csv", "size": False}),
+            noted({"id": 1, "mimeType": "text/csv", "data": "YSxi"}, file_id="1"),
         ]:
             asked = await client.tools.call("load", arguments)
             assert isinstance(asked, InputRequiredResult), arguments

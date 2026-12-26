@@ -144,7 +144,7 @@ from holon.context import (
     _Running,
     get_context,
 )
-from holon.ext.files._file import EXTENSION, File, file_ids, marks_file
+from holon.ext.files._file import EXTENSION, File, check_unique_file_ids, marks_file
 from holon.ext.files._server import Files, inline_bytes, returned, unread
 
 __all__ = [
@@ -626,14 +626,17 @@ class _Function(FuncMetadata):
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
+        seen: dict[int, tuple[File, str]] = {}
+
         def read(given: dict[str, Any]) -> BaseModel:
             sent = json.dumps(given)
-            check = partial(
-                self.arg_model.model_validate_json,
-                strict=True,
-                extra="forbid",
-                context=file_ids(given),
-            )
+
+            def check(raw: str) -> BaseModel:
+                seen.clear()
+                return self.arg_model.model_validate_json(
+                    raw, strict=True, extra="forbid", context=seen
+                )
+
             try:
                 return check(sent)
             except ValidationError:
@@ -644,7 +647,9 @@ class _Function(FuncMetadata):
         except ValidationError:
             arguments = read(self.pre_parse_json(arguments_to_validate))
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
-        return {name: getattr(arguments, field) for name, field in fields}
+        validated = {name: getattr(arguments, field) for name, field in fields}
+        check_unique_file_ids(validated, seen)
+        return validated
 
     async def call_fn(
         self,

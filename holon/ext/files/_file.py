@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import mimetypes
 import os
 import re
-from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import anyio
@@ -16,18 +16,24 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ClientCapabilities, ServerCapabilities
 from pydantic import (
     BaseModel,
-    ConfigDict,
     Field,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
+    ValidationError,
 )
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import CoreSchema, PydanticSerializationError, core_schema
+from pydantic_core import (
+    CoreSchema,
+    PydanticCustomError,
+    PydanticSerializationError,
+    core_schema,
+)
 
 EXTENSION = "io.modelcontextprotocol/files"
 _CHUNK = 1 << 16
 # Folders and Windows drives, and a name that is itself a folder.
 _FOLDER = re.compile(r"\A(.*[/\\])?([A-Za-z]:)*(\.\.?\Z)?", re.DOTALL)
+_LEAF = str | bytes | int | float | bool | type | None
 
 
 def b64url(raw: bytes) -> str:
@@ -65,11 +71,13 @@ class File:
             source = Path(source)
             size = source.stat().st_size
             name = source.name if name is None else name
+        if (size := size or 0) < 0:
+            raise ValueError("File size must not be negative.")
         guessed = mimetypes.guess_type(name)[0] if name else None
         self._source = source
         self.name = _FOLDER.sub("", name or "") or None
         self.mime_type = mime_type or guessed or "application/octet-stream"
-        self.size: int = size or 0
+        self.size: int = size
 
     def __repr__(self) -> str:
         return (
@@ -177,13 +185,17 @@ def marks_file(schema: object) -> bool:
     return isinstance(schema, list) and any(map(marks_file, schema))
 
 
-class _FileInput(BaseModel):
-    model_config = ConfigDict(strict=True)
+class _Digest(BaseModel, strict=True, extra="forbid"):
+    algorithm: Literal["sha-256"]
+    value: str
 
+
+class _FileInput(BaseModel, strict=True, extra="forbid"):
     id: Annotated[str, Field(min_length=1, max_length=128)]
     name: str | None = None
     mimeType: str
     size: Annotated[int, Field(ge=0)]
+    digest: _Digest | None = None
     data: str = ""
 
 
@@ -192,23 +204,53 @@ def _received(value: Any, info: core_schema.ValidationInfo) -> File:
     raw = base64.b64decode(sent.data, validate=True)
     if len(raw) != sent.size:
         raise ValueError(f"the file needs its {sent.size} bytes in data, as base64")
-    if isinstance(info.context, Counter) and info.context[sent.id] > 1:
-        raise ValueError("two files share an id")
-    return File(raw, name=sent.name, mime_type=sent.mimeType)
+    if (
+        sent.digest is not None
+        and b64url(hashlib.sha256(raw).digest()) != sent.digest.value
+    ):
+        raise ValueError("the file does not match its sha-256 digest")
+    file = File(raw, name=sent.name, mime_type=sent.mimeType)
+    if isinstance(info.context, dict):
+        info.context[id(file)] = (file, sent.id)
+    return file
 
 
-def file_ids(arguments: object) -> Counter[str]:
-    """Count the files in a call's JSON arguments by id."""
-    found, nodes = Counter[str](), [arguments]
-    for node in nodes:
-        if isinstance(node, list):
-            nodes += node
-        elif isinstance(node, dict):
-            nodes += node.values()
-            # Without data, it only describes a file, unless the file is empty.
-            sent = "data" in node or node.get("size") == 0
-            found[str(node.get("id"))] += "mimeType" in node and sent
+def _children(node: object) -> list[object]:
+    if isinstance(node, Mapping):
+        return list(node.values())
+    if isinstance(node, list | tuple | set | frozenset):
+        return list(node)
+    found = list(getattr(node, "__dict__", {}).values())
+    for cls in type(node).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            if slot not in ("__dict__", "__weakref__"):
+                found.append(getattr(node, slot, None))
     return found
+
+
+def check_unique_file_ids(
+    arguments: object, seen: Mapping[int, tuple[File, str]]
+) -> None:
+    if len(seen) <= 1 or len(seen) == len({file_id for _, file_id in seen.values()}):
+        return
+    visited, used, stack = set[int](), set[str](), [arguments]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _LEAF) or (ident := id(node)) in visited:
+            continue
+        visited.add(ident)
+        if not isinstance(node, File):
+            stack.extend(_children(node))
+            continue
+        if (entry := seen.get(ident)) is None:
+            continue
+        if entry[1] in used:
+            err = PydanticCustomError("value_error", "two files share an id")
+            raise ValidationError.from_exception_data(
+                "arguments", [{"type": err, "loc": (entry[1],), "input": None}]
+            )
+        used.add(entry[1])
 
 
 class _Rule:
@@ -250,7 +292,8 @@ class Accept(_Rule):
         if any(
             name.endswith(each)
             if each.startswith(".")
-            else each == media or (each.endswith("/*") and media.startswith(each[:-1]))
+            else each in ("*/*", media)
+            or (each.endswith("/*") and media.startswith(each[:-1]))
             for each in self._types
         ):
             return file
@@ -261,6 +304,8 @@ class MaxSize(_Rule):
     """The most bytes a function takes in one file."""
 
     def __init__(self, size: int) -> None:
+        if size < 0:
+            raise ValueError("MaxSize must not be negative.")
         super().__init__("maxSize", size)
         self._size = size
 

@@ -112,6 +112,8 @@ Item = TypeVar("Item")
 Extra = TypeVar("Extra")
 
 _Identity: TypeAlias = tuple[str, str | None] | Literal["app"]
+_Annotations: TypeAlias = Mapping[str, types.ToolAnnotations | Mapping[str, object]]
+Elicit: TypeAlias = Callable[[types.ElicitRequestParams], Awaitable[types.ElicitResult]]
 
 _PATIENCE = 10
 """How many times in a row an app may fail to answer about a task before that is raised."""
@@ -186,9 +188,7 @@ class _Options:
     override: _Identity | None = None
     timeout: float | None = None
     meta: types.RequestParamsMeta | None = None
-    elicit: (
-        Callable[[types.ElicitRequestParams], Awaitable[types.ElicitResult]] | None
-    ) = None
+    elicit: Elicit | None = None
 
 
 @dataclass(frozen=True)
@@ -320,7 +320,7 @@ class _Peer:
     link: Link
     name: str
     tools: type[Generated] | None
-    annotations: Mapping[str, types.ToolAnnotations | Mapping[str, object]] | None
+    annotations: _Annotations | None
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None
@@ -591,19 +591,16 @@ class _Peer:
         self, *, stream: bool = False, through_holon: bool = False
     ) -> AsyncIterator[Transport]:
         binding = self._binding(through_holon=through_holon)
-        req = _request.get()
-        carry = (
-            req is not None
-            and not self.link._options.override
-            and self.link.bindings is None
-        )
+        link = self.link
+        own = link._options.override or link.bindings is not None
+        req = None if own else _request.get()
         refused: list[int] = []
 
         async def note(response: httpx2.Response) -> None:
             if response.status_code >= 400:
                 refused.append(response.status_code)
 
-        with req.carrying(stream=stream) if carry and req else nullcontext():
+        with req.carrying(stream=stream) if req else nullcontext():
             try:
                 async with binding["http_client"]() as http:
                     http.event_hooks["response"].append(note)
@@ -805,15 +802,14 @@ class App:
         link: Link,
         name: str,
         tools: type[Generated],
-        annotations: Mapping[str, types.ToolAnnotations | Mapping[str, object]],
+        annotations: _Annotations,
     ) -> None: ...
     def __init__(
         self,
         link: Link,
         name: str,
         tools: type[Generated] | None = None,
-        annotations: Mapping[str, types.ToolAnnotations | Mapping[str, object]]
-        | None = None,
+        annotations: _Annotations | None = None,
     ) -> None:
         peer = _Peer(link, name, tools, annotations)
         if tools is not None:
@@ -870,8 +866,7 @@ class Apps:
         *,
         timeout: float | None = None,
         meta: Mapping[str, object] | None = None,
-        elicit: Callable[[types.ElicitRequestParams], Awaitable[types.ElicitResult]]
-        | None = None,
+        elicit: Elicit | None = None,
     ) -> Self:
         """Return the same apps with these options on every call. An option left out stays as it is.
 

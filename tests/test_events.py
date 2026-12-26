@@ -4,17 +4,24 @@ import asyncio
 import gc
 import random
 from contextlib import suppress
-from typing import Annotated
+from typing import Annotated, NotRequired
 
 import pytest
 from generated import contract, index
 from helpers import asynchronous, behind_holon, served
-from mcp import RequestTimeoutError
+from mcp import Client, RequestTimeoutError
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR, Notification
+from mcp.types import (
+    INTERNAL_ERROR,
+    LATEST_PROTOCOL_VERSION,
+    Notification,
+    PaginatedRequestParams,
+)
+from relay import Poll, Polled
 from typing_extensions import TypedDict
 
+from holon._events import EventsListRequest, EventsPage
 from holon.app import App, Context, Cursor, File, ToolError
 from holon.client import Event, Link, subscribe, watch
 from holon.ext.files import MaxSize
@@ -26,14 +33,21 @@ class Order(TypedDict):
     item: str
 
 
+class Page(TypedDict):
+    orders: NotRequired[list[Order]]
+
+
 def shop():
     app = App("com.example/shop", version="1", description="Shop")
     app.orders, app.closed, app.asked = [], False, []
+    app.newest = ...
 
     async def newest(ctx: Context, store: str) -> int | None:
         app.asked.append((ctx.principal, store))
         if app.closed:
             raise ToolError(f"{store} is closed.")
+        if app.newest is not ...:
+            return app.newest
         return app.orders[-1]["id"] if app.orders else None
 
     @app.fn.read(now=newest)
@@ -255,6 +269,57 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
         schema = listed["order_placed"].input_schema
         assert schema["properties"]["since"] == {"type": "string"}
         assert schema["required"] == ["store"]
+
+    async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
+        asked = EventsListRequest(params=PaginatedRequestParams())
+        [event] = (await client.session.send_request(asked, EventsPage)).events
+        assert (event.name, event.delivery) == ("order_placed", ["poll"])
+        assert event.description == "Orders placed in a store, oldest first."
+        assert event.input_schema.pop("properties").keys() == {"store"}
+        assert event.input_schema == {
+            key: value for key, value in schema.items() if key != "properties"
+        }
+        assert event.payload_schema["$defs"]["Order"]["required"] == ["id", "item"]
+
+
+@asynchronous
+async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
+    app = shop()
+
+    @app.fn.read(now=lambda: None)
+    async def quiet(since: Cursor | None = None) -> Page:
+        """Say nothing."""
+        return {}
+
+    async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
+
+        async def poll(name="order_placed", **params):
+            params = {"name": name, "arguments": {"store": "sf"}, **params}
+            asked = Poll(method="events/poll", params=params)
+            read = await client.session.send_request(asked, Polled)
+            return [each["eventId"] for each in read.events], read.cursor, read.has_more
+
+        async def refused(**params):
+            with pytest.raises(MCPError) as error:
+                await poll(**params)
+            return error.value.error.code
+
+        for app.newest in (None, ""):
+            assert await poll() == ([], "start", False)
+        app.orders += [{"id": each, "item": "tea"} for each in (8, 9, 10)]
+        app.newest = 8
+        assert await poll(cursor=None) == ([], "8", False)
+        assert await poll(cursor="start") == (["8", "9"], "9", True)
+        assert await poll(cursor="start", maxEvents=1) == (["8"], "8", True)
+        assert await poll(cursor="9") == (["10"], "10", True)
+        assert await poll(cursor="10") == ([], "10", False)
+        assert await poll("quiet", cursor="start", arguments={}) == ([], "start", False)
+
+        app.closed = True
+        assert [await refused(), await refused(cursor="8")] == [-32024, -32024]
+        assert await refused(name="place") == -32023
+        app.closed, app.newest = False, 1.5
+        assert [await refused(), await refused(cursor="x")] == [-32603, -32603]
 
 
 ROWS = list[Order]

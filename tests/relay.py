@@ -16,16 +16,28 @@ from mcp.types import (
     CallToolResult,
     EmptyResult,
     Notification,
+    Request,
+    Result,
 )
 
 from holon._tasks import TaskParams, TaskRequest
 
-TASK, RUN, NOW = "sh.holon/task", "sh.holon/run", "sh.holon/now"
+TASK, RUN = "sh.holon/task", "sh.holon/run"
 CHANGES = "holon://changes"
 
 
 class Happened(Notification[dict[str, Any], str]):
     pass
+
+
+class Poll(Request[dict[str, Any], str]):
+    name_param = "name"
+
+
+class Polled(Result):
+    events: list[dict[str, Any]]
+    cursor: str
+    has_more: bool
 
 
 class Relay:
@@ -123,35 +135,32 @@ class Relay:
             await client.session.send_request(request, EmptyResult)
 
     async def _stream(self, app, params, ctx):
-        name, arguments = params["name"], params.get("arguments") or {}
-
         async def tell(method, **fields):
             sent = Happened(method=f"notifications/events/{method}", params=fields)
             await ctx.session.send_notification(sent, related_request_id=ctx.request_id)
 
-        since = params.get("cursor")
         async with (
             self._client(app) as client,
             client.listen(resource_subscriptions=[CHANGES]) as notices,
         ):
-            if since is None:
-                asked = await self._call(app, name, arguments, **{NOW: True})
-                if asked.is_error:
-                    raise MCPError(-32024, asked.content[0].text)
-                since = asked.meta[NOW]["position"] or "0"
-            await tell("active", cursor=since, truncated=False, heartbeatMs=500)
+
+            async def poll():
+                asked = Poll(method="events/poll", params=params)
+                return await client.session.send_request(asked, Polled)
+
+            read = await poll()
+            await tell("active", cursor=read.cursor, truncated=False, heartbeatMs=500)
             while True:
-                read = await self._call(app, name, {**arguments, "since": since})
-                if read.is_error:
-                    error = {"code": -32024, "message": read.content[0].text}
-                    await tell("terminated", error=error)
-                    return {"resultType": "complete"}
-                [rows] = read.structured_content.values()
-                for row in rows:
-                    since = str(row["id"])
-                    at = {"eventId": since, "timestamp": "2026-12-25T19:00:00Z"}
-                    await tell("event", **at, name=name, data=row, cursor=since)
-                if not rows:
-                    await tell("heartbeat", cursor=since)
+                for event in read.events:
+                    await tell("event", **event, cursor=event["eventId"])
+                params["cursor"] = read.cursor
+                if not read.has_more:
+                    await tell("heartbeat", cursor=read.cursor)
                     with suppress(TimeoutError):
                         await asyncio.wait_for(anext(notices), 0.4)
+                try:
+                    read = await poll()
+                except MCPError as error:
+                    told = error.error.model_dump(exclude_none=True)
+                    await tell("terminated", error=told)
+                    return {"resultType": "complete"}

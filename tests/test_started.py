@@ -29,7 +29,7 @@ class Export(TypedDict):
 def reports():
     app = App("com.example/reports", version="1", description="Reports")
     app.jobs = {}
-    ended = Completed[Export] | ht.Failed | ht.Cancelled
+    ended = TypeAliasType("ended", Completed[Export] | ht.Failed | ht.Cancelled)
     States = TypeAliasType("States", Working | ended)
 
     async def export_state(ctx: Context, id: str) -> States | None:

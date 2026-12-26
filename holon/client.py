@@ -949,12 +949,10 @@ class _Remote(Generic[Output]):
             )
         if need is not None:
             marks = client._peer.marks(name)
+            plain = "task" not in marks
             declared, how = {
-                "task": ("task" in marks, "task"),
-                "read": (
-                    marks.get("effect") == "read" and "task" not in marks,
-                    "app.fn.read alone",
-                ),
+                "task": (not plain, "task"),
+                "read": (plain and marks.get("effect") == "read", "app.fn.read alone"),
                 "now": ("now" in marks, "now"),
             }[need]
             if not declared:

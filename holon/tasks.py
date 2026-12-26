@@ -57,6 +57,14 @@ _Cancel: TypeAlias = Callable[[RequestContext, str], Awaitable[None] | None]
 _Starts = TypeVar("_Starts", bound=Callable[..., str | Awaitable[str]])
 
 
+def _values(states: Any) -> list[Any]:
+    """The type in each ``Completed[...]`` of what ``get`` returns, also inside ``type`` aliases."""
+    parts = get_args(getattr(states, "__value__", states))
+    if typing.get_origin(states) is Completed:
+        return [*parts]
+    return [value for part in parts for value in _values(part)]
+
+
 def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _Starts]:
     """Declare that a function of ``app.fn`` starts work, and returns an id for it that nobody can guess::
 
@@ -70,10 +78,7 @@ def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _St
     type of ``get`` names, as in ``Working | Completed[Export] | Failed | None``. ``get`` runs as a read
     function, and ``cancel`` as one that may destroy something.
     """
-    hint = typing.get_type_hints(get, include_extras=True).get("return")
-    states = [getattr(it, "__value__", it) for it in (hint, *get_args(hint))]
-    states += [state for it in states for state in get_args(it)]
-    values = [get_args(it)[0] for it in states if typing.get_origin(it) is Completed]
+    values = _values(typing.get_type_hints(get, include_extras=True).get("return"))
     if not values:
         raise TypeError("task: get needs a return type with Completed[...] in it.")
 
@@ -84,9 +89,7 @@ def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _St
         if tool is None or hasattr(inner, "__holon__"):
             raise TypeError(f"{name}: put task right above app.fn, which declares it.")
         if typing.get_type_hints(function)["return"] is not str:
-            raise TypeError(
-                f"{name}: with task, return the id, a str nobody can guess."
-            )
+            raise TypeError(f"{name}: with task, return the id, an unguessable str.")
         declared = tool.fn_metadata
         output = declared.gives(function, typing.Union[tuple(values)])  # noqa: UP007
         declared.get, declared.cancel = get, cancel

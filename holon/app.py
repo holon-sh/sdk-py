@@ -64,7 +64,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -489,8 +489,7 @@ def _confirmation(
         )
 
     async def prompt(**arguments: Any) -> Question | None:
-        given = unread(arguments)
-        question = f"{name}'s confirm"
+        given, question = unread(arguments), f"{name}'s confirm"
         asked = await _asked(question, "read", confirm, get_context(), **given)
         return asked if isinstance(asked, Question | None) else ask(asked)
 
@@ -1041,32 +1040,33 @@ class _Tasks(Extension):
                 raise MCPError(error.error.code, needs, error.error.data) from None
         return await call_next(ctx)
 
-    @contextmanager
-    def _about(
+    @asynccontextmanager
+    async def _about(
         self, ctx: ServerRequestContext[Any, Any], task_id: str
-    ) -> Iterator[tuple[str, _Function, int, str]]:
-        """Yield the function that started a task, when it did, and the id it returned."""
+    ) -> AsyncIterator[tuple[_Function, int, str, Any]]:
+        """Yield what started a task, when it did, the id it returned, and how the task is."""
         require_client_extension(ctx, self.identifier)
         told = re.fullmatch(r"([^:]+):(\d{1,14}):(.+)", task_id, re.DOTALL)
         if told is None or (declared := self._starting.get(told[1])) is None:
             raise MCPError(INVALID_PARAMS, "Task not found")
+        name, id = f"{told[1]}'s task", told[3]
         try:
-            yield told[1], declared, int(told[2]), told[3]
+            assert declared.get is not None
+            state = await _asked(name, "read", declared.get, get_context(), id)
+            if state is None:
+                raise ToolError("Task not found")
+            yield declared, int(told[2]), id, state
         except ToolError as error:
             raise MCPError(INVALID_PARAMS, str(error)) from error
         except Exception as error:
-            raise _crashed(f"{told[1]}'s task") from error
+            raise _crashed(name) from error
 
     async def _get(
         self, ctx: ServerRequestContext[Any, Any], params: TaskParams
     ) -> HandlerResult:
-        with self._about(ctx, params.task_id) as (name, declared, began, task_id):
-            assert declared.get is not None
+        async with self._about(ctx, params.task_id) as (declared, began, _, state):
             told = partial(_task, params.task_id, began)
-            name = f"{name}'s task"
-            match await _asked(name, "read", declared.get, get_context(), task_id):
-                case None:
-                    raise ToolError("Task not found")
+            match state:
                 case Working(message=message):
                     return told(**{} if message is None else {"statusMessage": message})
                 case Cancelled():
@@ -1076,19 +1076,18 @@ class _Tasks(Extension):
                 case Failed(message=message):
                     said = TextContent(type="text", text=message)
                     result = CallToolResult(content=[said], is_error=True)
-                case state:
-                    raise TypeError(f"{name} returned {state!r}, not how the task is.")
+                case _:
+                    raise TypeError(f"get returned {state!r}, not how the task is.")
             whole = result.model_dump(by_alias=True, mode="json", exclude_none=True)
             return told(status="completed", result=whole)
 
     async def _cancel(
         self, ctx: ServerRequestContext[Any, Any], params: TaskParams
     ) -> HandlerResult:
-        with self._about(ctx, params.task_id) as (name, declared, _, task_id):
-            name, cancel = f"{name}'s cancel", declared.cancel
-            if cancel is not None:
+        async with self._about(ctx, params.task_id) as (declared, _, id, _state):
+            if cancel := declared.cancel:
                 with _telling("destructive", self._changed):
-                    await _asked(name, "destructive", cancel, get_context(), task_id)
+                    await _asked("cancel", "destructive", cancel, get_context(), id)
         return {}
 
 

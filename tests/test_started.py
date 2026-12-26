@@ -166,9 +166,10 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
         began = run.id.removesuffix("sf")
         other = began.replace("export_orders", "pack")
         for unknown in (f"{began}la", began, f"{other}sf", "sf"):
-            with pytest.raises(MCPError, match="Task not found") as gone:
-                await Task(export, unknown).result()
-            assert gone.value.error.code == INVALID_PARAMS
+            for ask in (Task(export, unknown).result, Task(export, unknown).cancel):
+                with pytest.raises(MCPError, match="Task not found") as gone:
+                    await ask()
+                assert gone.value.error.code == INVALID_PARAMS
 
 
 @asynchronous

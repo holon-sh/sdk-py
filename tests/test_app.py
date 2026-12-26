@@ -881,19 +881,19 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
     ran = []
     asking = {"verb": "Delete"}
 
-    async def confirm(ctx: RequestContext, names: list[str], id: str = "r1"):
+    async def confirm(ctx: RequestContext, names: list[str], name: str = "r1"):
         if ctx.principal is None:
             raise ToolError("Sign in.")
-        question = f"{asking['verb']} {names} on {id}?"
+        question = f"{asking['verb']} {names} on {name}?"
         names.append("changed")
         ctx.principal.actor["changed"] = True
         return question
 
-    def delete(ctx: Context, names: list[str], id: str = "r1") -> Text:
+    def delete(ctx: Context, names: list[str], name: str = "r1") -> Text:
         """Delete."""
         assert ctx.principal.actor == ACTOR
         ran.append("delete")
-        return {"value": f"{names} {id}"}
+        return {"value": f"{names} {name}"}
 
     def asked_first():
         app = offering()

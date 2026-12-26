@@ -95,7 +95,9 @@ def reports():
 
 @asynchronous
 async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypatch):
-    app = reports()
+    app, heard = reports(), []
+    # The functions have the real one already, so this hears only the cancel.
+    monkeypatch.setattr(app._changes, "tell", lambda: heard.append("changed"))
     async with behind_holon(monkeypatch, reports=app) as (apps, holon):
         export = apps.reports.export_orders
         run = await start(export, store="são:1")
@@ -116,6 +118,7 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
 
         run = await start(export, store="la")
         await run.cancel()
+        assert heard == ["changed"]
         for ask in (run.status, run.result):
             with pytest.raises(TaskCancelled, match="reports.export_orders"):
                 await ask()

@@ -390,11 +390,11 @@ class _Fn:
 
 
 async def _asked(
-    name: str, effect: _Effect, function: Callable[..., Any], *args: Any, **kwargs: Any
+    name: str, effect: _Effect, run: Callable[..., Any], /, *args: Any, **kwargs: Any
 ) -> Any:
     """Run what a function was declared with, such as its ``confirm``."""
     with _Running(name, effect):
-        said = await anyio.to_thread.run_sync(partial(function, *args, **kwargs))
+        said = await anyio.to_thread.run_sync(partial(run, *args, **kwargs))
         return await said if inspect.isawaitable(said) else said
 
 
@@ -996,8 +996,10 @@ class _Tasks(Extension):
 
     identifier = TASKS.identifier
 
-    def __init__(self, starting: Mapping[str, _Function]) -> None:
-        self._starting = starting
+    def __init__(
+        self, starting: Mapping[str, _Function], changed: Callable[[], None]
+    ) -> None:
+        self._starting, self._changed = starting, changed
 
     def methods(self) -> Sequence[MethodBinding]:
         return [
@@ -1065,7 +1067,8 @@ class _Tasks(Extension):
         with self._about(ctx, params.task_id) as (name, declared, _, task_id):
             name, cancel = f"{name}'s cancel", declared.cancel
             if cancel is not None:
-                await _asked(name, declared.effect, cancel, get_context(), task_id)
+                with _telling(declared.effect, self._changed):
+                    await _asked(name, declared.effect, cancel, get_context(), task_id)
         return {}
 
 
@@ -1308,7 +1311,7 @@ class App:
         }:
             extensions.append(events := _Events(sources))
         if tasks := {name: each for name, each in declared.items() if each.task}:
-            extensions.append(_Tasks(tasks))
+            extensions.append(_Tasks(tasks, self._changes.tell))
         server = _Server(
             **self._options,
             tools=tools,

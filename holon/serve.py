@@ -36,7 +36,7 @@ from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import holon.context as _holon_context
-from holon.context import _Request, _request, _valid_app_name, _valid_session_name
+from holon.context import _Request, _request, _valid_caller
 
 __all__ = ["App", "load", "serve"]
 
@@ -250,8 +250,8 @@ def _admit(
     client_id = ""
     if callers:
         raw = callers[0].decode("latin-1")
-        session, sep, app = raw.partition("/")
-        if not sep or not _valid_app_name(app) or not _valid_session_name(session):
+        session, _, app = raw.partition("/")
+        if not _valid_caller(app, session):
             raise ValueError("malformed caller")
         client_id = raw
         extra["caller"] = {"app": app, "session": session}

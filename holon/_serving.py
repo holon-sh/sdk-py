@@ -76,9 +76,8 @@ class Changes(InMemorySubscriptionBus):
     def tell(self) -> None:
         """Say that something changed, from any thread."""
         if self._loop is not None:
-            with suppress(
-                RuntimeError
-            ):  # The loop is closed, and every stream with it.
+            # The loop is closed, and every stream with it.
+            with suppress(RuntimeError):
                 self._loop.call_soon_threadsafe(self._told)
 
     def _told(self) -> None:

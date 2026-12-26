@@ -48,7 +48,7 @@ from holon import context as _context
 from holon._tasks import CreateTaskResult
 from holon.app import App, _Function
 from holon.client import App as Peer
-from holon.client import Binding, Link, ToolCallError, _Options, _Tasks
+from holon.client import Binding, Elicit, Link, ToolCallError, _Options, _Tasks
 from holon.context import Caller, RequestContext
 from holon.files._client import downloads
 from holon.files._file import File, b64url
@@ -56,8 +56,6 @@ from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
 __all__ = ["Connected", "ToolCallError", "Who", "accept", "connect", "decline"]
-
-Elicit = Callable[[ElicitRequestParams], Awaitable[ElicitResult]]
 
 P = ParamSpec("P")
 R = TypeVar("R")

@@ -4,14 +4,15 @@ import copy
 import hashlib
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, NoReturn, TypeAlias, cast
+from typing import Annotated, Any, Literal, NoReturn, TypeAlias, cast
 
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.mcpserver import Resolve
 from typing_extensions import TypedDict
 
 _logger = logging.getLogger(__name__)
@@ -44,12 +45,13 @@ _RESERVED_APPS = frozenset(
 _RESERVED_SESSIONS = frozenset({"dev", "admin", "console"})
 
 
-def _valid_app_name(app: str) -> bool:
-    return bool(_APP_LABEL.fullmatch(app)) and app not in _RESERVED_APPS
-
-
-def _valid_session_name(session: str) -> bool:
-    return bool(_SESSION_LABEL.fullmatch(session)) and session not in _RESERVED_SESSIONS
+def _valid_caller(app: str, session: str) -> bool:
+    return (
+        bool(_APP_LABEL.fullmatch(app))
+        and app not in _RESERVED_APPS
+        and bool(_SESSION_LABEL.fullmatch(session))
+        and session not in _RESERVED_SESSIONS
+    )
 
 
 class AddressClaims(TypedDict, total=False):
@@ -110,7 +112,7 @@ class Caller:
     @property
     def identifier(self) -> str:
         """Deterministic lowercase identifier for this caller, at most 63 characters."""
-        if not _valid_app_name(self.app) or not _valid_session_name(self.session):
+        if not _valid_caller(self.app, self.session):
             raise ValueError(f"Invalid caller: {self.session!r}/{self.app!r}")
         slug = self.app.replace("-", "_")
         if self.session == "production":
@@ -132,9 +134,7 @@ def get_context() -> RequestContext:
     extra = (admitted.claims or {}) if admitted else {}
     caller: Caller | None = None
     match extra.get("caller"):
-        case {"app": str(app), "session": str(session)} if _valid_app_name(
-            app
-        ) and _valid_session_name(session):
+        case {"app": str(app), "session": str(session)} if _valid_caller(app, session):
             caller = Caller(app, session)
     iss = extra.get("iss")
     if admitted is None or not admitted.subject or not isinstance(iss, str) or not iss:
@@ -160,6 +160,10 @@ def get_context() -> RequestContext:
         ),
         caller,
     )
+
+
+Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
+"""Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
 
 
 @dataclass
@@ -227,6 +231,7 @@ def _check_call(effect: _Effect, called: str) -> None:
 class _Running:
     name: str
     effect: _Effect
+    after: Callable[[], None] | None = None
     ended: bool = False
 
     def __enter__(self) -> None:
@@ -236,6 +241,8 @@ class _Running:
     def __exit__(self, *_: object) -> None:
         self.ended = True
         self.within = _live(self.within)
+        if self.after is not None:
+            self.after()
 
 
 _running: ContextVar[_Running | None] = ContextVar("holon_running", default=None)

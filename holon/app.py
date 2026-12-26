@@ -8,7 +8,8 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
     from pydantic import Field
     from typing_extensions import TypedDict
 
-    from holon.app import App, Context, Question, ToolError, ask
+    from holon.app import App, Question, ToolError, ask
+    from holon.context import Context
     from holon.testing import connect
 
     app = App("com.example/orders", version="0.1.0", description="Customer orders")
@@ -64,7 +65,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -153,12 +154,12 @@ from holon.context import (
     _Running,
     get_context,
 )
-from holon.ext.files._file import EXTENSION, File, file_ids, marks_file
-from holon.ext.files._server import Files, inline_bytes, returned, unread
+from holon.context import Context as _Context
+from holon.files._file import EXTENSION, File, file_ids, marks_file
+from holon.files._server import Files, inline_bytes, returned, unread
 
 __all__ = [
     "App",
-    "Context",
     "Cursor",
     "Question",
     "ToolError",
@@ -176,9 +177,6 @@ _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_O
 P = ParamSpec("P")
 R = TypeVar("R")
 _F = TypeVar("_F", bound=Callable[..., Any])
-
-Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
-"""Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
 
 
 class _Position:
@@ -247,19 +245,11 @@ def _is_async(function: Callable[..., Any]) -> bool:
     )
 
 
-@contextmanager
-def _telling(effect: _Effect, changed: Callable[[], None]) -> Iterator[None]:
-    try:
-        yield
-    finally:
-        if effect != "read":
-            changed()
-
-
 def _guarded(
     effect: _Effect, function: Callable[..., Any], changed: Callable[[], None]
 ) -> Callable[..., Any]:
     name = function.__name__
+    after = changed if effect != "read" else None
 
     def finished(result: Any) -> Any:
         if isinstance(result, (Iterator, AsyncIterator)):
@@ -267,23 +257,39 @@ def _guarded(
         return result
 
     async def awaited(*args: Any, **kwargs: Any) -> Any:
-        with _telling(effect, changed), _Running(name, effect):
+        with _Running(name, effect, after):
             return finished(await function(*args, **kwargs))
 
     def ran(*args: Any, **kwargs: Any) -> Any:
-        with _telling(effect, changed), _Running(name, effect):
+        with _Running(name, effect, after):
             return finished(function(*args, **kwargs))
 
     run = awaited if _is_async(function) else ran
 
-    kept = (*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
-
-    @functools.wraps(function, assigned=kept)
+    @functools.wraps(
+        function, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
+    )
     def called(*args: Any, **kwargs: Any) -> Any:
         _check_call(effect, name)
         return run(*args, **kwargs)
 
     return called
+
+
+async def _run(
+    running: _Running, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+) -> Any:
+    with running:
+        result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+        return await result if inspect.isawaitable(result) else result
+
+
+def _has_marker(hint: Any, marker: type[Any], within: tuple[Any, ...] = ()) -> bool:
+    inner = (*get_args(hint), getattr(hint, "__value__", None))
+    return isinstance(hint, marker) or (
+        not any(hint is seen for seen in within)
+        and any(_has_marker(part, marker, (*within, hint)) for part in inner)
+    )
 
 
 def _loaded_with(function: Callable[..., Any]) -> Any:
@@ -377,15 +383,6 @@ class _Fn:
     __call__ = write
 
 
-async def _asked(
-    name: str, effect: _Effect, run: Callable[..., Any], /, *args: Any, **kwargs: Any
-) -> Any:
-    """Run what a function was declared with, such as its ``confirm``."""
-    with _Running(name, effect):
-        said = await anyio.to_thread.run_sync(partial(run, *args, **kwargs))
-        return await said if inspect.isawaitable(said) else said
-
-
 class _Start:
     """Answers where an event source stands, so that a subscriber starts from there."""
 
@@ -394,7 +391,7 @@ class _Start:
     ) -> None:
         read = list(inspect.signature(now, eval_str=True).parameters.values())
         others = [each for each in wire if each != "since"]
-        contexts = (Context, RequestContext)
+        contexts = (_Context, RequestContext)
         self._context = (
             bool(read)
             and read[0].annotation in contexts
@@ -411,20 +408,16 @@ class _Start:
 
     async def __call__(self, arguments: Mapping[str, Any]) -> CallToolResult:
         given = {name: arguments[name] for name in self._names}
-        context = [get_context()][: self._context]
-        name = f"{self.event['name']}'s now"
-        newest = await _asked(name, "read", self._now, *context, **given)
+        newest = await _run(
+            _Running(f"{self.event['name']}'s now", "read"),
+            self._now,
+            *[get_context()][: self._context],
+            **given,
+        )
         if isinstance(newest, bool) or not isinstance(newest, _Newest):
             raise TypeError(f"now returned {newest!r}, not the id of a row or None.")
         cursor = _BEGINNING if newest in (None, "") else str(newest)
         return CallToolResult(content=[], structured_content={"cursor": cursor})
-
-
-def _is_cursor(hint: Any) -> bool:
-    marks = getattr(hint, "__metadata__", ())
-    return any(isinstance(mark, _Position) for mark in marks) or any(
-        _is_cursor(part) for part in get_args(hint)
-    )
 
 
 def _source(
@@ -480,8 +473,8 @@ def _confirmation(
         )
 
     async def prompt(**arguments: Any) -> Question | None:
-        given, question = unread(arguments), f"{name}'s confirm"
-        asked = await _asked(question, "read", confirm, get_context(), **given)
+        asking, given = _Running(f"{name}'s confirm", "read"), unread(arguments)
+        asked = await _run(asking, confirm, get_context(), **given)
         return asked if isinstance(asked, Question | None) else ask(asked)
 
     prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
@@ -608,14 +601,6 @@ def _stated(schema: Any, where: str) -> None:
             _stated(member, inside)
 
 
-def _hides_resolve(hint: Any, within: tuple[Any, ...] = ()) -> bool:
-    inner = (*get_args(hint), getattr(hint, "__value__", None))
-    return isinstance(hint, Resolve) or (
-        hint not in within
-        and any(_hides_resolve(part, (*within, hint)) for part in inner)
-    )
-
-
 def _number(text: str) -> float:
     # https://json-schema.org/draft/2020-12/json-schema-core#section-4.2.3
     number = Decimal(text)
@@ -641,7 +626,7 @@ class _Function(FuncMetadata):
         result = returns.json_schema(mode="serialization", schema_generator=_Schema)
         if marks_file(result):
             raise TypeError("a File is returned only by itself, as -> File.")
-        root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
+        root = resolved(result, result)
         if root.get("type") != "object":
             self.wrap_output = True
             returns = TypeAdapter(create_model(function.__name__, result=(shape, ...)))
@@ -688,7 +673,12 @@ class _Function(FuncMetadata):
             fn, fn_is_async, arguments, arguments_to_pass_directly
         )
         if self.get:
-            return _created(fn.__name__, result)
+            if not isinstance(result, str) or not result:
+                raise TypeError("with task, return the id of the task that began.")
+            # _Tasks reads the function and the time in it, and Holon by whose access rules a caller may ask.
+            began = time.time_ns() // 1_000_000
+            task_id = f"{fn.__name__}:{began}:{result}"
+            return _task(task_id, began, status="working", resultType="task")
         if isinstance(result, InputRequiredResult):
             return result
         with _Running(fn.__name__, self.effect):
@@ -715,6 +705,25 @@ class _Function(FuncMetadata):
         return CallToolResult(
             content=[TextContent(type="text", text=shown)], structured_content=sent
         )
+
+    async def told(self, state: Any) -> dict[str, Any]:
+        """The ``state`` of a task, as ``tasks/get`` answers with it."""
+        match state:
+            case tasks.Working(message=said):
+                more = {"statusMessage": said} if said else {}
+                return {"status": "working", **more}
+            case tasks.Cancelled():
+                return {"status": "cancelled"}
+            case tasks.Completed(value=value):
+                with _Running("get", "read"):
+                    result = await self.answer(value)
+            case tasks.Failed(message=message):
+                shown = TextContent(type="text", text=message)
+                result = CallToolResult(content=[shown], is_error=True)
+            case _:
+                raise TypeError(f"get returned {state!r}, not how the task is.")
+        whole = result.model_dump(by_alias=True, mode="json", exclude_none=True)
+        return {"status": "completed", "result": whole}
 
 
 def _crashed(name: str) -> MCPError:
@@ -761,7 +770,8 @@ def _build(
     if now and effect != "read":
         raise TypeError("now is for app.fn.read.")
     if any(
-        _is_cursor(hints[each]) and (each != "since" or param.default is not None)
+        _has_marker(hints[each], _Position)
+        and (each != "since" or param.default is not None)
         for each, param in parameters.items()
     ):
         raise TypeError("a Cursor is the parameter since: Cursor | None = None.")
@@ -770,7 +780,7 @@ def _build(
     if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved_params.values()):
         raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
     wire = [param for param in parameters if param not in (context, *resolved_params)]
-    if any(_hides_resolve(hints[param]) for param in wire):
+    if any(_has_marker(hints[param], Resolve) for param in wire):
         raise TypeError(
             "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
             "inside a type alias or another type, callers would send the value."
@@ -806,7 +816,7 @@ def _build(
             del arguments[_CONFIRMED]
             return unconfirmed(**arguments)
 
-    if _is_cursor(hints.get("since")):
+    if _has_marker(hints.get("since"), _Position):
         if "since" not in schema["properties"]:
             raise TypeError("a Cursor has no alias; callers send it as since.")
         told = schema["properties"]["since"].get("description")
@@ -826,7 +836,7 @@ def _build(
             )
         if not _is_async(function):
             raise TypeError("write async def, because reading a File is awaited.")
-    inline_bytes(schema)
+        inline_bytes(schema)
 
     declared = _Function(arg_model=arguments, names=wire, effect=effect)
     output = declared.gives(function, hints["return"])
@@ -848,7 +858,7 @@ def _build(
             **({"now": True} if now else {}),
         }
     }
-    if ours.keys() & (own := meta or {}).keys():
+    if "sh.holon/fn" in (own := meta or {}):
         raise TypeError("meta cannot set 'sh.holon/fn'.")
     if page:
         ours["ui"] = {**own.get("ui", {}), "resourceUri": _PAGE_URI}
@@ -932,19 +942,7 @@ def _task(task_id: str, began: int, **state: object) -> dict[str, Any]:
     at = datetime.fromtimestamp(began / 1000, UTC).isoformat()
     now = datetime.now(UTC).isoformat()
     held = {"taskId": task_id, "createdAt": at, "lastUpdatedAt": now, "ttlMs": None}
-    return {**held, "status": "working", **state}
-
-
-def _created(name: str, started: object) -> dict[str, Any]:
-    """The answer to a call of ``name`` that ``started`` a task.
-
-    The task's id carries what :class:`_Tasks` needs to know of it: the function, by whose access rules
-    Holon lets a caller ask about the task, and when it began.
-    """
-    if not isinstance(started, str) or not started:
-        raise TypeError(f"{name} has task, so it returns the id of the task it began.")
-    began = time.time_ns() // 1_000_000
-    return _task(f"{name}:{began}:{started}", began, resultType="task")
+    return {**held, **state}
 
 
 class _Tasks(Extension):
@@ -958,10 +956,8 @@ class _Tasks(Extension):
         self._starting, self._changed = starting, changed
 
     def methods(self) -> Sequence[MethodBinding]:
-        return [
-            named("tasks/get", TaskParams, "taskId", self._get),
-            named("tasks/cancel", TaskParams, "taskId", self._cancel),
-        ]
+        methods = ("tasks/get", "tasks/cancel")
+        return [named(each, TaskParams, "taskId", self._answer) for each in methods]
 
     async def intercept_tool_call(
         self,
@@ -977,56 +973,29 @@ class _Tasks(Extension):
                 raise MCPError(error.error.code, needs, error.error.data) from None
         return await call_next(ctx)
 
-    @asynccontextmanager
-    async def _about(
-        self, ctx: ServerRequestContext[Any, Any], task_id: str
-    ) -> AsyncIterator[tuple[_Function, int, str, Any]]:
-        """Yield what started a task, when it did, the id it returned, and how the task is."""
+    async def _answer(
+        self, ctx: ServerRequestContext[Any, Any], params: TaskParams
+    ) -> HandlerResult:
         require_client_extension(ctx, self.identifier)
-        told = re.fullmatch(r"([^:]+):(\d{1,14}):(.+)", task_id, re.DOTALL)
+        told = re.fullmatch(r"([^:]+):(\d{1,14}):(.+)", params.task_id, re.DOTALL)
         if told is None or (declared := self._starting.get(told[1])) is None:
             raise MCPError(INVALID_PARAMS, "Task not found")
         name, id = f"{told[1]}'s task", told[3]
         try:
             assert declared.get is not None
-            state = await _asked(name, "read", declared.get, get_context(), id)
+            state = await _run(_Running(name, "read"), declared.get, get_context(), id)
             if state is None:
                 raise ToolError("Task not found")
-            yield declared, int(told[2]), id, state
+            if ctx.method == "tasks/get":
+                return _task(told[0], int(told[2]), **await declared.told(state))
+            if cancel := declared.cancel:
+                stopping = _Running("cancel", "destructive", self._changed)
+                await _run(stopping, cancel, get_context(), id)
+            return {}
         except ToolError as error:
             raise MCPError(INVALID_PARAMS, str(error)) from error
         except Exception as error:
             raise _crashed(name) from error
-
-    async def _get(
-        self, ctx: ServerRequestContext[Any, Any], params: TaskParams
-    ) -> HandlerResult:
-        async with self._about(ctx, params.task_id) as (declared, began, _, state):
-            told = partial(_task, params.task_id, began)
-            match state:
-                case tasks.Working(message=message):
-                    return told(**{} if message is None else {"statusMessage": message})
-                case tasks.Cancelled():
-                    return told(status="cancelled")
-                case tasks.Completed(value=value):
-                    with _Running("get", "read"):
-                        result = await declared.answer(value)
-                case tasks.Failed(message=message):
-                    said = TextContent(type="text", text=message)
-                    result = CallToolResult(content=[said], is_error=True)
-                case _:
-                    raise TypeError(f"get returned {state!r}, not how the task is.")
-            whole = result.model_dump(by_alias=True, mode="json", exclude_none=True)
-            return told(status="completed", result=whole)
-
-    async def _cancel(
-        self, ctx: ServerRequestContext[Any, Any], params: TaskParams
-    ) -> HandlerResult:
-        async with self._about(ctx, params.task_id) as (declared, _, id, _state):
-            if cancel := declared.cancel:
-                with _telling("destructive", self._changed):
-                    await _asked("cancel", "destructive", cancel, get_context(), id)
-        return {}
 
 
 class _Server(MCPServer[Any]):

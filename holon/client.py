@@ -70,7 +70,7 @@ from holon._tasks import (
 )
 from holon._watch import CHANGES, watching
 from holon.context import _check_call, _refuse, _request
-from holon.ext.files._client import FILES, Written, repeatable
+from holon.files._client import FILES, Written, repeatable
 
 __all__ = [
     "App",

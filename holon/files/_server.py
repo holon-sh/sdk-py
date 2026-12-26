@@ -16,7 +16,7 @@ from mcp.types import (
     TextContent,
 )
 
-from holon.ext.files._file import EXTENSION, File, declared, marks_file
+from holon.files._file import EXTENSION, File, declared, marks_file
 
 
 class _Unread:

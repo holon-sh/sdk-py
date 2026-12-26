@@ -11,7 +11,7 @@ from holon._errors import TaskCancelled
 from holon._tasks import STARTED, TASKS, CreateTaskResult
 from holon.client import Arguments, Output, Output_co, TaskMark, _Remote, _Tasks
 from holon.context import RequestContext
-from holon.ext.files._client import FILES
+from holon.files._client import FILES
 
 __all__ = [
     "Cancelled",

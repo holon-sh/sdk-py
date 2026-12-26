@@ -45,10 +45,10 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon.app import App, Context, Cursor, ToolError, ask
+from holon.app import App, Cursor, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import Link, prepare
-from holon.context import Caller, Principal, RequestContext, get_context
+from holon.context import Caller, Context, Principal, RequestContext, get_context
 from holon.serve import App as Served
 from holon.serve import _asgi, load
 from holon.tasks import Completed, task
@@ -890,19 +890,19 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
     ran = []
     asking = {"verb": "Delete"}
 
-    async def confirm(ctx: RequestContext, names: list[str], name: str = "r1"):
+    async def confirm(ctx: RequestContext, names: list[str], id: str = "r1"):
         if ctx.principal is None:
             raise ToolError("Sign in.")
-        question = f"{asking['verb']} {names} on {name}?"
+        question = f"{asking['verb']} {names} on {id}?"
         names.append("changed")
         ctx.principal.actor["changed"] = True
         return question
 
-    def delete(ctx: Context, names: list[str], name: str = "r1") -> Text:
+    def delete(ctx: Context, names: list[str], id: str = "r1") -> Text:
         """Delete."""
         assert ctx.principal.actor == ACTOR
         ran.append("delete")
-        return {"value": f"{names} {name}"}
+        return {"value": f"{names} {id}"}
 
     def asked_first():
         app = offering()

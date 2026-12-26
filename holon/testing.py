@@ -50,8 +50,8 @@ from holon.app import App, _Function
 from holon.client import App as Peer
 from holon.client import Binding, Link, ToolCallError, _Options, _Tasks
 from holon.context import Caller, RequestContext
-from holon.ext.files._client import downloads
-from holon.ext.files._file import File, b64url
+from holon.files._client import downloads
+from holon.files._file import File, b64url
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
@@ -100,9 +100,7 @@ def _headers(principal: Who | None, caller: Caller | None) -> dict[str, str]:
         }
         headers["txn-token"] = f"e30.{b64url(json.dumps(body).encode())}.test"
     if caller is not None:
-        if not _context._valid_app_name(caller.app) or not _context._valid_session_name(
-            caller.session
-        ):
+        if not _context._valid_caller(caller.app, caller.session):
             raise ValueError(
                 f"{caller}: Holon names an app and a session in lowercase letters, digits "
                 "and hyphens, like 'mail' and 'session-1', and reserves a few names."

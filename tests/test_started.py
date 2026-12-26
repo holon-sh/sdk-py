@@ -6,15 +6,16 @@ import re
 
 import pytest
 from generated import generated
-from helpers import asynchronous, behind_holon, scripted
+from helpers import asynchronous, behind_holon, peer_apps, tool_def
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, MISSING_REQUIRED_CLIENT_CAPABILITY
 from typing_extensions import TypedDict
 
 import holon.client as hc
 import holon.tasks as ht
-from holon.app import App, Context, ToolError
-from holon.ext.files import File
+from holon.app import App, ToolError
+from holon.context import Context
+from holon.files import File
 from holon.tasks import Completed, Task, Working, start, task
 from holon.testing import connect
 
@@ -149,7 +150,15 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
 
         with pytest.raises(TypeError, match="not declared with task"):
             await start(pack, store="sf")
-        # The contract is older than the app, which has since dropped the mark.
+
+        module = generated(tool_def("export_orders"))
+        own = type("Client", (hc.Own, module), {})("reports", module)
+        with pytest.raises(TypeError, match=r"reports.export_orders is this app's own"):
+            Task(own.export_orders, ID)
+        with pytest.raises(TypeError, match="is not a method of a client"):
+            Task(told, ID)
+
+        # Contract is older than the app, which has since dropped the mark.
         marks = apps.reports._peer.annotations["pack"]
         marks["sh.holon/fn"] = {"effect": "write", "task": True}
         assert await pack(store="sf") == {"url": "sf"}
@@ -218,40 +227,46 @@ ID = "signed.task.id"
 
 def told(status, **more):
     at = "2026-12-25T19:00:00Z"
-    task = {"taskId": ID, "createdAt": at, "lastUpdatedAt": at, "pollIntervalMs": 1}
-    return {"resultType": "complete", "ttlMs": None, **task, "status": status, **more}
+    held = {"taskId": ID, "createdAt": at, "lastUpdatedAt": at, "ttlMs": 3600000}
+    meta = {"resultType": "complete", "status": status, "pollIntervalMs": 1}
+    return {**held, **meta, **more}
 
 
 @asynchronous
 async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypatch):
     monkeypatch.setattr(random, "uniform", lambda *_: 0)
     url = {"type": "object", "properties": {"url": {"type": "string"}}}
-    export = {"name": "export", "inputSchema": {"type": "object"}, "outputSchema": url}
+    export = tool_def("export_orders", outputSchema=url)
     form = {"message": "Sure?", "requestedSchema": {"type": "object"}}
     asked = {"q": {"method": "elicitation/create", "params": form}}
     done, wrong = ({"content": [], "structuredContent": {"url": it}} for it in ("u", 1))
-    away = [MCPError(INTERNAL_ERROR, "Restarting")] * 3
+    away = [MCPError(INTERNAL_ERROR, "Away")] * 3
+    working = [told("working", pollIntervalMs=each) for each in (0, 250)]
     endings = [
         (told("failed", error={"code": -32002, "message": "Broke"}), MCPError, "Broke"),
         (told("input_required", inputRequests=asked), hc.ToolCallError, "Sure?"),
         (told("completed", result=wrong), ValueError, "Invalid structured output"),
         (MCPError(INTERNAL_ERROR, "Down"), MCPError, "Down"),
     ]
-    replies = [*away, told("working"), *away, told("completed", result=done)]
+    replies = [*away, *working, *away, told("completed", result=done)]
     replies += [ending for ending, *_ in endings] + [endings[-1][0]] * 10
-    serving, reports, _ = scripted(export, *replies)
-    async with serving:
-        run = Task(reports.export, ID)
-        assert await run.result() == {"url": "u"}
-        for _, raised, said in endings:
-            with pytest.raises(raised, match=said):
-                await run.result()
+    sleeps = []
 
+    async def reply(ctx, call_next):
+        if isinstance(answer := replies.pop(0), Exception):
+            raise answer
+        return answer
 
-def test_only_a_function_of_another_app_is_started():
-    module = generated({"name": "export_orders", "inputSchema": {"type": "object"}})
-    own = type("Client", (hc.Own, module), {})("reports", module)
-    with pytest.raises(TypeError, match=r"reports.export_orders is this app's own"):
-        Task(own.export_orders, ID)
-    with pytest.raises(TypeError, match="is not a method of a client"):
-        Task(told, ID)
+    async def record_sleep(seconds):
+        sleeps.append(seconds)
+
+    async with peer_apps("reports", reply, [export]) as apps:
+        run = Task(apps.reports.export_orders, ID)
+        with monkeypatch.context() as env:
+            env.setattr(asyncio, "sleep", record_sleep)
+            assert await run.result() == {"url": "u"}
+            assert sleeps == [0, 0, 0, 1.0, 0.25, 0, 0, 0]
+            for _, raised, said in endings:
+                with pytest.raises(raised, match=said):
+                    await run.result()
+    assert replies == []

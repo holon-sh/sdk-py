@@ -1,5 +1,5 @@
 import pytest
-from helpers import asynchronous, scripted
+from helpers import asynchronous, peer_apps, tool_def
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
 
 TASKS, ID = "io.modelcontextprotocol/tasks", "786512e2-9e0d-44bd-8f29-789f320fe840"
@@ -65,13 +65,17 @@ CASES = {
 async def test_each_call_sends_one_request_and_returns_the_answer_unchanged(
     op, reply, expected, sent
 ):
-    ship = {"name": "ship", "inputSchema": {"type": "object"}}
-    serving, orders, seen = scripted(ship, reply)
-    async with serving:
-        outcome = await ACTIONS[op](orders)
+    log = []
+
+    async def answer(ctx, call_next):
+        params = dict(ctx.params)
+        caps = params.pop("_meta")[CLIENT_CAPABILITIES_META_KEY]
+        ext = TASKS in caps.get("extensions", {})
+        log.append((ctx.method, ctx.request.headers.get("mcp-name"), ext, params))
+        return reply
+
+    async with peer_apps("orders", answer, [tool_def("ship")]) as apps:
+        outcome = await ACTIONS[op](apps.orders)
     dumped = outcome and outcome.model_dump(by_alias=True, exclude_none=True)
     assert (outcome and (type(outcome).__name__, dumped)) == expected
-    [(method, name, params)] = seen
-    capabilities = params.pop("_meta")[CLIENT_CAPABILITIES_META_KEY]
-    able = TASKS in capabilities.get("extensions", {})
-    assert (method, name, able, params) == sent
+    assert log == [sent]

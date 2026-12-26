@@ -29,6 +29,38 @@ from holon.client import Link
 from holon.serve import App, _asgi
 
 ENDPOINT = "http://127.0.0.1:8000/mcp"
+IDENTITY = {"name": "caller", "version": "1"}
+
+
+def tool_def(name, properties=None, **more):
+    return {
+        "name": name,
+        "inputSchema": {"type": "object", "properties": properties or {}},
+        **more,
+    }
+
+
+def middleware_app(name, middleware, *, json_response=True, extensions=None):
+    server = Server(name)
+    if extensions:
+        server.extensions.update(extensions)
+    server.middleware.insert(0, middleware)
+    return server.streamable_http_app(stateless_http=True, json_response=json_response)
+
+
+@asynccontextmanager
+async def peer_apps(name, middleware, tools=(), *, extensions=None):
+    app = middleware_app(name, middleware, extensions=extensions)
+    link = Link(IDENTITY, {name: asgi_binding(app)})
+    async with app.router.lifespan_context(app):
+        yield index(link, {name: list(tools)})
+
+
+@asynccontextmanager
+async def served_apps(app, servers):
+    async with served(app) as origin:
+        bindings = {name: {"endpoint": f"{origin}/mcp"} for name in servers}
+        yield index(Link(IDENTITY, bindings), servers)
 
 
 def asynchronous(test):
@@ -69,7 +101,7 @@ async def behind_holon(monkeypatch, **apps):
         holon = await stack.enter_async_context(served(relay, lifespan="off"))
         monkeypatch.setenv("HOLON_APPS_URL", holon)
         contracts = {name: await contract(app) for name, app in apps.items()}
-        yield index(Link({"name": "caller", "version": "1"}), contracts), relay
+        yield index(Link(IDENTITY), contracts), relay
 
 
 def asgi_binding(app, **client_kwargs):
@@ -79,24 +111,6 @@ def asgi_binding(app, **client_kwargs):
             transport=httpx2.ASGITransport(app=app), **client_kwargs
         ),
     }
-
-
-def scripted(tool, *replies):
-    """The client of an app with ``tool`` whose server answers each request with the next of ``replies``."""
-    left, seen = list(replies), []
-
-    async def reply(ctx, call_next):
-        seen.append((ctx.method, ctx.request.headers.get("mcp-name"), ctx.params))
-        if isinstance(answer := left.pop(0), Exception):
-            raise answer
-        return answer
-
-    server = Server("reports")
-    server.middleware.insert(0, reply)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
-    link = Link({"name": "caller", "version": "1"}, {"reports": asgi_binding(app)})
-    reports = index(link, {"reports": [tool]}).reports
-    return app.router.lifespan_context(app), reports, seen
 
 
 def mcp_request(method, params=None, *, capabilities=None):

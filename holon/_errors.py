@@ -68,13 +68,19 @@ def passing(error: Exception) -> bool:
     return isinstance(error, (httpx2.TransportError, SubscriptionLost, TimeoutError))
 
 
+_STEADY = 10.0
+"""Seconds a stream stays open before its end counts as the first in a row."""
+
+
 class Waits:
     """Growing waits between attempts, spread out so that clients of one server do not return together."""
 
     def __init__(self) -> None:
         self.count = 0
 
-    async def next(self) -> None:
+    async def next(self, *, since: float | None = None) -> None:
+        if since is not None and asyncio.get_running_loop().time() - since > _STEADY:
+            self.count = 0
         longest = min(0.5 * 2 ** min(self.count, 6), 30)
         self.count += 1
         await asyncio.sleep(random.uniform(longest / 2, longest))

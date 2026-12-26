@@ -106,7 +106,8 @@ from typing_extensions import TypedDict
 
 # reports' own table of exports, and the worker that does them
 from exports import add_export, find_export, stop_export
-from holon.app import App, Context
+from holon.app import App
+from holon.context import Context
 from holon.tasks import Completed, Failed, Working, task
 
 app = App()

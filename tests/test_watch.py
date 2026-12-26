@@ -28,7 +28,7 @@ from typing_extensions import TypedDict
 import holon._watch
 from holon.app import App, File
 from holon.client import Link, ToolCallError, watch
-from holon.ext.files import MaxSize
+from holon.files import MaxSize
 from holon.serve import App as Served
 from holon.serve import _asgi
 

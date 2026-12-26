@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from holon.client import App, Link, Own, ToolCall, ToolCallError, Unread, prepare
-from holon.ext.files import File
+from holon.files import File
 from holon.testing import decline
 
 IDENTITY, FILES = {"name": "planner", "version": "1"}, "io.modelcontextprotocol/files"

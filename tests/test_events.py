@@ -23,9 +23,10 @@ from relay import Poll, Polled
 from typing_extensions import TypedDict
 
 from holon._events import EventsListRequest, EventsPage
-from holon.app import App, Context, Cursor, File, ToolError
+from holon.app import App, Cursor, ToolError
 from holon.client import Event, Link, subscribe, watch
-from holon.ext.files import MaxSize
+from holon.context import Context
+from holon.files import File, MaxSize
 from holon.serve import App as Serve
 from holon.serve import _asgi
 from holon.testing import connect

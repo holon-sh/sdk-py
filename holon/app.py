@@ -8,7 +8,8 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
     from pydantic import Field
     from typing_extensions import TypedDict
 
-    from holon.app import App, Context, Question, ToolError, ask
+    from holon.app import App, Question, ToolError, ask
+    from holon.context import Context
     from holon.testing import connect
 
     app = App("com.example/orders", version="0.1.0", description="Customer orders")
@@ -150,12 +151,12 @@ from holon.context import (
     _Running,
     get_context,
 )
-from holon.ext.files._file import EXTENSION, File, file_ids, marks_file
-from holon.ext.files._server import Files, inline_bytes, returned, unread
+from holon.context import Context as _Context
+from holon.files._file import EXTENSION, File, file_ids, marks_file
+from holon.files._server import Files, inline_bytes, returned, unread
 
 __all__ = [
     "App",
-    "Context",
     "Cursor",
     "Question",
     "ToolError",
@@ -172,9 +173,6 @@ _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_O
 P = ParamSpec("P")
 R = TypeVar("R")
 _F = TypeVar("_F", bound=Callable[..., Any])
-
-Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
-"""Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
 
 
 class _Position:
@@ -386,7 +384,7 @@ class _Start:
     ) -> None:
         read = list(inspect.signature(now, eval_str=True).parameters.values())
         others = [each for each in wire if each != "since"]
-        contexts = (Context, RequestContext)
+        contexts = (_Context, RequestContext)
         self._context = (
             bool(read)
             and read[0].annotation in contexts

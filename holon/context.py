@@ -8,10 +8,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, NoReturn, TypeAlias, cast
+from typing import Annotated, Any, Literal, NoReturn, TypeAlias, cast
 
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.mcpserver import Resolve
 from typing_extensions import TypedDict
 
 _logger = logging.getLogger(__name__)
@@ -160,6 +161,10 @@ def get_context() -> RequestContext:
         ),
         caller,
     )
+
+
+Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
+"""Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
 
 
 @dataclass

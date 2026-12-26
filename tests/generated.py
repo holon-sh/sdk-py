@@ -19,7 +19,7 @@ def generate(name, tools):
         "tools": tools,
         "reserved": RESERVED,
         "structured": True,
-        "fileModule": "holon.ext.files",
+        "fileModule": "holon.files",
     }
     answered = subprocess.run(
         ["flong", "run"],

@@ -45,10 +45,10 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon.app import App, Context, Cursor, ToolError, ask
+from holon.app import App, Cursor, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import Link, prepare
-from holon.context import Caller, Principal, RequestContext, get_context
+from holon.context import Caller, Context, Principal, RequestContext, get_context
 from holon.serve import App as Served
 from holon.serve import _asgi, load
 from holon.testing import ToolCallError, accept, connect, decline

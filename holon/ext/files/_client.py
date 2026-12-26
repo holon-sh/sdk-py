@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 from urllib.parse import unquote
 
@@ -22,10 +23,16 @@ from mcp.types import (
     DiscoverResult,
     EmbeddedResource,
 )
-from pydantic_core import PydanticSerializationError, to_json
+from pydantic_core import to_json
 
-from holon.ext.files._file import File, described, noted
-from holon.ext.files._wire import EXTENSION, b64url, declared
+from holon.ext.files._file import (
+    EXTENSION,
+    File,
+    b64url,
+    declared,
+    described,
+    note_file,
+)
 
 FILES = advertise(EXTENSION)
 
@@ -60,14 +67,7 @@ class Written:
             by_alias=True,
             exclude_none=True,
             context=self._files,
-            fallback=self._note,
-        )
-
-    def _note(self, value: Any) -> dict[str, Any]:
-        if isinstance(value, File):
-            return noted(value, self._files)
-        raise PydanticSerializationError(
-            f"Unable to serialize unknown type: {type(value)}"
+            fallback=partial(note_file, self._files),
         )
 
     def alone(self, label: str) -> dict[str, Any]:
@@ -83,48 +83,46 @@ class Written:
         The files go without them while Holon's gateway still wants an account connected or an app
         allowed (codes 1001 and 1002), because it asks the person only in answer to a tool call.
         """
+        if not self._files:
+            return self.alone(label), True
         ready = True
-        if self._files:
-            try:
-                server = await client.session.send_request(
-                    DiscoverRequest(), DiscoverResult
+        try:
+            server = await client.session.send_request(
+                DiscoverRequest(), DiscoverResult
+            )
+        except MCPError as error:
+            if error.error.code not in (1001, 1002):
+                raise
+            ready = False
+        else:
+            if (settings := declared(server.capabilities)) is None:
+                raise ToolError(
+                    f"{label} did not run: the server does not accept file arguments"
                 )
-            except MCPError as error:
-                if error.error.code not in (1001, 1002):
-                    raise
-                ready = False
-            else:
-                self._check(declared(server.capabilities), label)
+            most = settings.get("maxInlineBytes")
+            limit = most if isinstance(most, int | float) else 0
+            if sum(file.size for file in self._files.values()) > limit:
+                raise ToolError(
+                    f"{label} did not run: its files are over {limit} bytes, the most the app takes"
+                )
         sent: dict[str, dict[str, Any]] = {}
-        for key, file in self._files.items():
-            sent[key] = described(file, f"file-{len(sent) + 1}")
+        for i, (key, file) in enumerate(self._files.items(), 1):
+            sent[key] = described(file, f"file-{i}")
             if ready:
                 raw = await file.read()
                 value = b64url(hashlib.sha256(raw).digest())
                 sent[key]["digest"] = {"algorithm": "sha-256", "value": value}
                 if raw:
                     sent[key]["data"] = base64.b64encode(raw).decode()
-        arguments = json.loads(
-            self._json, object_hook=lambda value: sent.get(str(value.get("id")), value)
+        arguments: dict[str, Any] = json.loads(
+            self._json, object_hook=lambda v: sent.get(str(v.get("id")), v)
         )
         return arguments, ready
-
-    def _check(self, settings: Mapping[str, Any] | None, label: str) -> None:
-        if settings is None:
-            raise ToolError(
-                f"{label} did not run: the server does not accept file arguments"
-            )
-        most = settings.get("maxInlineBytes")
-        most = most if isinstance(most, int | float) else 0
-        if sum(file.size for file in self._files.values()) > most:
-            raise ToolError(
-                f"{label} did not run: its files are over {most} bytes, the most the app takes"
-            )
 
 
 def downloads(result: CallToolResult) -> list[File]:
     """List the files a tool returned."""
-    files = []
+    files: list[File] = []
     for part in result.content:
         if isinstance(part, EmbeddedResource):
             held = part.resource
@@ -132,8 +130,8 @@ def downloads(result: CallToolResult) -> list[File]:
             if isinstance(held, BlobResourceContents):
                 # Some encoders break it into lines.
                 raw = base64.b64decode("".join(held.blob.split()), validate=True)
-                files.append(File(raw, name=name, mime_type=held.mime_type))
+                kind = held.mime_type
             else:
-                kind = held.mime_type or "text/plain"
-                files.append(File(held.text.encode(), name=name, mime_type=kind))
+                raw, kind = held.text.encode(), held.mime_type or "text/plain"
+            files.append(File(raw, name=name, mime_type=kind))
     return files

@@ -16,8 +16,7 @@ from mcp.types import (
     TextContent,
 )
 
-from holon.ext.files._file import File, marks_file
-from holon.ext.files._wire import EXTENSION, declared
+from holon.ext.files._file import EXTENSION, File, declared, marks_file
 
 
 class _Unread:
@@ -26,10 +25,9 @@ class _Unread:
 
 
 def unread(arguments: dict[str, Any]) -> dict[str, Any]:
-    def hidden(file: File) -> File:
-        return File(_Unread(), name=file.name, mime_type=file.mime_type, size=file.size)
-
-    memo: dict[Any, Any] = {File: hidden}
+    memo: dict[Any, Any] = {
+        File: lambda f: File(_Unread(), name=f.name, mime_type=f.mime_type, size=f.size)
+    }
     return copy.deepcopy(arguments, memo)
 
 
@@ -58,14 +56,13 @@ def inline_bytes(schema: Mapping[str, Any]) -> int:
         if not isinstance(node, dict):
             return 0
         if "x-mcp-file" in node:
-            size: int | None = node["x-mcp-file"].get("maxSize")
-            if size is None:
+            if (size := node["x-mcp-file"].get("maxSize")) is None:
                 raise TypeError(
                     "state the largest size of a File: Annotated[File, MaxSize(...)]."
                 )
-            return size
-        parts = [*node.get("properties", {}).values(), *node.get("prefixItems", ())]
-        unions = [*node.get("anyOf", ()), *node.get("oneOf", ())]
+            return int(size)
+        parts = (*node.get("properties", {}).values(), *node.get("prefixItems", ()))
+        unions = (*node.get("anyOf", ()), *node.get("oneOf", ()))
         ways = [most(each, node.get("maxLength")) for each in unions]
         total = sum(map(most, parts)) + max(ways, default=0)
         if name := node.get("$ref", "")[8:]:
@@ -76,8 +73,8 @@ def inline_bytes(schema: Mapping[str, Any]) -> int:
         members = [node.get("items"), node.get("additionalProperties")]
         members += node.get("patternProperties", {}).values()
         if each := max(map(most, members)):
-            lengths = [node.get("maxItems"), node.get("maxProperties"), shared]
-            if not (stated := [length for length in lengths if length is not None]):
+            limits = (node.get("maxItems"), node.get("maxProperties"), shared)
+            if not (stated := [n for n in limits if n is not None]):
                 raise TypeError(
                     "state how many files a list or dict holds at most: "
                     "Annotated[list[...], Field(max_length=...)]."
@@ -94,47 +91,40 @@ def inline_bytes(schema: Mapping[str, Any]) -> int:
 
 
 def without_files(schema: Mapping[str, Any]) -> dict[str, Any] | None:
-    defs = schema.get("$defs", {})
+    defs, rest, kept = schema.get("$defs", {}), dict[str, Any](), dict[str, Any]()
 
-    def reached(node: Any) -> dict[str, Any]:
-        found, nodes = dict[str, Any](), [node]
-        while nodes:
-            node = nodes.pop()
+    def reached(start: Any) -> dict[str, Any]:
+        found, nodes = dict[str, Any](), [start]
+        for node in nodes:
             if isinstance(node, list):
                 nodes += node
             elif isinstance(node, dict):
                 nodes += node.values()
-                name = str(node.get("$ref"))[8:]
-                if name in defs and name not in found:
+                if (name := node.get("$ref", "")[8:]) in defs and name not in found:
                     found[name] = defs[name]
                     nodes.append(defs[name])
         return found
 
-    rest = dict[str, Any]()
-    for name, each in schema["properties"].items():
-        if not marks_file([each, reached(each)]):
-            rest[name] = each
+    for name, prop in schema["properties"].items():
+        if not marks_file([prop, used := reached(prop)]):
+            rest[name] = prop
+            kept.update(used)
         elif name in schema.get("required", ()):
             return None
-    left = {**schema, "properties": rest, "$defs": reached(rest)}
-    if not left["$defs"]:
-        del left["$defs"]
-    return left
+    base = {k: v for k, v in schema.items() if k != "$defs"}
+    return {**base, "properties": rest, **({"$defs": kept} if kept else {})}
 
 
 class Files(Extension):
     identifier = EXTENSION
 
     def __init__(self, tools: Iterable[Tool]) -> None:
-        self._schemas = {
-            tool.name: tool.parameters for tool in tools if marks_file(tool.parameters)
-        }
-        self._without = {
-            name: without_files(schema) for name, schema in self._schemas.items()
-        }
+        schemas = {t.name: t.parameters for t in tools if marks_file(t.parameters)}
+        self._max_inline = max(map(inline_bytes, schemas.values()), default=0)
+        self._without = {name: without_files(s) for name, s in schemas.items()}
 
     def settings(self) -> dict[str, Any]:
-        return {"maxInlineBytes": max(map(inline_bytes, self._schemas.values()))}
+        return {"maxInlineBytes": self._max_inline}
 
     async def list_tools(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext

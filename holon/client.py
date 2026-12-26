@@ -133,7 +133,7 @@ from holon._tasks import (
     WorkingTask,
 )
 from holon._watch import CHANGES, watching
-from holon.context import _check_call, _Effect, _request
+from holon.context import _check_call, _Effect, _refuse, _request
 from holon.ext.files._client import FILES, Written, repeatable
 
 __all__ = [
@@ -336,8 +336,9 @@ class _HolonAuth(httpx2.Auth):
                     )
             elif current.token:
                 if current.expires_at is not None and time.time() >= current.expires_at:
-                    raise ToolError(
-                        "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with act_as(...) or as_app()."
+                    _refuse(
+                        "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with act_as(...) or as_app().",
+                        ToolError,
                     )
                 request.headers["X-Holon-Context"] = current.token
         yield request

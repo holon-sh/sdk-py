@@ -340,7 +340,7 @@ class _HolonAuth(httpx2.Auth):
                         "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with act_as(...) or as_app().",
                         ToolError,
                     )
-                request.headers["X-Holon-Context"] = current.token
+                request.headers["Txn-Token"] = current.token
         yield request
 
 

@@ -3,11 +3,13 @@ import asyncio
 import pytest
 from generated import generated, index
 from helpers import asgi_binding, asynchronous
-from mcp import RequestTimeoutError
+from mcp import RequestTimeoutError, types
 from mcp.server.lowlevel import Server
+from mcp.shared.exceptions import MCPError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from holon._errors import Rejected, passing
 from holon.client import App, Link, Own, ToolCall, ToolCallError, Unread, prepare
 from holon.ext.files import File
 from holon.testing import decline
@@ -153,3 +155,22 @@ async def test_elicitation_cap_and_http_status_classification():
         and capped.value.result.request_state == "asked"
     )
     assert not replies
+
+    peer = App(link, "orders")
+    # Stale HTTP 400 HEADER_MISMATCH followed by HTTP 200 INTERNAL_ERROR stays transient.
+    replies[:] = [
+        (400, err(types.HEADER_MISMATCH)),
+        (200, {"result": page("ping")}),
+        (200, err(types.INTERNAL_ERROR)),
+    ]
+    with pytest.raises(MCPError) as transient:
+        await peer.tools.call("ping")
+    assert not isinstance(transient.value, Rejected) and passing(transient.value)
+
+    matrix = ((403, types.CONNECTION_CLOSED, False), (502, types.INVALID_REQUEST, True))
+    for status, code, expected in matrix:
+        replies[:] = [(status, err(code))]
+        with pytest.raises(Rejected) as got:
+            await peer.tools.call("ping")
+        seen = (got.value.status, got.value.error.code, passing(got.value))
+        assert seen == (status, code, expected)

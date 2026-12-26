@@ -584,22 +584,23 @@ class _Peer:
             and not self.link._options.override
             and self.link.bindings is None
         )
-        refused: list[int] = []
+        last_status: int | None = None
 
-        async def note(response: httpx2.Response) -> None:
-            if response.status_code >= 400:
-                refused.append(response.status_code)
+        async def track(msg: httpx2.Request | httpx2.Response) -> None:
+            nonlocal last_status
+            last_status = msg.status_code if isinstance(msg, httpx2.Response) else None
 
         with req.carrying(stream=stream) if carry and req else nullcontext():
             try:
                 async with binding["http_client"]() as http:
-                    http.event_hooks["response"].append(note)
+                    http.event_hooks["request"].append(track)
+                    http.event_hooks["response"].append(track)
                     yield streamable_http_client(
                         binding["endpoint"], http_client=http, max_sse_event_size=None
                     )
             except MCPError as error:
-                if refused and error.error.code == types.INTERNAL_ERROR:
-                    raise _errors.Rejected(error.error, refused[-1]) from None
+                if last_status is not None and last_status >= 400:
+                    raise _errors.Rejected(error.error, last_status) from None
                 raise
 
     @asynccontextmanager

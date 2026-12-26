@@ -1,20 +1,12 @@
+"""The messages of MCP tasks, and what an app says of its own."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Annotated, Generic, Literal, TypeAlias, TypeVar
 
+from mcp import types
 from mcp.client.extension import advertise
-from mcp.types import (
-    CallToolResult,
-    ErrorData,
-    InputRequests,
-    InputRequiredResult,
-    InputResponses,
-    Request,
-    RequestParams,
-    Result,
-    TaskStatus,
-)
 from pydantic import Discriminator, Field, Tag, TypeAdapter
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
@@ -49,7 +41,7 @@ class Cancelled:
     """The task was cancelled."""
 
 
-class _Task(Result):
+class _Task(types.Result):
     task_id: str
     status_message: str | None = None
     created_at: str
@@ -60,7 +52,7 @@ class _Task(Result):
 
 class CreateTaskResult(_Task):
     result_type: Literal["task"]
-    status: TaskStatus
+    status: types.TaskStatus
 
 
 class WorkingTask(_Task):
@@ -69,17 +61,17 @@ class WorkingTask(_Task):
 
 class InputRequiredTask(_Task):
     status: Literal["input_required"]
-    input_requests: InputRequests
+    input_requests: types.InputRequests
 
 
 class CompletedTask(_Task):
     status: Literal["completed"]
-    result: CallToolResult
+    result: types.CallToolResult
 
 
 class FailedTask(_Task):
     status: Literal["failed"]
-    error: ErrorData
+    error: types.ErrorData
 
 
 class CancelledTask(_Task):
@@ -89,8 +81,8 @@ class CancelledTask(_Task):
 # https://modelcontextprotocol.io/specification/2026-07-28/basic#result-responses
 _RESULT_TYPE = Discriminator(lambda result: result.get("resultType", "complete"))
 _Called: TypeAlias = (
-    Annotated[CallToolResult, Tag("complete")]
-    | Annotated[InputRequiredResult, Tag("input_required")]
+    Annotated[types.CallToolResult, Tag("complete")]
+    | Annotated[types.InputRequiredResult, Tag("input_required")]
 )
 CALLED: TypeAdapter[_Called] = TypeAdapter(Annotated[_Called, _RESULT_TYPE])
 _Started: TypeAlias = _Called | Annotated[CreateTaskResult, Tag("task")]
@@ -104,19 +96,18 @@ DETAILED: TypeAdapter[DetailedTask] = TypeAdapter(
 )
 
 
-class TaskParams(RequestParams):
+class TaskParams(types.RequestParams):
     task_id: str
 
 
 class UpdateParams(TaskParams):
-    input_responses: InputResponses
+    input_responses: types.InputResponses
 
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#streamable-http-routing-headers
 class TaskRequest(
-    Request[
-        TaskParams | UpdateParams,
-        Literal["tasks/get", "tasks/update", "tasks/cancel"],
+    types.Request[
+        TaskParams | UpdateParams, Literal["tasks/get", "tasks/update", "tasks/cancel"]
     ]
 ):
     name_param = "taskId"

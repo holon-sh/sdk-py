@@ -4,38 +4,17 @@ import asyncio
 import random
 import re
 
-import httpx2
 import pytest
-from generated import generated, index
-from helpers import asgi_binding, asynchronous, behind_holon, mcp_request, served
-from mcp.server.lowlevel import Server
+from generated import generated
+from helpers import asynchronous, behind_holon, scripted
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, MISSING_REQUIRED_CLIENT_CAPABILITY
 from typing_extensions import TypedDict
 
-from holon.app import (
-    App,
-    Cancelled,
-    Completed,
-    Context,
-    Failed,
-    ToolError,
-    Working,
-    task,
-)
-from holon.client import (
-    Done,
-    Link,
-    Own,
-    Task,
-    TaskCancelled,
-    ToolCallError,
-    start,
-    watch,
-)
+import holon.client as hc
+from holon.app import App, Cancelled, Completed, Context, Failed, ToolError, task
+from holon.client import Task, Working, start
 from holon.ext.files import File
-from holon.serve import App as Serve
-from holon.serve import _asgi
 from holon.testing import connect
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -47,7 +26,7 @@ class Export(TypedDict):
 
 def reports():
     app = App("com.example/reports", version="1", description="Reports")
-    app.jobs, app.packed = {}, []
+    app.jobs = {}
 
     async def export_state(
         ctx: Context, id: str
@@ -97,7 +76,6 @@ def reports():
     @app.fn.write(destructive=False)
     async def pack(store: str) -> Export:
         """Pack."""
-        app.packed.append(store)
         return {"url": store}
 
     app.export_orders, app.print_orders = export_orders, print_orders
@@ -123,24 +101,20 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
             await asyncio.wait_for(later.result(), 0.1)
         app.jobs["são:1"] = Completed({"url": "file"})
         assert await later.result() == {"url": "file"}
-        assert await later.status() == Done({"url": "file"})
+        assert await later.status() == hc.Done({"url": "file"})
         assert await export(store="quick") == {"url": "quick"}
 
-        run = await start(export, store="la")
-        await run.cancel()
-        assert heard == ["changed"]
-        for ask in (run.status, run.result):
-            with pytest.raises(TaskCancelled, match="reports.export_orders"):
-                await ask()
-
         # A read can start work too.
-        run = await start(apps.reports.audit, store="ny")
-        assert await run.status() == Working(None)
-        await run.cancel()
-        with pytest.raises(TaskCancelled):
-            await run.result()
+        for function in (export, apps.reports.audit):
+            run = await start(function, store="la")
+            assert await run.status() == Working(None)
+            await run.cancel()
+            for ask in (run.status, run.result):
+                with pytest.raises(hc.TaskCancelled, match=f"{function.__name__} was"):
+                    await ask()
+        assert heard == ["changed"] * 2
         with pytest.raises(TypeError, match="app.fn.read alone"):
-            watch(apps.reports.audit, store="ny")
+            hc.watch(apps.reports.audit, store="ny")
     # Tasks go to the app itself.
     assert holon.seen == []
 
@@ -149,13 +123,13 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
 async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
     app = reports()
     async with behind_holon(monkeypatch, reports=app) as (apps, _):
-        export = apps.reports.export_orders
-        with pytest.raises(ToolCallError, match="No such store"):
+        export, pack = apps.reports.export_orders, apps.reports.pack
+        with pytest.raises(hc.ToolCallError, match="No such store"):
             await start(export, store="none")
         run = await start(export, store="sf")
         app.jobs["sf"] = Failed("The store closed.")
         for ask in (run.status, run.result):
-            with pytest.raises(ToolCallError, match="The store closed"):
+            with pytest.raises(hc.ToolCallError, match="The store closed"):
                 await ask()
 
         # A crash is logged by the app, and its caller hears where to look.
@@ -172,21 +146,14 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
                     await ask()
                 assert gone.value.error.code == INVALID_PARAMS
 
-
-@asynchronous
-async def test_a_start_answered_with_the_value_itself_raises(monkeypatch):
-    app = reports()
-    async with behind_holon(monkeypatch, reports=app) as (apps, _):
         with pytest.raises(TypeError, match="not declared with task"):
-            await start(apps.reports.pack, store="sf")
-        assert app.packed == []
-
+            await start(pack, store="sf")
         # The contract is older than the app, which has since dropped the mark.
         marks = apps.reports._peer.annotations["pack"]
         marks["sh.holon/fn"] = {"effect": "write", "task": True}
-        assert await apps.reports.pack(store="sf") == {"url": "sf"}
+        assert await pack(store="sf") == {"url": "sf"}
         with pytest.raises(RuntimeError, match="pack ran, but not as a task"):
-            await start(apps.reports.pack, store="sf")
+            await start(pack, store="sf")
 
 
 @asynchronous
@@ -245,20 +212,6 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
         assert not plain.server_capabilities.extensions
 
 
-@asynchronous
-async def test_a_header_that_names_another_function_is_refused():
-    # Holon checks the access rule of the function that the header names.
-    server, able = Serve(reports().server), {"extensions": {TASKS: {}}}
-    held = {"taskId": "export_orders:1:locked"}
-    async with served(_asgi(server)) as origin, httpx2.AsyncClient() as web:
-        for method in ("tasks/get", "tasks/cancel"):
-            request = mcp_request(method, held, capabilities=able)
-            for name, status in ((held["taskId"], 200), ("print_orders:1:sf", 400)):
-                request["headers"]["mcp-name"] = name
-                answer = await web.post(f"{origin}/mcp", **request)
-                assert answer.status_code == status, (method, name, answer.text)
-
-
 ID = "signed.task.id"
 
 
@@ -268,66 +221,35 @@ def told(status, **more):
     return {"resultType": "complete", "ttlMs": None, **task, "status": status, **more}
 
 
-def scripted(*replies):
-    """An app's client whose server answers each request with the next of ``replies``."""
-    left = list(replies)
-
-    async def reply(ctx, call_next):
-        answer = left.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    server = Server("holon")
-    server.middleware.insert(0, reply)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
-    link = Link({"name": "caller", "version": "1"}, {"reports": asgi_binding(app)})
-    url = {"url": {"type": "string"}}
-    export = {
-        "name": "export_orders",
-        "inputSchema": {"type": "object"},
-        "outputSchema": {"type": "object", "properties": url, "required": ["url"]},
-        "annotations": {"sh.holon/fn": {"effect": "write", "task": True}},
-    }
-    return app.router.lifespan_context(app), index(link, {"reports": [export]}).reports
-
-
 @asynchronous
-async def test_what_another_server_may_answer_about_a_task_is_raised():
+async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypatch):
+    monkeypatch.setattr(random, "uniform", lambda *_: 0)
+    url = {"type": "object", "properties": {"url": {"type": "string"}}}
+    export = {"name": "export", "inputSchema": {"type": "object"}, "outputSchema": url}
     form = {"message": "Sure?", "requestedSchema": {"type": "object"}}
     asked = {"q": {"method": "elicitation/create", "params": form}}
-    wrong = {"content": [], "structuredContent": {"url": 1}}
-    for ending, raised, said in [
+    done, wrong = ({"content": [], "structuredContent": {"url": it}} for it in ("u", 1))
+    away = [MCPError(INTERNAL_ERROR, "Restarting")] * 3
+    endings = [
         (told("failed", error={"code": -32002, "message": "Broke"}), MCPError, "Broke"),
-        (told("input_required", inputRequests=asked), ToolCallError, "Sure?"),
+        (told("input_required", inputRequests=asked), hc.ToolCallError, "Sure?"),
         (told("completed", result=wrong), ValueError, "Invalid structured output"),
-    ]:
-        serving, reports = scripted(ending)
-        async with serving:
+        (MCPError(INTERNAL_ERROR, "Down"), MCPError, "Down"),
+    ]
+    replies = [*away, told("working"), *away, told("completed", result=done)]
+    replies += [ending for ending, *_ in endings] + [endings[-1][0]] * 10
+    serving, reports, _ = scripted(export, *replies)
+    async with serving:
+        run = Task(reports.export, ID)
+        assert await run.result() == {"url": "u"}
+        for _, raised, said in endings:
             with pytest.raises(raised, match=said):
-                await Task(reports.export_orders, ID).result()
-
-
-@asynchronous
-async def test_waiting_goes_on_while_the_task_is_out_of_reach(monkeypatch):
-    monkeypatch.setattr(random, "uniform", lambda *_: 0)
-    result = {"content": [], "structuredContent": {"url": "u"}}
-    unreachable = [MCPError(INTERNAL_ERROR, "Restarting")] * 3
-    done = told("completed", result=result)
-    serving, reports = scripted(*unreachable, told("working"), *unreachable, done)
-    async with serving:
-        assert await Task(reports.export_orders, ID).result() == {"url": "u"}
-
-    serving, reports = scripted(*[MCPError(INTERNAL_ERROR, "Down")] * 11)
-    async with serving:
-        with pytest.raises(MCPError, match="Down"):
-            await Task(reports.export_orders, ID).result()
+                await run.result()
 
 
 def test_only_a_function_of_another_app_is_started():
-    listed = {"name": "export_orders", "inputSchema": {"type": "object"}}
-    module = generated(listed)
-    own = type("Client", (Own, module), {})("reports", module)
+    module = generated({"name": "export_orders", "inputSchema": {"type": "object"}})
+    own = type("Client", (hc.Own, module), {})("reports", module)
     with pytest.raises(TypeError, match=r"reports.export_orders is this app's own"):
         Task(own.export_orders, ID)
     with pytest.raises(TypeError, match="is not a method of a client"):

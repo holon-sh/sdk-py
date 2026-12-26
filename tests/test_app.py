@@ -451,13 +451,25 @@ def größe() -> str:
     return ""
 
 
-def exported(ctx: Context, id: str) -> Completed[str]:
+def exported(ctx: Context, id: str) -> Completed[int] | Completed[str]:
     return Completed(id)
 
 
 def spread(*it: str) -> str:
     """Spread."""
     return ""
+
+
+def guarded(_):
+    app = offering()
+
+    @cache
+    @app.fn.read
+    def find() -> str:
+        """Find."""
+        return ""
+
+    return app.server
 
 
 User = TypeAliasType("User", Annotated[str, Resolve(lambda: "ada")])
@@ -542,6 +554,7 @@ def bad_header(
             "the function's",
         ),
         (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
+        (guarded, "find: only task goes above app.fn"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
         (lambda _: task(get=exported)(giving()), "task right above app.fn"),
@@ -560,24 +573,9 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
 
 
 def test_callers_of_a_task_get_any_of_the_types_that_its_get_names():
-    def state(ctx: Context, id: str) -> Completed[int] | Completed[str]: ...
-
-    started = task(get=state)(offering().fn.read(giving()))
+    started = task(get=exported)(offering().fn.read(giving()))
     result = started.__holon__.output_schema["properties"]["result"]
     assert [each["type"] for each in result["anyOf"]] == ["integer", "string"]
-
-
-def test_a_decorator_above_app_fn_is_refused_when_the_app_starts():
-    app = offering()
-
-    @cache
-    @app.fn.read
-    def give() -> str:
-        """Give."""
-        return ""
-
-    with pytest.raises(TypeError, match="give: only task goes above app.fn"):
-        _ = app.server
 
 
 def test_a_question_says_something():

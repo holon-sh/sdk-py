@@ -4,28 +4,22 @@ import asyncio
 from contextlib import suppress
 from typing import Any
 
-from mcp import Client
+from mcp import Client, types
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import (
-    LATEST_PROTOCOL_VERSION,
-    Notification,
-    Request,
-    Result,
-)
 
-CHANGES = "holon://changes"
+from holon._watch import CHANGES
 
 
-class Happened(Notification[dict[str, Any], str]):
+class Happened(types.Notification[dict[str, Any], str]):
     pass
 
 
-class Poll(Request[dict[str, Any], str]):
+class Poll(types.Request[dict[str, Any], str]):
     name_param = "name"
 
 
-class Polled(Result):
+class Polled(types.Result):
     events: list[dict[str, Any]]
     cursor: str
     has_more: bool
@@ -43,26 +37,20 @@ class Relay:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             _, app, rest = scope["path"].split("/", 2)
-            scope = {
-                **scope,
-                "path": f"/{rest}",
-                "raw_path": f"/{rest}".encode(),
-                "app_name": app,
-            }
+            path = f"/{rest}"
+            scope = {**scope, "path": path, "raw_path": path.encode(), "app_name": app}
         await self._app(scope, receive, send)
 
     def _client(self, app):
-        return Client(self.urls[app], mode=LATEST_PROTOCOL_VERSION)
+        return Client(self.urls[app], mode=types.LATEST_PROTOCOL_VERSION)
 
     async def _relay(self, ctx, call_next):
-        app = ctx.request.scope["app_name"]
-        params = {key: value for key, value in ctx.params.items() if key != "_meta"}
+        app, params = ctx.request.scope["app_name"], ctx.params
         self.seen.append((ctx.method, app, dict(ctx.request.headers)))
         if ctx.method == "events/stream":
             try:
                 return await self._stream(app, params, ctx)
-            except ExceptionGroup as group:
-                error = group
+            except ExceptionGroup as error:
                 while isinstance(error, ExceptionGroup):
                     [error] = error.exceptions
                 raise error from None

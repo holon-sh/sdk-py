@@ -10,6 +10,7 @@ from functools import wraps
 import httpx2
 import uvicorn
 from generated import contract, index
+from mcp.server.lowlevel import Server
 from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from mcp.shared.inbound import (
     MCP_METHOD_HEADER,
@@ -78,6 +79,24 @@ def asgi_binding(app, **client_kwargs):
             transport=httpx2.ASGITransport(app=app), **client_kwargs
         ),
     }
+
+
+def scripted(tool, *replies):
+    """The client of an app with ``tool`` whose server answers each request with the next of ``replies``."""
+    left, seen = list(replies), []
+
+    async def reply(ctx, call_next):
+        seen.append((ctx.method, ctx.request.headers.get("mcp-name"), ctx.params))
+        if isinstance(answer := left.pop(0), Exception):
+            raise answer
+        return answer
+
+    server = Server("reports")
+    server.middleware.insert(0, reply)
+    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    link = Link({"name": "caller", "version": "1"}, {"reports": asgi_binding(app)})
+    reports = index(link, {"reports": [tool]}).reports
+    return app.router.lifespan_context(app), reports, seen
 
 
 def mcp_request(method, params=None, *, capabilities=None):

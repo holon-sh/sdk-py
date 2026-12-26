@@ -23,7 +23,8 @@ from relay import Poll, Polled
 from typing_extensions import TypedDict
 
 from holon._events import EventsListRequest, EventsPage
-from holon.app import App, Context, Cursor, File, ToolError
+from holon._tasks import TASKS
+from holon.app import App, Completed, Context, Cursor, File, ToolError, task
 from holon.client import Event, Link, subscribe, watch
 from holon.ext.files import MaxSize
 from holon.serve import App as Serve
@@ -345,18 +346,35 @@ class Two(TypedDict):
     names: list[str]
 
 
+def packed(ctx: Context, id: str) -> Completed[int]:
+    return Completed(1)
+
+
 @asynchronous
-async def test_a_poll_whose_header_names_another_function_is_refused():
+async def test_a_request_whose_header_names_another_function_is_refused():
     # Holon checks the access rule of the function that the header names.
-    request = mcp_request(
-        "events/poll", {"name": "order_placed", "arguments": {"store": "sf"}}
-    )
-    server = Serve(shop().server)
-    async with served(_asgi(server)) as origin, httpx2.AsyncClient() as web:
-        for name, status in (("order_placed", 200), ("count", 400)):
-            request["headers"]["mcp-name"] = name
-            answer = await web.post(f"{origin}/mcp", **request)
-            assert answer.status_code == status, (name, answer.text)
+    app = shop()
+
+    @task(get=packed)
+    @app.fn.write
+    def pack() -> str:
+        """Pack."""
+        return "a"
+
+    poll = {"name": "order_placed", "arguments": {"store": "sf"}}
+    able, held = {"extensions": {TASKS.identifier: {}}}, {"taskId": "pack:1:a"}
+    server = _asgi(Serve(app.server))
+    async with served(server) as origin, httpx2.AsyncClient() as web:
+        for method, params, named in (
+            ("tasks/get", held, "pack:1:a"),
+            ("tasks/cancel", held, "pack:1:a"),
+            ("events/poll", poll, "order_placed"),
+        ):
+            request = mcp_request(method, params, capabilities=able)
+            for name, status in ((named, 200), ("count", 400)):
+                request["headers"]["mcp-name"] = name
+                answer = await web.post(f"{origin}/mcp", **request)
+                assert answer.status_code == status, (method, name, answer.text)
         del request["headers"]["mcp-protocol-version"]
         answer = await web.post(f"{origin}/mcp", **request)
         assert '"code":-32601' in answer.text, "an older version has no such header"

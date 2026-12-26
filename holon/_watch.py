@@ -9,8 +9,7 @@ from typing import TypeVar
 
 from mcp.types import CallToolResult
 
-from holon._errors import passing
-from holon._waits import Waits
+from holon._errors import Waits, passing
 
 CHANGES = "holon://changes"
 """The resource whose update says that something in the app changed."""

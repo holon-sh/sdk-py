@@ -561,15 +561,16 @@ class _Peer:
             if self.name not in bindings:
                 raise RuntimeError(f"Dependency {self.name} has no binding.")
             return {"http_client": http_client, **bindings[self.name]}
-        prefix = self.name.upper().replace("-", "_") + "_MCP_"
-        if not (endpoint := os.environ.get(prefix + "URL")):
-            raise RuntimeError(
-                f"Dependency {self.name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
-            )
-        token = os.environ.get(prefix + "TOKEN") or None
         if through_holon and (holon := os.environ.get("HOLON_APPS_URL")):
             # The token is for the app's own endpoint.
             endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
+        else:
+            prefix = self.name.upper().replace("-", "_") + "_MCP_"
+            if not (found := os.environ.get(prefix + "URL")):
+                raise RuntimeError(
+                    f"Dependency {self.name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
+                )
+            endpoint, token = found, os.environ.get(prefix + "TOKEN") or None
         auth = _HolonAuth(options.override, token)
         return {"endpoint": endpoint, "http_client": partial(http_client, auth=auth)}
 

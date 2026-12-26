@@ -58,19 +58,24 @@ async def test_started_task_lifecycle_cancellation_refusals_and_holon_routing(
     app = reports()
     async with behind_holon(monkeypatch, reports=app) as (apps, holon):
         monkeypatch.setenv("REPORTS_MCP_TOKEN", "for the app itself")
-        ada = apps.act_as("ada")
-        run = await hc.start(ada.reports.export_orders, store="sf")
-        sent = holon.seen[-1][2]
-        assert sent["x-holon-subject"] == "ada" and "authorization" not in sent
-        assert await run.status() == hc.Working(None)
-        assert await apps.reports.tasks.get(run.id)
-        assert await apps.reports.events.list() == []
-        later = hc.task(apps.reports.export_orders, run.id)
-        assert later == run
-        waiting = asyncio.create_task(later.result())
-        app.go.set()
-        sf = {"url": "https://files.test/sf"}
-        assert await waiting == sf and await run.status() == hc.Done(sf)
+        # Holon-routed calls work via HOLON_APPS_URL even without <NAME>_MCP_URL.
+        with monkeypatch.context() as env:
+            env.delenv("REPORTS_MCP_URL")
+            ada = apps.act_as("ada")
+            run = await hc.start(ada.reports.export_orders, store="sf")
+            sent = holon.seen[-1][2]
+            assert sent["x-holon-subject"] == "ada" and "authorization" not in sent
+            assert await run.status() == hc.Working(None)
+            assert await apps.reports.tasks.get(run.id)
+            assert await apps.reports.events.list() == []
+            later = hc.task(apps.reports.export_orders, run.id)
+            assert later == run
+            waiting = asyncio.create_task(later.result())
+            app.go.set()
+            sf = {"url": "https://files.test/sf"}
+            assert await waiting == sf and await run.status() == hc.Done(sf)
+            with pytest.raises(RuntimeError, match="REPORTS_MCP_URL"):
+                await apps.reports.export_orders(store="la")
         la = await apps.reports.export_orders(store="la")
         assert la == {"url": "https://files.test/la"}
 

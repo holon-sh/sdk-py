@@ -298,6 +298,18 @@ def _loaded_with(function: Callable[..., Any]) -> Any:
     return getattr(inspect.unwrap(function), "__globals__", None)
 
 
+def _has_decorator_above(function: Callable[..., Any]) -> bool:
+    # https://docs.python.org/3/reference/datamodel.html#codeobject.co_firstlineno
+    caller = inspect.currentframe()
+    while caller and caller.f_globals is globals():
+        caller = caller.f_back
+    code = getattr(inspect.unwrap(function), "__code__", None)
+    if not caller or not code or caller.f_code.co_filename != code.co_filename:
+        return False
+    last = max(line for *_, line in code.co_lines() if line)
+    return bool(code.co_firstlineno < caller.f_lineno <= last)
+
+
 class _Fn:
     def __init__(self, offer: Callable[..., Tool], changed: Callable[[], None]) -> None:
         self._offer = offer
@@ -326,7 +338,8 @@ class _Fn:
 
             guarded = _guarded(effect, function, self._changed)
             made: Callable[..., Any] = refuse if confirm else guarded
-            made.__holon__ = self._offer(effect, guarded, confirm, **options)  # type: ignore[attr-defined]
+            made.__holon__ = tool = self._offer(effect, guarded, confirm, **options)  # type: ignore[attr-defined]
+            tool.fn_metadata.outermost = not _has_decorator_above(function)  # type: ignore[attr-defined]
             return made
 
         return decorate
@@ -626,6 +639,7 @@ class _Function(FuncMetadata):
     start: _Start | None = None
     get: _Get | None = None
     cancel: _Cancel | None = None
+    outermost: bool = True
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
@@ -746,8 +760,9 @@ def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _St
     def decorate(function: _Starts) -> _Starts:
         name = function.__name__
         tool: Tool | None = getattr(function, "__holon__", None)
-        if tool is None:
-            raise TypeError(f"{name}: put task above app.fn, which declares it.")
+        inner = getattr(function, "__wrapped__", None)
+        if tool is None or hasattr(inner, "__holon__"):
+            raise TypeError(f"{name}: put task right above app.fn, which declares it.")
         if typing.get_type_hints(function)["return"] is not str:
             raise TypeError(
                 f"{name}: with task, return the id of the task that it starts, "
@@ -757,6 +772,7 @@ def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _St
         output, declared.returns, declared.output_schema = _output(name, values[0])
         declared.wrap_output = output == "value"
         declared.get, declared.cancel = get, cancel
+        declared.outermost = not _has_decorator_above(function)
         assert tool.meta is not None
         tool.meta["sh.holon/fn"] |= {"output": output, "task": True}
         return function
@@ -1297,12 +1313,6 @@ class App:
             )
             extensions.append(apps)
         lifespan, tools = self._lifespan, list(self._tools.values())
-        for tool in tools:
-            bound = _loaded_with(tool.fn).get(tool.name)
-            if hasattr(getattr(bound, "__wrapped__", None), "__holon__"):
-                raise TypeError(
-                    f"{tool.name}: only task goes above app.fn; put other decorators below it."
-                )
         if any(marks_file(tool.parameters) for tool in tools):
             extensions.append(files := Files(tools))
             middleware.append(files.list_tools)
@@ -1311,11 +1321,12 @@ class App:
             for tool in tools
             if isinstance(tool.fn_metadata, _Function)
         }
-        if sources := {
-            name: each.start for name, each in declared.items() if each.start
-        }:
+        for name, it in declared.items():
+            if not it.outermost:
+                raise TypeError(f"{name}: only task goes above app.fn.")
+        if sources := {name: it.start for name, it in declared.items() if it.start}:
             extensions.append(events := _Events(sources))
-        if tasks := {name: each for name, each in declared.items() if each.get}:
+        if tasks := {name: it for name, it in declared.items() if it.get}:
             extensions.append(_Tasks(tasks, self._changes.tell))
         server = _Server(
             **self._options,

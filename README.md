@@ -130,8 +130,7 @@ async def cancel_export(ctx: Context, id: str) -> None:
     await stop_export(id, ctx.principal)
 
 
-# cancel is optional
-@task(get=export_state, cancel=cancel_export)
+@task(get=export_state, cancel=cancel_export)  # cancel is optional
 @app.fn.write(destructive=False)
 async def export_orders(ctx: Context, store: str) -> str:
     """Export a store's orders to a file."""
@@ -141,7 +140,7 @@ async def export_orders(ctx: Context, store: str) -> str:
 
 The task is the app's own: neither Holon nor this package keeps, retries or ends it. So the app decides who may ask about it, what a deploy does to the work, and when to forget it. MCP requires an id that nobody can guess, such as `str(uuid4())`. The request is over while the work goes on, so the work calls other apps with [`act_as(...)` or `as_app()`](#acting-on-behalf-of-a-user-or-the-app), and `await app.changed()` tells [watchers](#watching-a-read) that it has ended.
 
-Callers see a function that returns an `Export`. They can wait for it, or `start` it and come back with the task's id, as the app `admin` does here:
+Callers see a function that returns an `Export`. `await apps.reports.export_orders(store=store)` waits for it. They can also `start` it and come back with the task's id, as the app `admin` does here:
 
 ```python
 # admin/server.py
@@ -150,14 +149,6 @@ from holon.apps import apps  # typed clients of the apps that admin requires
 from holon.client import Done, Task, start
 
 app = App()
-
-
-@app.fn.write(destructive=False)
-async def export_now(store: str) -> str:
-    """Export a store's orders and wait for the file."""
-    # Starts it, and asks until it has ended.
-    export = await apps.reports.export_orders(store=store)
-    return export["url"]
 
 
 @app.fn.write(destructive=False)
@@ -170,8 +161,7 @@ async def start_export(store: str) -> str:
 @app.fn.read
 async def get_export(export_id: str) -> str | None:
     """The file of an export, or null while it still runs."""
-    # The id is the one that start_export returned.
-    run = Task(apps.reports.export_orders, export_id)
+    run = Task(apps.reports.export_orders, export_id)  # the id from start_export
     state = await run.status()  # asks once; `await run.result()` waits for the end
     return state.value["url"] if isinstance(state, Done) else None
 

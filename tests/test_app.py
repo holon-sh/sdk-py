@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from functools import partial
+from functools import cache, partial
 from operator import attrgetter, methodcaller
 from pathlib import Path
 from types import SimpleNamespace
@@ -451,11 +451,6 @@ def größe() -> str:
     return ""
 
 
-def counting() -> int:
-    """Count."""
-    return 1
-
-
 def exported(ctx: Context, id: str) -> Completed[str]:
     return Completed(id)
 
@@ -549,9 +544,10 @@ def bad_header(
         (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
-        (lambda _: task(get=exported)(giving()), "put task above app.fn"),
+        (lambda _: task(get=exported)(giving()), "task right above app.fn"),
+        (lambda fn: task(get=exported)(cache(fn.read(giving()))), "right above app.fn"),
         (lambda fn: task(get=lambda ctx, id: None)(fn.read(giving())), "Completed"),
-        (lambda fn: task(get=exported)(fn.read(counting)), "return the id of the task"),
+        (lambda fn: task(get=exported)(fn.read(giving(int))), "the id of the task"),
         (lambda fn: fn.write(now=lambda: 1)(giving()), "now is for app.fn.read"),
         (lambda _: taking(Cursor | None), "is the parameter since"),
     ],
@@ -563,10 +559,15 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
         declare(offering().fn)
 
 
-def test_a_decorator_above_app_fn_is_refused_when_the_app_starts(monkeypatch):
+def test_a_decorator_above_app_fn_is_refused_when_the_app_starts():
     app = offering()
-    above = functools.cache(app.fn.read(giving()))
-    monkeypatch.setitem(globals(), "give", above)
+
+    @cache
+    @app.fn.read
+    def give() -> str:
+        """Give."""
+        return ""
+
     with pytest.raises(TypeError, match="give: only task goes above app.fn"):
         _ = app.server
 

@@ -111,6 +111,12 @@ class _Ended(Exception):
         self.error = MCPError.from_error_data(error)
 
 
+def _late(name: str) -> RequestTimeoutError:
+    return RequestTimeoutError(
+        REQUEST_TIMEOUT, f"The subscription to {name} timed out."
+    )
+
+
 class _Stream:
     """Keeps a subscription's connection, and opens another from the last cursor when it is lost."""
 
@@ -120,11 +126,9 @@ class _Stream:
         opening: Opening,
         cursor: str | None,
         ahead: MemoryObjectSendStream[_Next],
-        timeout: float | None,
     ) -> None:
         self._name, self._opening, self._ahead = name, opening, ahead
-        self._cursor, self._timeout = cursor, timeout
-        self._active = False
+        self._cursor, self._active = cursor, False
         self.opened: asyncio.Future[str | None] = (
             asyncio.get_running_loop().create_future()
         )
@@ -142,9 +146,15 @@ class _Stream:
                     self._fail(ended.error)
                     return
                 except Exception as error:  # noqa: BLE001
-                    if not self.opened.done() or not passing(error):
+                    if not passing(error):
                         self._fail(error)
                         return
+                    if not self.opened.done() and not waits.count:
+                        _logger.warning(
+                            "%s: subscribing failed and is tried again until it works: %r",
+                            self._name,
+                            error,
+                        )
                 if self._active and now() - started > _STEADY:
                     waits = Waits()
                 await waits.next()
@@ -157,7 +167,7 @@ class _Stream:
 
     async def _relay(self, frames: Frames) -> None:
         longest, now = 3 * _HEARTBEAT, asyncio.get_running_loop().time
-        until = now() + (self._timeout or longest)
+        until = now() + longest
         while True:
             if self._active:
                 until = now() + longest
@@ -165,9 +175,7 @@ class _Stream:
                 async with asyncio.timeout_at(until):
                     frame = await anext(frames, None)
             except TimeoutError:
-                raise RequestTimeoutError(
-                    REQUEST_TIMEOUT, f"The subscription to {self._name} timed out."
-                ) from None
+                raise _late(self._name) from None
             if frame is None:
                 if not self.opened.done():
                     raise RuntimeError(
@@ -289,13 +297,15 @@ async def subscribed(
 ) -> Subscription[Any]:
     """Return a subscription once the server confirms it, within ``timeout`` seconds.
 
-    Without a ``cursor``, it starts from now.
+    It waits for a server that is away. Without a ``cursor``, it starts from now.
     """
     send, receive = anyio.create_memory_object_stream[_Next](_AHEAD)
-    stream = _Stream(name, opening, cursor, send, timeout)
+    stream = _Stream(name, opening, cursor, send)
     reading = asyncio.create_task(stream.run())
     try:
-        await asyncio.shield(stream.opened)
+        if not (await asyncio.wait([stream.opened], timeout=timeout))[0]:
+            raise _late(name)
+        stream.opened.result()
     except BaseException:
         receive.close()
         reading.cancel()

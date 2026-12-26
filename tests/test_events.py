@@ -186,6 +186,25 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
 
 
 @asynchronous
+async def test_a_subscription_waits_for_an_app_that_is_away_and_says_so_once(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(random, "uniform", lambda *_: 0)
+    down = ("fail", MCPError(INTERNAL_ERROR, "Starting"))
+    app, asked = scripted([down], [down], [active("a"), happened("b", 1), HOLD])
+    async with served(app) as origin:
+        bound = {"shop": {"endpoint": f"{origin}/mcp"}}
+        shop = index(Link({"name": "c", "version": "1"}, bound), {"shop": []}).shop
+        placed = await shop.events.subscribe("order_placed")
+        assert placed.cursor == "a"
+        assert (await anext(placed)).data == 1
+        await placed.aclose()
+    assert len(asked) == 3
+    (warned,) = caplog.records
+    assert "shop.order_placed: subscribing failed" in warned.getMessage()
+
+
+@asynchronous
 async def test_a_subscription_that_cannot_begin_is_raised():
     late = ("error", {"error": {"code": -32603, "message": "Late"}})
     app, asked = scripted([("wait", 0.15), late, ("wait", 0.15), active("a"), HOLD])

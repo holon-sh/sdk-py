@@ -109,6 +109,8 @@ async def test_what_is_not_a_task_is_not_started_and_does_not_run(monkeypatch):
     async with behind_holon(monkeypatch, reports=app) as (apps, _):
         with pytest.raises(TypeError, match="not declared with task=True"):
             await hc.start(apps.reports.pack, store="sf")
+        with pytest.raises(TypeError, match="not declared with task=True"):
+            hc.task(apps.reports.pack, ID)
 
         module = generated({"name": "export_orders", "inputSchema": {"type": "object"}})
         own = type("Client", (hc.Own, module), {})("reports", module)

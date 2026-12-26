@@ -918,7 +918,7 @@ class _Remote(Generic[Output]):
     def of(
         cls,
         use: str,
-        need: Literal["task", "read", "now"] | None,
+        need: Literal["task", "read", "now"],
         function: Callable[..., Coroutine[Any, Any, Output]],
         /,
         *args: Any,
@@ -932,17 +932,16 @@ class _Remote(Generic[Output]):
             raise TypeError(
                 f"{client._name}.{name} is this app's own: {use} takes a function of another app."
             )
-        if need is not None:
-            marks = client._peer.marks(name)
-            declared, how = {
-                "task": ("task" in marks, "task=True"),
-                "read": (marks.get("effect") == "read", "app.fn.read"),
-                "now": ("now" in marks, "now"),
-            }[need]
-            if not declared:
-                raise TypeError(
-                    f"{client._name}.{name} is not declared with {how} in the contract that holon.apps was generated from."
-                )
+        marks = client._peer.marks(name)
+        declared, how = {
+            "task": ("task" in marks, "task=True"),
+            "read": (marks.get("effect") == "read", "app.fn.read"),
+            "now": ("now" in marks, "now"),
+        }[need]
+        if not declared:
+            raise TypeError(
+                f"{client._name}.{name} is not declared with {how} in the contract that holon.apps was generated from."
+            )
         return cls(client._peer, generated, method, name), sent
 
     @property
@@ -1000,7 +999,7 @@ def task(
     /,
 ) -> Task[Output]:
     """Return the task that :func:`start` started, from its ``id`` and the function it runs. This asks nothing."""
-    remote, _ = _Remote.of("task", None, function)
+    remote, _ = _Remote.of("task", "task", function)
     return Task(task_id, remote)
 
 

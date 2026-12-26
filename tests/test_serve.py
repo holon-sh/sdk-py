@@ -12,7 +12,7 @@ from typing import Annotated, ClassVar
 import httpx2
 import pytest
 from generated import index
-from helpers import asynchronous, served, txn_token
+from helpers import IDENTITY, asynchronous, served, tool_def, txn_token
 from mcp import Client
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -45,14 +45,6 @@ AGENT = {"sub": "agent", "act": {"sub": "scheduler"}}
 TOKEN, CALLER = "txn-token", "x-holon-caller"
 REPORTER = "session/reporter"
 TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-IDENTITY = {"name": "caller", "version": "1"}
-
-
-def tool(name, **properties):
-    return {
-        "name": name,
-        "inputSchema": {"type": "object", "properties": properties},
-    }
 
 
 async def call(url, name, headers):
@@ -207,7 +199,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         await during(context, start)
 
     ann, anonymous = txn_token(**PERSON), txn_token()
-    servers = {"peer": [tool("ping"), tool("fail")]}
+    servers = {"peer": [tool_def("ping"), tool_def("fail")]}
     apps = index(Link(IDENTITY), servers)
     nobody = (None, None, None, "Bearer secret")
     async with served(recording) as peer_origin:
@@ -323,7 +315,7 @@ async def test_x_mcp_header_params_are_sent_on_tool_calls():
     tenant = {"type": "string", "x-mcp-header": "Tenant"}
     async with connect(server) as client:
         link = Link(IDENTITY, {"routed": client.binding})
-        apps = index(link, {"routed": [tool("query", tenant=tenant)]})
+        apps = index(link, {"routed": [tool_def("query", {"tenant": tenant})]})
         await apps.routed.query(tenant="acme")
     assert seen == ["acme"]
 
@@ -452,8 +444,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
             kept.append(asyncio.create_task(reached.peer.slow(name=name)))
         await asyncio.wait(kept)
 
-    listed = {"name": "slow", "inputSchema": {"type": "object"}}
-    apps = index(Link(IDENTITY), {"peer": [listed]})
+    apps = index(Link(IDENTITY), {"peer": [tool_def("slow")]})
     monkeypatch.setenv("HOLON_PLATFORM", "1")
     async with served(_asgi(App(peer))) as at, served(_asgi(App(app))) as origin:
         monkeypatch.setenv("PEER_MCP_URL", f"{at}/mcp")

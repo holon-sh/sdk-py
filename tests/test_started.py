@@ -4,9 +4,8 @@ import asyncio
 import random
 
 import pytest
-from generated import generated, index
-from helpers import asgi_binding, asynchronous, behind_holon
-from mcp.server.lowlevel import Server
+from generated import generated
+from helpers import asynchronous, behind_holon, peer_apps, tool_def
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR
 from typing_extensions import TypedDict
@@ -110,7 +109,7 @@ async def test_what_is_not_a_task_is_not_started_and_does_not_run(monkeypatch):
         with pytest.raises(TypeError, match="not declared with task=True"):
             await hc.start(apps.reports.pack, store="sf")
 
-        module = generated({"name": "export_orders", "inputSchema": {"type": "object"}})
+        module = generated(tool_def("export_orders"))
         own = type("Client", (hc.Own, module), {})("reports", module)
         with pytest.raises(TypeError, match=r"reports.export_orders is this app's own"):
             hc.task(own.export_orders, ID)
@@ -172,30 +171,24 @@ def scripted(*replies):
             raise ans
         return ans
 
-    server = Server("holon")
-    server.middleware.insert(0, reply)
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
-    link = hc.Link({"name": "caller", "version": "1"}, {"reports": asgi_binding(app)})
     out = {
         "type": "object",
         "properties": {"url": {"type": "string"}},
         "required": ["url"],
     }
-    export = {
-        "name": "export_orders",
-        "inputSchema": {"type": "object"},
-        "outputSchema": out,
-        "annotations": {"sh.holon/fn": {"effect": "write", "task": True}},
-    }
-    return app.router.lifespan_context(app), index(link, {"reports": [export]}).reports
+    export = tool_def(
+        "export_orders",
+        outputSchema=out,
+        annotations={"sh.holon/fn": {"effect": "write", "task": True}},
+    )
+    return peer_apps("reports", reply, [export])
 
 
 @pytest.mark.parametrize("ending, raised", ENDINGS.values(), ids=ENDINGS)
 @asynchronous
 async def test_each_way_a_task_can_end_has_its_own_error(ending, raised):
-    serving, reports = scripted(told("working", statusMessage="Half way"), ending)
-    async with serving:
-        run = hc.task(reports.export_orders, ID)
+    async with scripted(told("working", statusMessage="Half way"), ending) as apps:
+        run = hc.task(apps.reports.export_orders, ID)
         assert await run.status() == hc.Working("Half way")
         with pytest.raises(raised) as error:
             await run.result()
@@ -216,7 +209,7 @@ async def test_task_start_limit_retries_and_poll_interval(monkeypatch):
     async def record_sleep(seconds):
         sleeps.append(seconds)
 
-    serving, reports = scripted(
+    async with scripted(
         MCPError(-32025, FAILURE, {"limit": "tasks"}),
         *restarting,
         told("working", pollIntervalMs=0),
@@ -224,14 +217,15 @@ async def test_task_start_limit_retries_and_poll_interval(monkeypatch):
         *restarting,
         done,
         *[MCPError(INTERNAL_ERROR, "Down")] * 11,
-    )
-    async with serving:
+    ) as apps:
         with pytest.raises(hc.TaskLimitError) as limited:
-            await hc.start(reports.export_orders)
+            await hc.start(apps.reports.export_orders)
         assert limited.value.limit == "tasks"
         with monkeypatch.context() as env:
             env.setattr(asyncio, "sleep", record_sleep)
-            assert await hc.task(reports.export_orders, ID).result() == {"url": "u"}
+            assert await hc.task(apps.reports.export_orders, ID).result() == {
+                "url": "u"
+            }
             with pytest.raises(MCPError, match="Down"):
-                await hc.task(reports.export_orders, ID).result()
+                await hc.task(apps.reports.export_orders, ID).result()
     assert sleeps[:8] == [0, 0, 0, 1.0, 0.25, 0, 0, 0]

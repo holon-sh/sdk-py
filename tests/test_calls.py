@@ -2,9 +2,14 @@ import asyncio
 
 import pytest
 from generated import generated, index
-from helpers import asgi_binding, asynchronous
+from helpers import (
+    IDENTITY,
+    asgi_binding,
+    asynchronous,
+    middleware_app,
+    tool_def,
+)
 from mcp import RequestTimeoutError
-from mcp.server.lowlevel import Server
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -12,23 +17,12 @@ from holon.client import App, Link, Own, ToolCall, ToolCallError, Unread, prepar
 from holon.ext.files import File
 from holon.testing import decline
 
-IDENTITY, FILES = {"name": "planner", "version": "1"}, "io.modelcontextprotocol/files"
-
-
-def tool(name, props=None):
-    return {"name": name, "inputSchema": {"type": "object", "properties": props or {}}}
+FILES = {"io.modelcontextprotocol/files": {"maxInlineBytes": 1024}}
 
 
 def page(name, props=None, **more):
     base = {"resultType": "complete", "ttlMs": 0, "cacheScope": "public"}
-    return {**base, "tools": [tool(name, props)], **more}
-
-
-def answering(middleware):
-    server = Server("peer")
-    server.extensions[FILES] = {"maxInlineBytes": 1024}
-    server.middleware.insert(0, middleware)
-    return server.streamable_http_app(stateless_http=True, json_response=True)
+    return {**base, "tools": [tool_def(name, props)], **more}
 
 
 @asynchronous
@@ -39,10 +33,10 @@ async def test_prepared_calls_travel_as_data_and_reject_misuse():
         received.append((ctx.params["name"], ctx.params["arguments"]))
         return {"resultType": "complete", "content": []}
 
-    app = answering(record)
+    app = middleware_app("peer", record, extensions=FILES)
     bindings = dict.fromkeys(("approvals", "planner"), asgi_binding(app))
-    apps = index(Link(IDENTITY, bindings), {"approvals": [tool("request")]})
-    week = generated(tool("plan.week"))
+    apps = index(Link(IDENTITY, bindings), {"approvals": [tool_def("request")]})
+    week = generated(tool_def("plan.week"))
     own = type("Client", (Own, week), {})("planner", week)
     planner = App(Link(IDENTITY, bindings), "planner")
     args = dict.fromkeys(("listed", "method", "name", "self", "tool"), 12)
@@ -93,10 +87,10 @@ async def test_pagination_file_calls_and_timeouts():
             return {"resultType": "complete", "content": []}
         return await call_next(ctx)
 
-    app = answering(handle)
+    app = middleware_app("peer", handle, extensions=FILES)
     link = Link(IDENTITY, {"files": asgi_binding(app)})
     files = App(link, "files")
-    slow = index(link, {"files": [tool("health")]}).using(timeout=0.05).files
+    slow = index(link, {"files": [tool_def("health")]}).using(timeout=0.05).files
     save = "save", {"file": File(b"hi", name="a.txt")}
     async with app.router.lifespan_context(app):
         assert [t.name for t in await files.tools.list()] == ["health", "save"]
@@ -140,7 +134,7 @@ async def test_a_server_that_keeps_asking_raises_the_question():
         "requestState": "asked",
     }
     link = Link(IDENTITY, {"orders": asgi_binding(asgi)})
-    apps = index(link, {"orders": [tool("refund")]})
+    apps = index(link, {"orders": [tool_def("refund")]})
     replies[:] = [asking] * 11
     with pytest.raises(ToolCallError) as capped:
         await apps.using(elicit=decline).orders.refund()

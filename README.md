@@ -126,7 +126,7 @@ async def export_orders(store: str) -> Export:
 # admin/server.py
 from holon.app import App
 from holon.apps import apps  # typed clients of the apps that admin requires
-from holon.client import Done, start, task
+from holon.client import Working, start, task
 
 app = App()
 
@@ -150,7 +150,9 @@ async def get_export(export_id: str) -> str | None:
     """The file of an export, or null while it still runs."""
     run = task(apps.reports.export_orders, export_id)
     state = await run.status()  # asks once; `await run.result()` waits for the end
-    return state.value["url"] if isinstance(state, Done) else None
+    if isinstance(state, Working):
+        return None
+    return state.value["url"]
 
 
 @app.fn.write
@@ -161,7 +163,35 @@ async def stop_export(export_id: str) -> None:
 
 The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone.
 
-A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what else became of it: `ToolCallError` when the function failed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
+A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends.
+
+`result` and `status` raise what a call of the function raises, such as a `ToolCallError` when it failed. A task that has no answer, and never will have one, raises a `TaskEnded`, and its id can be forgotten. The message says why:
+
+- Somebody cancelled it. `cancelled` is `True` then, and `False` for the others.
+- A crash, a deploy or a restart cut it, or it ran for too long. What it did before that is unknown.
+- Its result is too large to keep.
+- Holon has no such task for you: its result expired, or someone else started it.
+
+A `TaskEnded` is a `ToolError`, which reaches the caller of a function that does not catch it. So `get_export` above needs no code for it: its caller reads, for example, "reports.export_orders: the task was cancelled". To do something else, catch it:
+
+```python
+# admin/server.py, continued
+from holon.client import TaskEnded
+
+
+@app.fn.write(destructive=False)
+async def restart_export(export_id: str, store: str) -> str:
+    """The id of an export, or of a new one if that one was cut."""
+    try:
+        await task(apps.reports.export_orders, export_id).status()
+    except TaskEnded as ended:
+        if ended.cancelled:
+            raise
+        return await start_export(store)
+    return export_id
+```
+
+`start` raises a `TaskLimitError` when too many tasks are running, and a `NotATask` when the function is not a task. Nothing ran then.
 
 ### Watching a read
 
@@ -225,7 +255,7 @@ A subscription reconnects by itself. `apps.shop.events.subscribe("order_placed",
 
 ## Acting on behalf of a user or the app
 
-Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, say so on the set of apps:
+Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request, after which a call raises a `ToolError` that says so). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends, say so on the set of apps:
 
 ```python
 await apps.act_as(subject).agent.run(prompt=prompt)

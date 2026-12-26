@@ -61,32 +61,24 @@ class NotATask(_TaskError):
     """Raised by ``start`` when the function is no longer declared with ``task=True``. It did not run."""
 
 
-class TaskCancelled(_TaskError):
-    """The task was cancelled, and its function has returned."""
-
-
-class TaskInterrupted(_TaskError):
-    """A crash, a deploy or a restart cut the task. What it had done by then is unknown."""
-
-
-class TaskTimedOut(TaskInterrupted):
-    """The task was cut because it ran for longer than Holon allows."""
-
-
-class TaskGone(_TaskError):
-    """No task of this caller has that id. It may have expired."""
-
-
 class TaskLimitError(_TaskError):
-    """Holon refused the task, or its result.
+    """Raised by ``start`` when too many tasks are running. The function did not run."""
+
+
+class TaskEnded(_TaskError):
+    """The task has no answer and never will have one, so its id can be forgotten.
+
+    The message says why: somebody cancelled it, a crash or a deploy cut it, it ran for too long, its
+    result was too large to keep, or Holon has no such task of this caller. As a ``ToolError`` it
+    reaches the caller of a function that does not catch it.
 
     Attributes:
-        limit: ``"tasks"`` when too many are running, and ``"result"`` when what the function
-            returned is too large to keep.
+        cancelled: Whether somebody cancelled it. How much the function did before it ended is
+            unknown either way.
     """
 
-    def __init__(self, message: str, limit: str) -> None:
-        self.limit = limit
+    def __init__(self, message: str, *, cancelled: bool = False) -> None:
+        self.cancelled = cancelled
         super().__init__(message)
 
 

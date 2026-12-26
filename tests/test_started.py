@@ -17,16 +17,14 @@ from holon.client import (
     Link,
     NotATask,
     Own,
-    TaskCancelled,
-    TaskGone,
-    TaskInterrupted,
+    TaskEnded,
     TaskLimitError,
-    TaskTimedOut,
     ToolCallError,
     Working,
     start,
     task,
 )
+from holon.testing import connect
 
 
 class Export(TypedDict):
@@ -104,8 +102,9 @@ async def test_a_task_ends_as_cancelled_once_its_function_has_returned(monkeypat
         assert await run.status() == Working(None)
         assert app.log == ["stopping sf"]
         app.tidied.set()
-        with pytest.raises(TaskCancelled, match="reports.export_orders"):
+        with pytest.raises(TaskEnded, match="reports.export_orders") as ended:
             await run.result()
+        assert ended.value.cancelled
     assert app.log == ["stopping sf", "stopped sf"]
 
 
@@ -120,10 +119,39 @@ async def test_a_refusal_is_raised_by_the_task_it_ends(monkeypatch):
         app.go.set()
         with pytest.raises(ToolCallError, match="The store closed"):
             await run.result()
-        gone = task(apps.reports.export_orders, "unknown")
-        for ask in (gone.status, gone.result, gone.cancel):
-            with pytest.raises(TaskGone, match="Task not found"):
-                await ask()
+        for run, why in {"unknown": "Task not found", "": "empty id"}.items():
+            gone = task(apps.reports.export_orders, run)
+            for ask in (gone.status, gone.result, gone.cancel):
+                with pytest.raises(TaskEnded, match=why) as ended:
+                    await ask()
+                assert not ended.value.cancelled
+
+
+@asynchronous
+async def test_why_a_task_has_no_answer_reaches_the_caller_of_a_function_between(
+    monkeypatch,
+):
+    app = reports()
+    shop = App("com.example/shop", version="1", description="Shop")
+    async with behind_holon(monkeypatch, reports=app) as (apps, _):
+
+        @shop.fn.read
+        async def get_export(run: str) -> str | None:
+            """The file of an export, or null while it still runs."""
+            state = await task(apps.reports.export_orders, run).status()
+            return None if isinstance(state, Working) else state.value["url"]
+
+        run = await start(apps.reports.export_orders, store="sf")
+        await run.cancel()
+        app.tidied.set()
+        with pytest.raises(TaskEnded):
+            await run.result()
+        whys = {run.id: "the task was cancelled", "unknown": "Task not found"}
+        async with connect(shop) as person:
+            for run_id, why in whys.items():
+                told = await person.tools.call("get_export", {"run": run_id})
+                assert told.is_error
+                assert f"reports.export_orders: {why}" in told.content[0].text
 
 
 @asynchronous
@@ -163,20 +191,14 @@ def failed(code, **data):
     return told("failed", error={"code": code, "message": FAILURE, "data": data})
 
 
-QUESTION = {
-    "method": "elicitation/create",
-    "params": {"message": "Sure?", "requestedSchema": {"type": "object"}},
-}
 ENDINGS = {
-    "interrupted": (failed(-32603, reason="interrupted"), TaskInterrupted),
-    "timed out": (failed(-32603, reason="timed_out"), TaskTimedOut),
-    "too large": (failed(-32025, limit="result"), TaskLimitError),
-    "refused by the app": (failed(-32603, reason="refused", status=403), MCPError),
+    "cancelled": (told("cancelled"), TaskEnded),
+    "interrupted": (failed(-32603, reason="interrupted"), TaskEnded),
+    "timed out": (failed(-32603, reason="timed_out"), TaskEnded),
+    "too large": (failed(-32603, reason="too_large"), TaskEnded),
+    "a reason of a later Holon": (failed(-32603, reason="new"), TaskEnded),
     "an error of the app": (failed(-32002), MCPError),
-    "a question": (
-        told("input_required", inputRequests={"q": QUESTION}),
-        ToolCallError,
-    ),
+    "an internal error of the app": (failed(-32603), MCPError),
     "an answer that the contract does not allow": (
         told("completed", result={"content": [], "structuredContent": {"url": 1}}),
         ValueError,
@@ -213,7 +235,9 @@ def scripted(*replies):
 
 @pytest.mark.parametrize("ending, raised", ENDINGS.values(), ids=ENDINGS.keys())
 @asynchronous
-async def test_each_way_a_task_can_end_has_its_own_error(ending, raised):
+async def test_a_task_without_an_answer_is_ended_and_one_that_failed_raises_as_a_call(
+    ending, raised
+):
     serving, reports = scripted(told("working", statusMessage="Half way"), ending)
     async with serving:
         run = task(reports.export_orders, ID)
@@ -221,8 +245,8 @@ async def test_each_way_a_task_can_end_has_its_own_error(ending, raised):
         with pytest.raises(raised) as error:
             await run.result()
     assert type(error.value) is raised
-    if raised is TaskLimitError:
-        assert error.value.limit == "result"
+    if raised is TaskEnded:
+        assert error.value.cancelled == (ending["status"] == "cancelled")
     if raised is MCPError:
         assert error.value.error.model_dump() == ending["error"]
 
@@ -231,9 +255,8 @@ async def test_each_way_a_task_can_end_has_its_own_error(ending, raised):
 async def test_a_start_that_finds_too_many_running_is_refused():
     serving, reports = scripted(MCPError(-32025, FAILURE, {"limit": "tasks"}))
     async with serving:
-        with pytest.raises(TaskLimitError) as error:
+        with pytest.raises(TaskLimitError, match=FAILURE):
             await start(reports.export_orders)
-    assert error.value.limit == "tasks"
 
 
 @asynchronous

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Generic, NoReturn, Protocol, TypeVar
+from typing import Any, Generic, Protocol, TypeVar
 
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -13,16 +13,12 @@ from mcp.types import (
     INVALID_PARAMS,
     CallToolResult,
     ErrorData,
-    InputRequiredResult,
 )
 
 from holon._errors import (
     NotATask,
-    TaskCancelled,
-    TaskGone,
-    TaskInterrupted,
+    TaskEnded,
     TaskLimitError,
-    TaskTimedOut,
     ToolCallError,
     passing,
 )
@@ -31,7 +27,6 @@ from holon._tasks import (
     CompletedTask,
     DetailedTask,
     FailedTask,
-    InputRequiredTask,
 )
 from holon._waits import Waits
 
@@ -43,6 +38,7 @@ _LIMITED = -32025
 _PATIENCE = 10
 """How many times in a row Holon may fail to answer about a task before that is raised."""
 
+Asked = TypeVar("Asked")
 Output = TypeVar("Output")
 Output_co = TypeVar("Output_co", covariant=True)
 
@@ -79,9 +75,8 @@ class Task(Generic[Output]):
 
     The work goes on without this object. ``id`` is safe to store, and ``task`` makes another from it.
 
-    ``result`` and ``status`` raise how the task ended when it did not return a value:
-    :class:`ToolCallError` if the function failed, :class:`TaskCancelled`, :class:`TaskInterrupted`,
-    :class:`TaskTimedOut`, :class:`TaskLimitError` or :class:`TaskGone`.
+    ``result`` and ``status`` raise what a call of the function raises, such as :class:`ToolCallError`
+    if it failed, and :class:`TaskEnded` if the task has no answer and never will have one.
     """
 
     id: str
@@ -110,41 +105,36 @@ class Task(Generic[Output]):
 
     async def cancel(self) -> None:
         """Ask the function to stop. The task is cancelled once the function has returned, unless it finished anyway."""
-        try:
-            await self._held.cancel(self.id)
-        except MCPError as error:
-            self._refused(error)
+        await self._ask(self._held.cancel)
 
     async def _get(self) -> DetailedTask:
-        try:
-            return await self._held.get(self.id)
-        except MCPError as error:
-            self._refused(error)
+        return await self._ask(self._held.get)
 
-    def _refused(self, error: MCPError) -> NoReturn:
-        if error.error.code != INVALID_PARAMS:
-            raise error
-        raise TaskGone(f"{self._label}: {error}") from error
+    async def _ask(self, ask: Callable[[str], Awaitable[Asked]]) -> Asked:
+        if not self.id:  # It goes in a header too, which must not be empty.
+            raise TaskEnded(f"{self._label}: no task has an empty id")
+        try:
+            return await ask(self.id)
+        except MCPError as error:
+            if error.error.code != INVALID_PARAMS:
+                raise
+            raise TaskEnded(f"{self._label}: {error}") from error
 
     @property
     def _label(self) -> str:
         return f"{self._held.app}.{self._held.name}"
 
     async def _state(self, task: DetailedTask) -> Done[Output] | Working:
-        app, name = self._held.app, self._held.name
         match task:
             case CompletedTask(result=result) if result.is_error:
-                raise ToolCallError(app, name, result)
+                raise ToolCallError(self._held.app, self._held.name, result)
             case CompletedTask(result=result):
                 return Done(await self._held.decode(result))
             case FailedTask(error=error):
                 raise _ending(error, self._label)
             case CancelledTask():
-                raise TaskCancelled(f"{self._label} was cancelled.")
-            case InputRequiredTask(input_requests=asked):
-                raise ToolCallError(
-                    app, name, InputRequiredResult(input_requests=asked)
-                )
+                message = f"{self._label}: the task was cancelled"
+                raise TaskEnded(message, cancelled=True)
             case _:
                 return Working(task.status_message)
 
@@ -154,14 +144,9 @@ def _said(error: ErrorData, key: str) -> Any:
 
 
 def _ending(error: ErrorData, label: str) -> Exception:
-    said = f"{label}: {error.message}"
-    if error.code == _LIMITED and (limit := _said(error, "limit")):
-        return TaskLimitError(said, str(limit))
-    reason = _said(error, "reason") if error.code == INTERNAL_ERROR else None
-    if reason == "timed_out":
-        return TaskTimedOut(said)
-    if reason == "interrupted":
-        return TaskInterrupted(said)
+    """A failed task's error: ``TaskEnded`` where Holon gives the reason, and otherwise the app's own, as from a call."""
+    if error.code == INTERNAL_ERROR and isinstance(_said(error, "reason"), str):
+        return TaskEnded(f"{label}: {error.message}")
     return MCPError.from_error_data(error)
 
 
@@ -170,5 +155,6 @@ def unstarted(error: MCPError, label: str) -> Exception | None:
     said = error.error
     if said.code == INVALID_PARAMS and _said(said, "reason") == NOT_A_TASK:
         return NotATask(f"{label}: {error}")
-    ended = _ending(said, label)
-    return ended if isinstance(ended, TaskLimitError) else None
+    if said.code == _LIMITED and _said(said, "limit") == "tasks":
+        return TaskLimitError(f"{label}: {error}")
+    return None

@@ -1,155 +1,254 @@
-"""Tasks: a function declared with ``task=True``, and what starts it from another app."""
+"""Tasks: a function declared with ``task``, and what starts it from another app."""
 
 import asyncio
 import random
+import re
 
+import httpx2
 import pytest
 from generated import generated, index
-from helpers import asgi_binding, asynchronous, behind_holon
+from helpers import asgi_binding, asynchronous, behind_holon, mcp_request, served
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+)
 from typing_extensions import TypedDict
 
-from holon.app import App, ToolError
+from holon.app import (
+    App,
+    Cancelled,
+    Completed,
+    Context,
+    Cursor,
+    Failed,
+    ToolError,
+    Working,
+)
 from holon.client import (
     Done,
     Link,
-    NotATask,
     Own,
     TaskCancelled,
-    TaskGone,
-    TaskInterrupted,
-    TaskLimitError,
-    TaskTimedOut,
     ToolCallError,
-    Working,
     start,
     task,
 )
+from holon.ext.files import File
+from holon.serve import App as Serve
+from holon.serve import _asgi
+from holon.testing import connect
+
+TASKS = "io.modelcontextprotocol/tasks"
 
 
 class Export(TypedDict):
     url: str
 
 
+class Exported(TypedDict):
+    id: int
+
+
 def reports():
     app = App("com.example/reports", version="1", description="Reports")
-    app.began, app.go, app.log = asyncio.Event(), asyncio.Event(), []
-    app.tidied = asyncio.Event()
+    app.jobs, app.packed = {}, []
 
-    @app.fn.write(destructive=False, task=True)
-    async def export_orders(store: str) -> Export:
+    async def export_state(
+        ctx: Context, id: str
+    ) -> Working | Completed[Export] | Failed | Cancelled | None:
+        if id == "locked":
+            raise ToolError(f"{ctx.principal.subject} may not see it.")
+        return app.jobs.get(id)
+
+    def cancel_export(ctx: Context, id: str) -> None:
+        app.jobs[id] = Cancelled()
+
+    @app.fn.write(destructive=False, task=export_state, cancel=cancel_export)
+    async def export_orders(store: str) -> str:
         """Export a store's orders."""
         if store == "none":
             raise ToolError("No such store.")
-        app.began.set()
-        try:
-            await app.go.wait()
-        except asyncio.CancelledError:
-            app.log.append(f"stopping {store}")
-            await app.tidied.wait()
-            app.log.append(f"stopped {store}")
-            raise
-        if store == "late":
-            raise ToolError("The store closed.")
-        app.log.append(f"exported {store}")
-        return {"url": f"https://files.test/{store}"}
+        quick = Completed({"url": "quick"})
+        app.jobs[store] = quick if store == "quick" else Working()
+        return store
+
+    def file_state(ctx: Context, id: str) -> Completed[File]:
+        return Completed(File(b"a,b", name=f"{id}.csv"))
+
+    @app.fn.write(task=file_state, confirm=lambda ctx, id: "Print it?")
+    def print_orders(id: str) -> str:
+        """Print orders."""
+        return id
 
     @app.fn.write(destructive=False)
     async def pack(store: str) -> Export:
         """Pack."""
-        app.log.append("packed")
-        return {"url": ""}
+        app.packed.append(store)
+        return {"url": store}
 
+    app.export_orders, app.print_orders = export_orders, print_orders
     return app
 
 
 @asynchronous
-async def test_a_started_task_is_found_again_by_its_id_and_gives_its_value(monkeypatch):
+async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypatch):
     app = reports()
     async with behind_holon(monkeypatch, reports=app) as (apps, holon):
-        monkeypatch.setenv("REPORTS_MCP_TOKEN", "for the app itself")
-        ada = apps.act_as("ada")
-        run = await start(ada.reports.export_orders, store="sf")
-        sent = holon.seen[-1][2]
-        assert sent["x-holon-subject"] == "ada"
-        assert "authorization" not in sent
+        export = apps.reports.export_orders
+        run = await start(export, store="são:1")
+        assert re.fullmatch(r"export_orders:\d{13}:são:1", run.id)
         assert await run.status() == Working(None)
-        later = task(apps.reports.export_orders, run.id)
+        app.jobs["são:1"] = Working("Reading orders")
+        later = task(export, run.id)
         assert later == run
-        waiting = asyncio.create_task(later.result())
-        app.go.set()
-        assert await waiting == {"url": "https://files.test/sf"}
-        assert await run.status() == Done({"url": "https://files.test/sf"})
-        assert await apps.reports.export_orders(store="la") == {
-            "url": "https://files.test/la"
-        }
-    assert app.log == ["exported sf", "exported la"]
-    assert {(method, name) for method, name, _ in holon.seen} == {
-        ("tools/call", "reports"),
-        ("tasks/get", "reports"),
-    }
+        assert await later.status() == Working("Reading orders")
+
+        # Leaving the wait leaves the work.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(later.result(), 0.1)
+        app.jobs["são:1"] = Completed({"url": "file"})
+        assert await later.result() == {"url": "file"}
+        assert await later.status() == Done({"url": "file"})
+        assert await export(store="quick") == {"url": "quick"}
+
+        run = await start(export, store="la")
+        await run.cancel()
+        for ask in (run.status, run.result):
+            with pytest.raises(TaskCancelled, match="reports.export_orders"):
+                await ask()
+    # Tasks go to the app itself.
+    assert holon.seen == []
 
 
 @asynchronous
-async def test_a_task_ends_as_cancelled_once_its_function_has_returned(monkeypatch):
+async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
     app = reports()
     async with behind_holon(monkeypatch, reports=app) as (apps, _):
-        run = await start(apps.reports.export_orders, store="sf")
-        await app.began.wait()
-        await run.cancel()
-        # The function awaits what it cleans up, and cancelling it again does not cut that short.
-        await run.cancel()
-        assert await run.status() == Working(None)
-        assert app.log == ["stopping sf"]
-        app.tidied.set()
-        with pytest.raises(TaskCancelled, match="reports.export_orders"):
-            await run.result()
-    assert app.log == ["stopping sf", "stopped sf"]
-
-
-@asynchronous
-async def test_a_refusal_is_raised_by_the_task_it_ends(monkeypatch):
-    app = reports()
-    async with behind_holon(monkeypatch, reports=app) as (apps, _):
-        run = await start(apps.reports.export_orders, store="none")
+        export = apps.reports.export_orders
         with pytest.raises(ToolCallError, match="No such store"):
-            await run.result()
-        run = await start(apps.reports.export_orders, store="late")
-        app.go.set()
-        with pytest.raises(ToolCallError, match="The store closed"):
-            await run.result()
-        gone = task(apps.reports.export_orders, "unknown")
-        for ask in (gone.status, gone.result, gone.cancel):
-            with pytest.raises(TaskGone, match="Task not found"):
+            await start(export, store="none")
+        run = await start(export, store="sf")
+        app.jobs["sf"] = Failed("The store closed.")
+        for ask in (run.status, run.result):
+            with pytest.raises(ToolCallError, match="The store closed"):
                 await ask()
 
+        # A crash is logged by the app, and its caller hears where to look.
+        app.jobs["sf"] = "done"
+        with pytest.raises(MCPError, match="logs have the cause") as crash:
+            await run.status()
+        assert crash.value.error.code == INTERNAL_ERROR
+
+        began = run.id.removesuffix("sf")
+        other = began.replace("export_orders", "pack")
+        for unknown in (f"{began}la", began, f"{other}sf", "sf"):
+            with pytest.raises(MCPError, match="Task not found") as gone:
+                await task(export, unknown).result()
+            assert gone.value.error.code == INVALID_PARAMS
+
 
 @asynchronous
-async def test_what_is_not_a_task_is_not_started_and_does_not_run(monkeypatch):
+async def test_a_start_answered_with_the_value_itself_raises(monkeypatch):
     app = reports()
     async with behind_holon(monkeypatch, reports=app) as (apps, _):
-        with pytest.raises(TypeError, match="not declared with task=True"):
+        with pytest.raises(TypeError, match="not declared with task"):
             await start(apps.reports.pack, store="sf")
+        assert app.packed == []
 
         # The contract is older than the app, which has since dropped the mark.
         marks = apps.reports._peer.annotations["pack"]
         marks["sh.holon/fn"] = {"effect": "write", "task": True}
-        with pytest.raises(NotATask, match="reports.pack"):
+        assert await apps.reports.pack(store="sf") == {"url": "sf"}
+        with pytest.raises(RuntimeError, match="pack ran, but not as a task"):
             await start(apps.reports.pack, store="sf")
 
-        # With no Holon in front, the app itself refuses.
-        monkeypatch.delenv("HOLON_APPS_URL")
-        with pytest.raises(NotATask, match="Only Holon starts tasks"):
-            await start(apps.reports.export_orders, store="sf")
-        with pytest.raises(MCPError, match="not found"):
-            await apps.reports.tasks.cancel("unknown")
-    assert app.log == []
+
+@asynchronous
+async def test_a_task_is_answered_as_the_mcp_extension_says():
+    app = reports()
+    async with connect(app, principal={"subject": "ada"}) as ada:
+        async with ada.client() as plain:
+            assert plain.server_capabilities.extensions == {TASKS: {}}
+            for name in ("export_orders", "print_orders"):
+                with pytest.raises(MCPError, match=f"{name} answers with a task") as no:
+                    await plain.call_tool(name, {"store": "sf"})
+                assert no.value.error.code == MISSING_REQUIRED_CLIENT_CAPABILITY
+                required = {"requiredCapabilities": {"extensions": {TASKS: {}}}}
+                assert no.value.error.data == required
+        assert app.jobs == {}
+        [listed, *_] = await ada.tools.list()
+        assert listed.meta["sh.holon/fn"]["task"] is True
+        assert listed.output_schema["required"] == ["url"]
+
+        held = await ada.call(app.export_orders, store="sf")
+        for state, status, more in [
+            (Working(), "working", {}),
+            (Working("Half way"), "working", {"statusMessage": "Half way"}),
+            (Cancelled(), "cancelled", {}),
+        ]:
+            app.jobs["sf"] = state
+            told = await ada.tasks.get(held)
+            wire = told.model_dump(by_alias=True, exclude_unset=True)
+            created, updated = wire.pop("createdAt"), wire.pop("lastUpdatedAt")
+            assert created <= updated
+            wire.pop("_meta")
+            assert wire == {
+                "taskId": held,
+                "status": status,
+                "ttlMs": None,
+                **more,
+            }
+        locked = held.replace(":sf", ":locked")
+        with pytest.raises(MCPError, match="ada may not see it") as refused:
+            await ada.tasks.get(locked)
+        assert refused.value.error.code == INVALID_PARAMS
+
+        asked = ada.confirm("Print it?")
+        with pytest.raises(MCPError, match="print_orders failed"):
+            await asked.call(app.print_orders, id="")
+        printing = await asked.call(app.print_orders, id="sf")
+        await ada.tasks.cancel(
+            printing
+        )  # Nothing stops it, and MCP asks only for this.
+        _, embedded = (await ada.tasks.get(printing)).result.content
+        assert embedded.resource.uri == "file:///sf.csv"
+
+    without = App("com.example/a", version="1", description="A")
+    async with connect(without) as client, client.client() as plain:
+        assert not plain.server_capabilities.extensions
+
+
+@asynchronous
+async def test_a_header_that_names_another_function_is_refused():
+    # Holon checks the access rule of the function that the header names.
+    app = reports()
+
+    @app.fn.read(now=lambda: None)
+    async def exported(since: Cursor | None = None) -> list[Exported]:
+        """Orders exported."""
+        return []
+
+    app.jobs["sf"] = Working()
+    held = {"taskId": "export_orders:1:sf"}
+    able = {"extensions": {TASKS: {}}}
+    async with served(_asgi(Serve(app.server))) as origin, httpx2.AsyncClient() as web:
+        for method, params in [
+            ("tasks/get", held),
+            ("tasks/cancel", held),
+            ("events/poll", {"name": "exported"}),
+        ]:
+            request = mcp_request(method, params, capabilities=able)
+            [named] = params.values()
+            for name, status in ((named, 200), ("print_orders:1:sf", 400)):
+                request["headers"]["mcp-name"] = name
+                answer = await web.post(f"{origin}/mcp", **request)
+                assert answer.status_code == status, (method, name, answer.text)
 
 
 ID = "signed.task.id"
-FAILURE = "It broke."
 
 
 def told(status, **more):
@@ -157,31 +256,6 @@ def told(status, **more):
     held = {"taskId": ID, "createdAt": at, "lastUpdatedAt": at, "ttlMs": 3600000}
     answer = {**held, "status": status, "pollIntervalMs": 1, **more}
     return {"resultType": "complete", **answer}
-
-
-def failed(code, **data):
-    return told("failed", error={"code": code, "message": FAILURE, "data": data})
-
-
-QUESTION = {
-    "method": "elicitation/create",
-    "params": {"message": "Sure?", "requestedSchema": {"type": "object"}},
-}
-ENDINGS = {
-    "interrupted": (failed(-32603, reason="interrupted"), TaskInterrupted),
-    "timed out": (failed(-32603, reason="timed_out"), TaskTimedOut),
-    "too large": (failed(-32025, limit="result"), TaskLimitError),
-    "refused by the app": (failed(-32603, reason="refused", status=403), MCPError),
-    "an error of the app": (failed(-32002), MCPError),
-    "a question": (
-        told("input_required", inputRequests={"q": QUESTION}),
-        ToolCallError,
-    ),
-    "an answer that the contract does not allow": (
-        told("completed", result={"content": [], "structuredContent": {"url": 1}}),
-        ValueError,
-    ),
-}
 
 
 def scripted(*replies):
@@ -211,29 +285,20 @@ def scripted(*replies):
     return app.router.lifespan_context(app), index(link, {"reports": [export]}).reports
 
 
-@pytest.mark.parametrize("ending, raised", ENDINGS.values(), ids=ENDINGS.keys())
 @asynchronous
-async def test_each_way_a_task_can_end_has_its_own_error(ending, raised):
-    serving, reports = scripted(told("working", statusMessage="Half way"), ending)
-    async with serving:
-        run = task(reports.export_orders, ID)
-        assert await run.status() == Working("Half way")
-        with pytest.raises(raised) as error:
-            await run.result()
-    assert type(error.value) is raised
-    if raised is TaskLimitError:
-        assert error.value.limit == "result"
-    if raised is MCPError:
-        assert error.value.error.model_dump() == ending["error"]
-
-
-@asynchronous
-async def test_a_start_that_finds_too_many_running_is_refused():
-    serving, reports = scripted(MCPError(-32025, FAILURE, {"limit": "tasks"}))
-    async with serving:
-        with pytest.raises(TaskLimitError) as error:
-            await start(reports.export_orders)
-    assert error.value.limit == "tasks"
+async def test_what_another_server_may_answer_about_a_task_is_raised():
+    form = {"message": "Sure?", "requestedSchema": {"type": "object"}}
+    asked = {"q": {"method": "elicitation/create", "params": form}}
+    wrong = {"content": [], "structuredContent": {"url": 1}}
+    for ending, raised, said in [
+        (told("failed", error={"code": -32002, "message": "Broke"}), MCPError, "Broke"),
+        (told("input_required", inputRequests=asked), ToolCallError, "Sure?"),
+        (told("completed", result=wrong), ValueError, "Invalid structured output"),
+    ]:
+        serving, reports = scripted(ending)
+        async with serving:
+            with pytest.raises(raised, match=said):
+                await task(reports.export_orders, ID).result()
 
 
 @asynchronous

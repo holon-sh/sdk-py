@@ -242,7 +242,7 @@ from orders import app, confirm_remove, price_of
 
 from typing_extensions import TypedDict
 
-from holon.app import App, Context, Cursor
+from holon.app import App, Completed, Context, Cursor, Working
 from holon.testing import connect
 
 
@@ -266,13 +266,21 @@ async def sold_later(item: str, since: Cursor | None = None) -> list[Sale]:
     return []
 
 
-@app.fn.write(destructive=False, task=True)
-async def restock(item: str) -> int:
+async def arrived(ctx: Context, id: str) -> Working | Completed[int] | None:
+    return Completed(1) if id == "tea" else None
+
+
+def give_up(ctx: Context, id: str) -> None: ...
+
+
+@app.fn.write(destructive=False, task=arrived, cancel=give_up)
+async def restock(item: str) -> str:
     \"\"\"Order more of an item.\"\"\"
     await app.changed()
-    return 1
+    return item
 
 
+app.fn.write(task=newest)  # type: ignore[arg-type]
 app.fn.write(now=newest)  # type: ignore[call-overload]
 
 
@@ -294,7 +302,8 @@ async def misuse() -> None:
     async with connect(app) as client:
         await client.call(price_of, item=1)  # type: ignore[call-overload]
         sales: list[Sale] = await client.call(sold, item="tea")
-        ordered: int = await client.call(restock, item="tea")
+        ordered: str = await client.call(restock, item="tea")
+        print((await client.tasks.get(ordered)).status)
 """
     (tmp_path / "misuse.py").write_text(misuse)
     env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}

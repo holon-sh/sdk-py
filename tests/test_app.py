@@ -45,7 +45,7 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon.app import App, Context, Cursor, ToolError, ask
+from holon.app import App, Completed, Context, Cursor, ToolError, ask
 from holon.client import App as Dependency
 from holon.client import Link, prepare
 from holon.context import Caller, Principal, RequestContext, get_context
@@ -451,6 +451,15 @@ def größe() -> str:
     return ""
 
 
+def counting() -> int:
+    """Count."""
+    return 1
+
+
+def exported(ctx: Context, id: str) -> Completed[str]:
+    return Completed(id)
+
+
 def spread(*it: str) -> str:
     """Spread."""
     return ""
@@ -549,7 +558,10 @@ def bad_header(
         (guarded, "outermost"),
         (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
-        (lambda fn: fn.write(task=True)(giving()), "write async def for task=True"),
+        (lambda fn: fn.read(task=exported)(giving()), "task is for app.fn.write"),
+        (lambda fn: fn.write(task=lambda ctx, id: None)(giving()), "with Completed"),
+        (lambda fn: fn.write(task=exported)(counting), "return the id of the task"),
+        (lambda fn: fn.write(cancel=exported)(giving()), "cancel goes with task"),
         (lambda fn: fn.write(now=lambda: 1)(giving()), "now is for app.fn.read"),
         (lambda _: taking(Cursor | None), "is the parameter since"),
     ],

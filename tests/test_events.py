@@ -250,14 +250,8 @@ async def test_a_row_that_the_contract_does_not_allow_is_refused(monkeypatch):
 
 
 @asynchronous
-async def test_a_function_says_that_it_is_an_event_source_or_a_task():
+async def test_a_function_says_that_it_is_an_event_source():
     app = shop()
-
-    @app.fn.read(task=True)
-    async def count() -> int:
-        """Count."""
-        return 1
-
     async with connect(app) as client:
         listed = {tool.name: tool for tool in await client.tools.list()}
         marks = {name: tool.meta["sh.holon/fn"] for name, tool in listed.items()}
@@ -267,7 +261,6 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
             "confirm": False,
             "now": True,
         }
-        assert marks["count"]["task"] is True
         assert marks["place"].keys() == {"effect", "output", "confirm"}
         schema = listed["order_placed"].input_schema
         assert schema["properties"]["since"] == {"type": "string"}
@@ -376,7 +369,6 @@ REFUSED = {
     "rows that each have an id": (Cursor | None, list[NoId], {}),
     "by the same names": (Cursor | None, ROWS, {"now": lambda since: 1}),
     "a Context before them, by position": (Cursor | None, ROWS, {"now": named}),
-    "cannot go together": (Cursor | None, ROWS, {"task": True}),
     "a subscription carries no File": (Cursor | None, ROWS, {"store": SMALL}),
 }
 

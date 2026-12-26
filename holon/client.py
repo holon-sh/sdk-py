@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import builtins
 import os
 import time
@@ -86,16 +87,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 import holon.context as _holon_context
-from holon._errors import (
-    NotATask,
-    Rejected,
-    TaskCancelled,
-    TaskGone,
-    TaskInterrupted,
-    TaskLimitError,
-    TaskTimedOut,
-    ToolCallError,
-)
+from holon._errors import Rejected, TaskCancelled, ToolCallError, passing
 from holon._events import (
     EVENTS,
     STREAM,
@@ -115,7 +107,6 @@ from holon._generated import (
     named,
     validate,
 )
-from holon._started import TASK, Done, Task, Working, unstarted
 from holon._tasks import (
     CALLED,
     DETAILED,
@@ -130,8 +121,10 @@ from holon._tasks import (
     TaskParams,
     TaskRequest,
     UpdateParams,
+    Working,
     WorkingTask,
 )
+from holon._waits import Waits
 from holon._watch import CHANGES, watching
 from holon.context import _check_call, _Effect, _refuse, _request
 from holon.ext.files._client import FILES, Written, repeatable
@@ -151,17 +144,12 @@ __all__ = [
     "InputRequiredTask",
     "Link",
     "ListedEvent",
-    "NotATask",
     "Own",
     "ReadMark",
     "Subscription",
     "Task",
     "TaskCancelled",
-    "TaskGone",
-    "TaskInterrupted",
-    "TaskLimitError",
     "TaskMark",
-    "TaskTimedOut",
     "ToolCall",
     "ToolCallError",
     "ToolResult",
@@ -182,6 +170,9 @@ Row_co = TypeVar("Row_co", covariant=True, default=object)
 Row = TypeVar("Row")
 Reply = TypeVar("Reply", bound=Result)
 Opened = TypeVar("Opened")
+
+_PATIENCE = 10
+"""How many times in a row an app may fail to answer about a task before that is raised."""
 
 
 class Binding(TypedDict):
@@ -233,7 +224,7 @@ class ReadMark(_Mark):
 
 
 class TaskMark(_Mark):
-    """Marks a function declared with ``task=True``, which :func:`start` and :func:`task` take."""
+    """Marks a function declared with ``task``, which :func:`start` and :func:`task` take."""
 
 
 class EventMark(_Mark, Generic[Row_co]):
@@ -401,12 +392,8 @@ async def _send(
     decode: TypeAdapter[Reply],
     responses: InputResponses | None,
     state: str | None,
-    marks: Mapping[str, object] | None,
 ) -> Reply:
     elicit = options.elicit
-    meta = options.meta
-    if marks:
-        meta = cast(RequestParamsMeta, {**(meta or {}), **marks})
     answered = 0
     refreshed = False
     ready = False
@@ -421,7 +408,7 @@ async def _send(
                         arguments=arguments,
                         input_responses=responses,
                         request_state=state,
-                        _meta=meta,
+                        _meta=options.meta,
                     )
                 ),
                 decode,
@@ -468,10 +455,51 @@ class _Peer:
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None
     ) -> CallToolResult:
-        result = await self.call(name, arguments, [FILES], CALLED)
+        extensions = [FILES, TASKS] if "task" in self.marks(name) else [FILES]
+        result = await self.call(name, arguments, extensions, STARTED)
+        if isinstance(result, CreateTaskResult):
+            return await self.finished(name, result.task_id)
+        return self.succeeded(name, result)
+
+    def succeeded(
+        self, name: str, result: CallToolResult | InputRequiredResult
+    ) -> CallToolResult:
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError(self.name, name, result)
         return result
+
+    async def finished(self, name: str, task_id: str) -> CallToolResult:
+        """Wait for a task to end, and return its result. Cancelling this ends only the wait."""
+        waits = Waits()
+        while True:
+            try:
+                task = await self.task(
+                    "tasks/get", TaskParams(task_id=task_id), DETAILED
+                )
+            except Exception as error:
+                if not passing(error) or waits.count == _PATIENCE:
+                    raise
+                await waits.next()
+                continue
+            if result := self.ended(name, task):
+                return result
+            waits = Waits()
+            await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
+
+    def ended(self, name: str, task: DetailedTask) -> CallToolResult | None:
+        """The result of a task that has completed, or None while it is running."""
+        match task:
+            case CompletedTask(result=result):
+                self.check(name, self.succeeded(name, result))
+                return result
+            case InputRequiredTask(input_requests=asked):
+                asks = InputRequiredResult(input_requests=asked)
+                raise ToolCallError(self.name, name, asks)
+            case FailedTask(error=error):
+                raise MCPError.from_error_data(error)
+            case CancelledTask():
+                raise TaskCancelled(f"{self.name}.{name} was cancelled.")
+        return None
 
     def _resolve(
         self, call: str | ToolCall[Any], arguments: Mapping[str, object] | None
@@ -499,8 +527,6 @@ class _Peer:
         decode: TypeAdapter[Reply],
         input_responses: InputResponses | None = None,
         request_state: str | None = None,
-        *,
-        marks: Mapping[str, object] | None = None,
     ) -> Reply:
         name, sent = self._resolve(call, arguments)
         label, options = f"{self.name}.{name}", self.options
@@ -519,8 +545,7 @@ class _Peer:
             )
             _check_call(effect, label)
         written = Written(sent)
-        through_holon = TASKS in extensions
-        async with self._session(extensions, through_holon=through_holon) as client:
+        async with self._session(extensions) as client:
             if self.tools and (listed := definition(self.tools, name)):
                 tool = Tool.model_validate(listed)
                 client.session._absorb_tool_listing(
@@ -535,7 +560,6 @@ class _Peer:
                 decode,
                 input_responses,
                 request_state,
-                marks,
             )
         if isinstance(result, CallToolResult) and not result.is_error:
             self.check(name, result)
@@ -566,7 +590,7 @@ class _Peer:
         decode: TypeAdapter[Reply] | type[Reply],
     ) -> Reply:
         params.meta = self.options.meta
-        async with self._session([TASKS], through_holon=True) as client:
+        async with self._session([TASKS]) as client:
             reply = await client.session.send_request(
                 TaskRequest(method=method, params=params), decode
             )
@@ -630,7 +654,7 @@ class _Peer:
             yield notices
 
     def _binding(self, *, through_holon: bool = False) -> Binding:
-        """How to reach the app. Holon keeps its tasks and serves its events, at an address of its own."""
+        """How to reach the app. Holon serves its events, at an address of its own."""
         bindings, options = self.link.bindings, self.options
         http_client = partial(
             httpx2.AsyncClient,
@@ -1049,36 +1073,52 @@ class _Remote(Generic[Output]):
                 f"{self.label} is not declared with {how} in the contract that holon.apps was generated from."
             )
 
-    async def start(self) -> str:
-        marks = {TASK: True}
-        try:
-            started = await self.peer.call(
-                self.name, self.arguments, [FILES, TASKS], STARTED, marks=marks
-            )
-        except MCPError as error:
-            if (meant := unstarted(error, self.label)) is None:
-                raise
-            raise meant from error
-        if isinstance(started, CreateTaskResult):
-            return started.task_id
-        if isinstance(started, InputRequiredResult) or started.is_error:
-            raise ToolCallError(self.app, self.name, started)
-        raise NotATask(f"{self.label} ran as a plain call, not as a task.")
-
-    async def get(self, task_id: str) -> DetailedTask:
-        return await self.peer.task("tasks/get", TaskParams(task_id=task_id), DETAILED)
-
-    async def cancel(self, task_id: str) -> None:
-        params = TaskParams(task_id=task_id)
-        await self.peer.task("tasks/cancel", params, EmptyResult)
-
     async def decode(self, result: CallToolResult) -> Output:
         """What calling the function returns when it is answered with ``result``."""
-        self.peer.check(self.name, result)
         return await self.method(self.generated(_Answer(result)))
 
     def check_row(self, row: object) -> None:
         validate(self.generated, self.name, row, f"event from {self.label}", row=True)
+
+
+@dataclass(frozen=True)
+class Done(Generic[Output]):
+    """The task has finished, and ``value`` is what it came to."""
+
+    value: Output
+
+
+@dataclass(frozen=True)
+class Task(Generic[Output]):
+    """A task that another app's function started, from :func:`start` or :func:`task`.
+
+    The work goes on without this object. ``id`` is safe to store, and :func:`task` makes another from it.
+
+    ``result`` and ``status`` raise :class:`ToolCallError` for a task that failed, :class:`TaskCancelled`
+    for one that was cancelled, and ``MCPError`` for one that the app does not know.
+    """
+
+    id: str
+    _remote: _Remote[Output] = field(repr=False, compare=False)
+
+    async def result(self) -> Output:
+        """Wait for the task to end, and return what it came to. Cancelling this ends only the wait."""
+        remote = self._remote
+        return await remote.decode(await remote.peer.finished(remote.name, self.id))
+
+    async def status(self) -> Done[Output] | Working:
+        """Ask once how the task is."""
+        peer = self._remote.peer
+        task = await peer.task("tasks/get", TaskParams(task_id=self.id), DETAILED)
+        result = peer.ended(self._remote.name, task)
+        if result is None:
+            return Working(task.status_message)
+        return Done(await self._remote.decode(result))
+
+    async def cancel(self) -> None:
+        """Ask the app to stop the work. It may end otherwise all the same."""
+        params = TaskParams(task_id=self.id)
+        await self._remote.peer.task("tasks/cancel", params, EmptyResult)
 
 
 async def start(
@@ -1087,7 +1127,7 @@ async def start(
     *args: Arguments.args,
     **arguments: Arguments.kwargs,
 ) -> Task[Output]:
-    """Start another app's function, declared with ``task=True``, and return without waiting for it to finish.
+    """Call another app's function, declared with ``task``, and return without waiting for the task to end.
 
     The work goes on if this app or its caller goes away::
 
@@ -1095,14 +1135,18 @@ async def start(
         report = await run.result()
 
     Raises:
-        ToolCallError: The function asks its caller something first. Answer it with
-            ``apps.using(elicit=...)``. What the function itself raises comes from ``result``.
-        TaskLimitError: Too many tasks are running.
-        NotATask: The function is no longer declared with ``task=True``. It did not run.
+        ToolCallError: The function refused, or asks its caller something first. Answer it with
+            ``apps.using(elicit=...)``.
     """
     remote = _Remote.of("start", function, *args, **arguments)
-    remote.needs("task" in remote.peer.marks(remote.name), "task=True")
-    return Task(await remote.start(), remote)
+    remote.needs("task" in remote.peer.marks(remote.name), "task")
+    started = await remote.peer.call(
+        remote.name, remote.arguments, [FILES, TASKS], STARTED
+    )
+    if isinstance(started, CreateTaskResult):
+        return Task(started.task_id, remote)
+    remote.peer.succeeded(remote.name, started)
+    raise RuntimeError(f"{remote.label} ran, but not as a task.")
 
 
 def task(

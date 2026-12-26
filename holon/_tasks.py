@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal, TypeAlias
+from dataclasses import dataclass
+from typing import Annotated, Generic, Literal, TypeAlias, TypeVar
 
 from mcp.client.extension import advertise
 from mcp.types import (
@@ -18,6 +19,34 @@ from pydantic import Discriminator, Field, Tag, TypeAdapter
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 TASKS = advertise("io.modelcontextprotocol/tasks")
+
+Value_co = TypeVar("Value_co", covariant=True)
+
+
+@dataclass(frozen=True)
+class Working:
+    """The task is still running. ``message`` says how far it is."""
+
+    message: str | None = None
+
+
+@dataclass(frozen=True)
+class Completed(Generic[Value_co]):
+    """The task has finished, and ``value`` is what its callers get."""
+
+    value: Value_co
+
+
+@dataclass(frozen=True)
+class Failed:
+    """The task has ended without a value. Its callers get ``message``, as from a function that raises ``ToolError``."""
+
+    message: str
+
+
+@dataclass(frozen=True)
+class Cancelled:
+    """The task was cancelled."""
 
 
 class _Task(Result):

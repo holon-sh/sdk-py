@@ -46,41 +46,8 @@ class ToolCallError(ToolError, RuntimeError):
         super().__init__(message)
 
 
-class _TaskError(ToolError, RuntimeError):
-    pass
-
-
-class NotATask(_TaskError):
-    """Raised by ``start`` when the function is no longer declared with ``task=True``. It did not run."""
-
-
-class TaskCancelled(_TaskError):
-    """The task was cancelled, and its function has returned."""
-
-
-class TaskInterrupted(_TaskError):
-    """A crash, a deploy or a restart cut the task. What it had done by then is unknown."""
-
-
-class TaskTimedOut(TaskInterrupted):
-    """The task was cut because it ran for longer than Holon allows."""
-
-
-class TaskGone(_TaskError):
-    """No task of this caller has that id. It may have expired."""
-
-
-class TaskLimitError(_TaskError):
-    """Holon refused the task, or its result.
-
-    Attributes:
-        limit: ``"tasks"`` when too many are running, and ``"result"`` when what the function
-            returned is too large to keep.
-    """
-
-    def __init__(self, message: str, limit: str) -> None:
-        self.limit = limit
-        super().__init__(message)
+class TaskCancelled(ToolError, RuntimeError):
+    """The task was cancelled."""
 
 
 class Rejected(MCPError):

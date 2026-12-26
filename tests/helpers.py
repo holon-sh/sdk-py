@@ -106,7 +106,7 @@ def mcp_request(method, params=None, *, capabilities=None):
     }
 
 
-def holon_context(**payload):
+def txn_token(**payload):
     claims = {"exp": 1900000060.25, "aud": ["https://holon.example"], **payload}
     encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
     return f"e30.{encoded.decode()}.signature"

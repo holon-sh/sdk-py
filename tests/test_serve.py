@@ -12,7 +12,7 @@ from typing import Annotated, ClassVar
 import httpx2
 import pytest
 from generated import index
-from helpers import asynchronous, holon_context, served
+from helpers import asynchronous, served, txn_token
 from mcp import Client
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -38,10 +38,11 @@ from holon.context import Caller, Principal, RequestContext, get_context
 from holon.serve import App, _asgi, load
 from holon.testing import connect
 
-PERSON = {"iss": "https://id.example", "sub": "ann", "client_id": "web"}
+ANN = {"format": "iss_sub", "iss": "https://id.example", "sub": "ann"}
+PERSON = {"sub_id": ANN, "client_id": "web"}
 PROFILE = {"email": "ann@example.com", "address": {"country": "US"}}
 AGENT = {"sub": "agent", "act": {"sub": "scheduler"}}
-CONTEXT, CALLER = "x-holon-context", "x-holon-caller"
+TOKEN, CALLER = "txn-token", "x-holon-caller"
 REPORTER = "session/reporter"
 TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 IDENTITY = {"name": "caller", "version": "1"}
@@ -87,8 +88,8 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
     monkeypatch,
 ):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
-    person = {**PERSON, "scope": " read  write ", "claims": PROFILE, "act": AGENT}
-    bare = {**PERSON, "claims": None, "act": None}
+    known = {"scope": " read  write ", "act": AGENT, "tctx": {"claims": PROFILE}}
+    nobody = txn_token(sub="spiffe://holon/gateway", scope="", tctx={"session": "1"})
     ann = ("https://id.example", "ann", "web")
     reporter = Caller("reporter", "session")
     forged = {"x-holon-other": "forged", "authorization": "Bearer forged"}
@@ -97,17 +98,17 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
         for path, headers, expected in [
             (
                 "/mcp",
-                {CONTEXT: holon_context(principal=person)},
+                {TOKEN: txn_token(**PERSON, **known)},
                 RequestContext(
                     Principal(*ann, ["read", "write"], PROFILE, AGENT), None
                 ),
             ),
             (
                 "/mcp/inspector",
-                {CONTEXT: holon_context(principal=bare), CALLER: REPORTER},
+                {TOKEN: txn_token(**PERSON), CALLER: REPORTER},
                 RequestContext(Principal(*ann, [], {}), reporter),
             ),
-            ("/mcp", {CALLER: REPORTER}, RequestContext(None, reporter)),
+            ("/mcp", {TOKEN: nobody, CALLER: REPORTER}, RequestContext(None, reporter)),
         ]:
             headers = {**headers, **forged, "traceparent": TRACEPARENT}
             await call(origin + path, "inspect", headers)
@@ -115,7 +116,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
             assert admitted == expected
             assert not token  # The signed context is not for the tool.
             assert not {n for n in names if n.startswith("x-holon-")}
-            assert "authorization" not in names
+            assert not {"authorization", TOKEN} & {*names}
             assert trace["traceparent"] == TRACEPARENT
 
 
@@ -124,15 +125,17 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
     async with browsing(None) as http:
         for malformed in [
-            [(CONTEXT, holon_context())] * 2,
+            [(TOKEN, txn_token())] * 2,
             [(CALLER, REPORTER)] * 2,
             [(CALLER, "reporter")],
             [(CALLER, "UPPER/app")],
             [(CALLER, "prod/-bad")],
             [(CALLER, "prod/mcp")],
             [(CALLER, "dev/app")],
-            [(CONTEXT, holon_context(principal={"iss": "https://id.example"}))],
-            [(CONTEXT, holon_context(principal={"iss": "", "sub": "ann"}))],
+            [(TOKEN, "e30.e30")],
+            [(TOKEN, "e30.e.e30")],
+            [(TOKEN, txn_token(sub_id={"iss": "https://id.example"}))],
+            [(TOKEN, txn_token(sub_id={"iss": "", "sub": "ann"}))],
         ]:
             response = await http.post("/mcp", headers=malformed)
             said = (response.status_code, response.text)
@@ -144,7 +147,7 @@ async def test_outside_holon_the_same_headers_make_an_anonymous_request(monkeypa
     monkeypatch.delenv("HOLON_PLATFORM", raising=False)
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
-        headers = {CONTEXT: holon_context(principal=PERSON), CALLER: REPORTER}
+        headers = {TOKEN: txn_token(**PERSON), CALLER: REPORTER}
         await call(origin + "/mcp", "inspect", headers)
     [(admitted, token, _, _)] = seen
     assert admitted == RequestContext(None, None)
@@ -179,7 +182,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
     async def recording(scope, receive, send):
         if scope["type"] == "http":
             sent = Headers(scope=scope)
-            names = ("x-holon-subject", "x-holon-actor", CONTEXT, "authorization")
+            names = ("x-holon-subject", "x-holon-actor", TOKEN, "authorization")
             received.add(tuple(sent.get(name) for name in names))
         await answer(scope, receive, send)
 
@@ -188,7 +191,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         nonlocal job
         job = act
         received.clear()
-        result = await call(origin + "/mcp", "run", {CONTEXT: context})
+        result = await call(origin + "/mcp", "run", {TOKEN: context})
         return result, set(received)
 
     async def after(context, act):
@@ -203,7 +206,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
 
         await during(context, start)
 
-    ann, anonymous = holon_context(principal=PERSON), holon_context()
+    ann, anonymous = txn_token(**PERSON), txn_token()
     servers = {"peer": [tool("ping"), tool("fail")]}
     apps = index(Link(IDENTITY), servers)
     nobody = (None, None, None, "Bearer secret")
@@ -230,7 +233,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             assert errored.is_error
             assert "https://example.com/auth" in errored.content[0].text
 
-            expired = holon_context(principal=PERSON, exp=1)
+            expired = txn_token(**PERSON, exp=1)
             refused, reached = await during(expired, apps.peer.ping)
             assert refused.is_error and not reached
             assert "identity has expired" in refused.content[0].text
@@ -526,7 +529,7 @@ frontend = "web"
                     await asyncio.sleep(0.05)
         assert home.text == "<p>Home</p>"
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        head = f"GET / HTTP/1.1\r\nhost: app\r\nx-holon-context: {'a' * 16384}\r\n"
+        head = f"GET / HTTP/1.1\r\nhost: app\r\ntxn-token: {'a' * 16384}\r\n"
         writer.write(head.encode())
         await writer.drain()
         await asyncio.sleep(0.1)

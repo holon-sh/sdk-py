@@ -95,18 +95,16 @@ async def decline(asked: ElicitRequestParams) -> ElicitResult:
 def _headers(principal: Who | None, caller: Caller | None) -> dict[str, str]:
     headers: dict[str, str] = {}
     if principal is not None:
-        admitted = {
-            "iss": principal.get("issuer", "https://issuer.test"),
-            "sub": principal["subject"],
+        issuer = principal.get("issuer", "https://issuer.test")
+        body = {
+            "sub_id": {"format": "iss_sub", "iss": issuer, "sub": principal["subject"]},
             "client_id": principal.get("client_id", "holon-testing"),
             "scope": " ".join(principal.get("scopes", [])),
-            "claims": principal.get("claims"),
             "act": principal.get("actor"),
+            "tctx": {"claims": principal.get("claims")},
         }
-        encoded = base64.urlsafe_b64encode(
-            json.dumps({"principal": admitted}).encode()
-        ).rstrip(b"=")
-        headers["x-holon-context"] = f"e30.{encoded.decode()}.test"
+        encoded = base64.urlsafe_b64encode(json.dumps(body).encode()).rstrip(b"=")
+        headers["txn-token"] = f"e30.{encoded.decode()}.test"
     if caller is not None:
         if not _valid_app_name(caller.app) or not _valid_session_name(caller.session):
             raise ValueError(

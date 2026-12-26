@@ -582,7 +582,7 @@ from mcp.server import MCPServer
 @asynccontextmanager
 async def lifespan(_):
     yield
-    print("closed")
+    print("closed", flush=True)
 
 server = MCPServer("cut", lifespan=lifespan)
 
@@ -594,7 +594,7 @@ async def work() -> None:
     finally:
         with anyio.CancelScope(shield=True):
             await asyncio.sleep(0.2)
-            print("cleaned up")
+            print("cleaned up", flush=True)
 
 holon.serve._DRAIN = 0.2
 asyncio.run(holon.serve.serve(holon.serve.App(server)))

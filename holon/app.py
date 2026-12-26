@@ -63,7 +63,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
@@ -242,19 +242,11 @@ def _is_async(function: Callable[..., Any]) -> bool:
     )
 
 
-@contextmanager
-def _telling(effect: _Effect, changed: Callable[[], None]) -> Iterator[None]:
-    try:
-        yield
-    finally:
-        if effect != "read":
-            changed()
-
-
 def _guarded(
     effect: _Effect, function: Callable[..., Any], changed: Callable[[], None]
 ) -> Callable[..., Any]:
     name = function.__name__
+    after = changed if effect != "read" else None
 
     def finished(result: Any) -> Any:
         if isinstance(result, (Iterator, AsyncIterator)):
@@ -262,23 +254,39 @@ def _guarded(
         return result
 
     async def awaited(*args: Any, **kwargs: Any) -> Any:
-        with _telling(effect, changed), _Running(name, effect):
+        with _Running(name, effect, after):
             return finished(await function(*args, **kwargs))
 
     def ran(*args: Any, **kwargs: Any) -> Any:
-        with _telling(effect, changed), _Running(name, effect):
+        with _Running(name, effect, after):
             return finished(function(*args, **kwargs))
 
     run = awaited if _is_async(function) else ran
 
-    kept = (*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
-
-    @functools.wraps(function, assigned=kept)
+    @functools.wraps(
+        function, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
+    )
     def called(*args: Any, **kwargs: Any) -> Any:
         _check_call(effect, name)
         return run(*args, **kwargs)
 
     return called
+
+
+async def _run_read(
+    label: str, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+) -> Any:
+    with _Running(label, "read"):
+        result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+        return await result if inspect.isawaitable(result) else result
+
+
+def _has_marker(hint: Any, marker: type[Any], within: tuple[Any, ...] = ()) -> bool:
+    inner = (*get_args(hint), getattr(hint, "__value__", None))
+    return isinstance(hint, marker) or (
+        not any(hint is seen for seen in within)
+        and any(_has_marker(part, marker, (*within, hint)) for part in inner)
+    )
 
 
 def _loaded_with(function: Callable[..., Any]) -> Any:
@@ -401,22 +409,16 @@ class _Start:
 
     async def __call__(self, arguments: Mapping[str, Any]) -> CallToolResult:
         given = {name: arguments[name] for name in self._names}
-        asking = partial(self._now, *[get_context()][: self._context], **given)
-        with _Running(f"{self.event['name']}'s now", "read"):
-            newest = await anyio.to_thread.run_sync(asking)
-            if inspect.isawaitable(newest):
-                newest = await newest
+        newest = await _run_read(
+            f"{self.event['name']}'s now",
+            self._now,
+            *[get_context()][: self._context],
+            **given,
+        )
         if isinstance(newest, bool) or not isinstance(newest, _Newest):
             raise TypeError(f"now returned {newest!r}, not the id of a row or None.")
         cursor = _BEGINNING if newest in (None, "") else str(newest)
         return CallToolResult(content=[], structured_content={"cursor": cursor})
-
-
-def _is_cursor(hint: Any) -> bool:
-    marks = getattr(hint, "__metadata__", ())
-    return any(isinstance(mark, _Position) for mark in marks) or any(
-        _is_cursor(part) for part in get_args(hint)
-    )
 
 
 def _source(
@@ -472,12 +474,10 @@ def _confirmation(
         )
 
     async def prompt(**arguments: Any) -> Question | None:
-        asking = partial(confirm, get_context(), **unread(arguments))
-        with _Running(f"{name}'s confirm", "read"):
-            asked = await anyio.to_thread.run_sync(asking)
-            if inspect.isawaitable(asked):
-                asked = await asked
-            return asked if isinstance(asked, Question | None) else ask(asked)
+        asked = await _run_read(
+            f"{name}'s confirm", confirm, get_context(), **unread(arguments)
+        )
+        return asked if isinstance(asked, Question | None) else ask(asked)
 
     prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
 
@@ -603,14 +603,6 @@ def _stated(schema: Any, where: str) -> None:
             _stated(member, inside)
 
 
-def _hides_resolve(hint: Any, within: tuple[Any, ...] = ()) -> bool:
-    inner = (*get_args(hint), getattr(hint, "__value__", None))
-    return isinstance(hint, Resolve) or (
-        hint not in within
-        and any(_hides_resolve(part, (*within, hint)) for part in inner)
-    )
-
-
 def _number(text: str) -> float:
     # https://json-schema.org/draft/2020-12/json-schema-core#section-4.2.3
     number = Decimal(text)
@@ -703,7 +695,7 @@ def _output(
     result = returns.json_schema(mode="serialization", schema_generator=_Schema)
     if marks_file(result):
         raise TypeError("a File is returned only by itself, as -> File.")
-    root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
+    root = resolved(result, result)
     if root.get("type") != "object":
         output, returns = "value", TypeAdapter(create_model(name, result=(shape, ...)))
         result = returns.json_schema(mode="serialization", schema_generator=_Schema)
@@ -757,7 +749,8 @@ def _build(
     if now and effect != "read":
         raise TypeError("now is for app.fn.read.")
     if any(
-        _is_cursor(hints[each]) and (each != "since" or param.default is not None)
+        _has_marker(hints[each], _Position)
+        and (each != "since" or param.default is not None)
         for each, param in parameters.items()
     ):
         raise TypeError("a Cursor is the parameter since: Cursor | None = None.")
@@ -766,7 +759,7 @@ def _build(
     if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved_params.values()):
         raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
     wire = [param for param in parameters if param not in (context, *resolved_params)]
-    if any(_hides_resolve(hints[param]) for param in wire):
+    if any(_has_marker(hints[param], Resolve) for param in wire):
         raise TypeError(
             "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
             "inside a type alias or another type, callers would send the value."
@@ -802,7 +795,7 @@ def _build(
             del arguments[_CONFIRMED]
             return unconfirmed(**arguments)
 
-    if _is_cursor(hints.get("since")):
+    if _has_marker(hints.get("since"), _Position):
         if "since" not in schema["properties"]:
             raise TypeError("a Cursor has no alias; callers send it as since.")
         told = schema["properties"]["since"].get("description")
@@ -822,7 +815,7 @@ def _build(
             )
         if not _is_async(function):
             raise TypeError("write async def, because reading a File is awaited.")
-    inline_bytes(schema)
+        inline_bytes(schema)
 
     output, returns, result = _output(name, hints["return"])
 
@@ -846,7 +839,7 @@ def _build(
             **({"now": True} if now else {}),
         }
     }
-    if ours.keys() & (own := meta or {}).keys():
+    if "sh.holon/fn" in (own := meta or {}):
         raise TypeError("meta cannot set 'sh.holon/fn'.")
     if page:
         ours["ui"] = {**own.get("ui", {}), "resourceUri": _PAGE_URI}

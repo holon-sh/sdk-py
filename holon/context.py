@@ -4,7 +4,7 @@ import copy
 import hashlib
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -232,6 +232,7 @@ def _check_call(effect: _Effect, called: str) -> None:
 class _Running:
     name: str
     effect: _Effect
+    after: Callable[[], None] | None = None
     ended: bool = False
 
     def __enter__(self) -> None:
@@ -241,6 +242,8 @@ class _Running:
     def __exit__(self, *_: object) -> None:
         self.ended = True
         self.within = _live(self.within)
+        if self.after is not None:
+            self.after()
 
 
 _running: ContextVar[_Running | None] = ContextVar("holon_running", default=None)

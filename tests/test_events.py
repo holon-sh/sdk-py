@@ -7,12 +7,13 @@ from contextlib import suppress
 from typing import Annotated
 
 import pytest
-from generated import contract, index
+from generated import contract, index, listed_events
 from helpers import asynchronous, behind_holon, served
-from mcp import RequestTimeoutError
+from mcp import Client, RequestTimeoutError
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR, Notification
+from mcp.types import INTERNAL_ERROR, LATEST_PROTOCOL_VERSION, Notification
+from relay import Poll, Polled
 from typing_extensions import TypedDict
 
 from holon.app import App, Context, Cursor, File, ToolError
@@ -29,11 +30,14 @@ class Order(TypedDict):
 def shop():
     app = App("com.example/shop", version="1", description="Shop")
     app.orders, app.closed, app.asked = [], False, []
+    app.newest = ...
 
     async def newest(ctx: Context, store: str) -> int | None:
         app.asked.append((ctx.principal, store))
         if app.closed:
             raise ToolError(f"{store} is closed.")
+        if app.newest is not ...:
+            return app.newest
         return app.orders[-1]["id"] if app.orders else None
 
     @app.fn.read(now=newest)
@@ -248,13 +252,54 @@ async def test_a_function_says_that_it_is_an_event_source_or_a_task():
             "effect": "read",
             "output": "value",
             "confirm": False,
-            "now": True,
         }
         assert marks["count"]["task"] is True
         assert marks["place"].keys() == {"effect", "output", "confirm"}
         schema = listed["order_placed"].input_schema
         assert schema["properties"]["since"] == {"type": "string"}
         assert schema["required"] == ["store"]
+
+        [event] = await listed_events(app)
+        assert (event.name, event.delivery) == ("order_placed", ["poll"])
+        assert event.description == "Orders placed in a store, oldest first."
+        assert event.input_schema.pop("properties").keys() == {"store"}
+        assert event.input_schema == {
+            key: value for key, value in schema.items() if key != "properties"
+        }
+        assert event.payload_schema["$defs"]["Order"]["required"] == ["id", "item"]
+
+
+@asynchronous
+async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
+    app = shop()
+    async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
+
+        async def poll(name="order_placed", **params):
+            params = {"name": name, "arguments": {"store": "sf"}, **params}
+            asked = Poll(method="events/poll", params=params)
+            read = await client.session.send_request(asked, Polled)
+            return [each["eventId"] for each in read.events], read.cursor, read.has_more
+
+        async def refused(**params):
+            with pytest.raises(MCPError) as error:
+                await poll(**params)
+            return error.value.error.code
+
+        for app.newest in (None, ""):
+            assert await poll() == ([], "start", False)
+        app.orders += [{"id": each, "item": "tea"} for each in (8, 9, 10)]
+        app.newest = 8
+        assert await poll(cursor=None) == ([], "8", False)
+        assert await poll(cursor="start") == (["8", "9"], "9", True)
+        assert await poll(cursor="start", maxEvents=1) == (["8"], "8", True)
+        assert await poll(cursor="9") == (["10"], "10", True)
+        assert await poll(cursor="10") == ([], "10", False)
+
+        app.closed = True
+        assert [await refused(), await refused(cursor="8")] == [-32024, -32024]
+        assert await refused(name="place") == -32023
+        app.closed, app.newest = False, 1.5
+        assert [await refused(), await refused(cursor="x")] == [-32603, -32603]
 
 
 ROWS = list[Order]

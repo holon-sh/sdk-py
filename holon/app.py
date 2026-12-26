@@ -63,6 +63,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager, contextmanager
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
 from math import ceil
@@ -88,7 +89,7 @@ import anyio.to_thread
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
 from mcp.server.apps import Apps
 from mcp.server.context import ServerMiddleware
-from mcp.server.extension import Extension
+from mcp.server.extension import Extension, MethodBinding
 from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Elicit, Resolve
 from mcp.server.mcpserver.exceptions import (
@@ -117,11 +118,12 @@ from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
     INTERNAL_ERROR,
-    INVALID_PARAMS,
     CallToolResult,
     ElicitResult,
     Icon,
     InputRequiredResult,
+    PaginatedRequestParams,
+    RequestParams,
     TextContent,
     ToolAnnotations,
 )
@@ -131,8 +133,9 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
 
+from holon._events import EVENTS
 from holon._generated import RESERVED, resolved, rows
-from holon._serving import NOW, Call, Calls, Changes
+from holon._serving import Call, Calls, Changes
 from holon._serving import call as _call
 from holon.context import (
     Caller,
@@ -159,6 +162,8 @@ __all__ = [
 
 _PAGE_URI = "ui://page"
 _CONFIRMED = "sh.holon/confirmed"
+_BEGINNING = "start"
+"""The cursor of an event source before its first row. Every other cursor is the ``id`` of a row."""
 _logger = logging.getLogger(__name__)
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
@@ -374,7 +379,9 @@ class _Fn:
 class _Start:
     """Answers where an event source stands, so that a subscriber starts from there."""
 
-    def __init__(self, name: str, now: _Now, wire: Sequence[str], rows: str) -> None:
+    def __init__(
+        self, event: dict[str, Any], now: _Now, wire: Sequence[str], rows: str
+    ) -> None:
         read = list(inspect.signature(now, eval_str=True).parameters.values())
         others = [each for each in wire if each != "since"]
         contexts = (Context, RequestContext)
@@ -390,23 +397,19 @@ class _Start:
                 "now takes the function's own arguments by the same names, "
                 f"without since: {others}. It can take a Context before them, by position."
             )
-        self._name, self._now, self._rows = name, now, rows
+        self.event, self._now, self.rows = event, now, rows
 
     async def __call__(self, arguments: Mapping[str, Any]) -> CallToolResult:
         given = {name: arguments[name] for name in self._names}
         asking = partial(self._now, *[get_context()][: self._context], **given)
-        with _Running(f"{self._name}'s now", "read"):
+        with _Running(f"{self.event['name']}'s now", "read"):
             newest = await anyio.to_thread.run_sync(asking)
             if inspect.isawaitable(newest):
                 newest = await newest
         if isinstance(newest, bool) or not isinstance(newest, _Newest):
             raise TypeError(f"now returned {newest!r}, not the id of a row or None.")
-        position = None if newest is None else str(newest)
-        return CallToolResult(
-            content=[TextContent(type="text", text="[]")],
-            structured_content={self._rows: []},
-            _meta={NOW: {"position": position}},
-        )
+        cursor = _BEGINNING if newest in (None, "") else str(newest)
+        return CallToolResult(content=[], structured_content={"cursor": cursor})
 
 
 def _is_cursor(hint: Any) -> bool:
@@ -417,23 +420,24 @@ def _is_cursor(hint: Any) -> bool:
 
 
 def _source(
-    name: str, now: _Now, wire: Sequence[str], result: JsonSchemaValue | None
+    event: dict[str, Any], now: _Now, wire: Sequence[str], result: JsonSchemaValue
 ) -> _Start:
-    lists = rows(result or {})
+    lists = rows(result)
     if len(lists) != 1:
         raise TypeError(
             f"now needs a result that holds exactly one list, and this one holds {len(lists)}."
         )
     [(held, items)] = lists.items()
-    row = resolved(items, result or {})
-    position = resolved(row.get("properties", {}).get("id", {}), result or {})
+    row = resolved(items, result)
+    position = resolved(row.get("properties", {}).get("id", {}), result)
     if position.get("type") not in ("string", "integer") or "id" not in row.get(
         "required", ()
     ):
         raise TypeError(
             "now needs rows that each have an id, a string or a whole number."
         )
-    return _Start(name, now, wire, held)
+    event["payloadSchema"] = {**items, "$defs": result.get("$defs", {})}
+    return _Start(event, now, wire, held)
 
 
 def _who(_: Any) -> str:
@@ -656,8 +660,7 @@ class _Function(FuncMetadata):
     ) -> Any:
         call = _call.get() or Call()
         if call.now:
-            if self.start is None:
-                raise MCPError(INVALID_PARAMS, f"{fn.__name__} is not an event source.")
+            assert self.start is not None
             return _Answered(await self.start(arguments))
         if not call.cancelled:
             with call.running():
@@ -823,13 +826,23 @@ def _build(
 
     output, returns, result = _output(name, hints["return"])
 
+    start = None
+    if now:
+        asked = {k: v for k, v in schema["properties"].items() if k != "since"}
+        event = {
+            "name": name,
+            "description": description,
+            "delivery": ["poll"],
+            "inputSchema": {**schema, "properties": asked},
+        }
+        start = _source(event, now, wire, result or {})
+
     ours: dict[str, Any] = {
         "sh.holon/fn": {
             "effect": effect,
             "output": output,
             "confirm": bool(confirm),
             **({"task": True} if task else {}),
-            **({"now": True} if now else {}),
         }
     }
     if ours.keys() & (own := meta or {}).keys():
@@ -849,7 +862,7 @@ def _build(
             output_schema=result,
             wrap_output=output == "value",
             returns=returns,
-            start=_source(name, now, wire, result) if now else None,
+            start=start,
         ),
         is_async=_is_async(function),
         context_kwarg=context,
@@ -862,6 +875,62 @@ def _build(
         ),
         meta={**own, **ours},
     )
+
+
+class _Poll(RequestParams):
+    name: str
+    arguments: dict[str, Any] | None = None
+    cursor: str | None = None
+    max_events: int | None = None
+
+
+class _Events(Extension):
+    """Offers the functions declared with ``now`` as MCP's events, https://modelcontextprotocol.io/seps/3415."""
+
+    identifier = EVENTS
+    server: MCPServer[Any]
+
+    def __init__(self, sources: Mapping[str, _Start]) -> None:
+        self._sources = sources
+
+    def methods(self) -> Sequence[MethodBinding]:
+        return [
+            MethodBinding("events/list", PaginatedRequestParams, self._list),
+            MethodBinding("events/poll", _Poll, self._poll),
+        ]
+
+    async def _list(self, *_: Any) -> HandlerResult:
+        return {"events": [source.event for source in self._sources.values()]}
+
+    async def _poll(
+        self, ctx: ServerRequestContext[Any, Any], poll: _Poll
+    ) -> HandlerResult:
+        name, cursor = poll.name, poll.cursor
+        if name not in self._sources:
+            raise MCPError(-32023, f"There is no event {name}.")
+        since = {} if cursor in (None, _BEGINNING) else {"since": cursor}
+        context = McpContext(request_context=ctx, mcp_server=self.server)
+        _call.set(Call(now=cursor is None))
+        try:
+            read = await self.server.call_tool(
+                name, {**(poll.arguments or {}), **since}, context
+            )
+        except ToolError as error:
+            raise MCPError(-32024, str(error)) from error
+        assert isinstance(read, CallToolResult) and read.structured_content
+        rows = read.structured_content.get(self._sources[name].rows, [])
+        rows = rows[: poll.max_events]
+        last = str(rows[-1]["id"]) if rows else cursor
+        told = {"name": name, "timestamp": datetime.now(UTC).isoformat()}
+        return {
+            "events": [
+                {**told, "eventId": str(row["id"]), "data": row} for row in rows
+            ],
+            "cursor": last or read.structured_content["cursor"],
+            "truncated": False,
+            "hasMore": last != cursor,
+            "nextPollMs": 10_000,
+        }
 
 
 class _Server(MCPServer[Any]):
@@ -1091,6 +1160,13 @@ class App:
         if any(marks_file(tool.parameters) for tool in tools):
             extensions.append(files := Files(tools))
             middleware.append(files.list_tools)
+        sources = {
+            tool.name: tool.fn_metadata.start
+            for tool in tools
+            if isinstance(tool.fn_metadata, _Function) and tool.fn_metadata.start
+        }
+        if sources:
+            extensions.append(events := _Events(sources))
         server = _Server(
             **self._options,
             tools=tools,
@@ -1103,4 +1179,6 @@ class App:
             ),
         )
         server.page = page
+        if sources:
+            events.server = server
         return server

@@ -28,9 +28,6 @@ from holon.context import _request
 RUN = "sh.holon/run"
 """The task that Holon holds this call for, in the request's ``_meta``. Holon cancels the call by it."""
 
-NOW = "sh.holon/now"
-"""Asks, in a request's ``_meta``, where an event source stands, and answers it in the result's."""
-
 _APART = 0.25
 
 
@@ -97,7 +94,7 @@ class Calls:
                 "Only Holon starts tasks, and this call reached the app itself.",
                 {"reason": NOT_A_TASK},
             )
-        current, run = Call(now=meta.get(NOW) is True), meta.get(RUN)
+        current, run = Call(), meta.get(RUN)
         if isinstance(run, str):
             self._held[run] = current
         within = call.set(current)

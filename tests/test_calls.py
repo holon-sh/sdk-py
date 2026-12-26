@@ -123,17 +123,13 @@ async def test_pagination_file_calls_and_timeouts():
 
 
 @asynchronous
-async def test_elicitation_cap_and_http_status_classification():
+async def test_a_server_that_keeps_asking_raises_the_question():
     replies = []
 
     async def asgi(scope, receive, send):
         req_id = (await Request(scope, receive).json())["id"]
-        status, payload = replies.pop(0)
-        body = {"jsonrpc": "2.0", "id": req_id, **payload}
-        await JSONResponse(body, status_code=status)(scope, receive, send)
-
-    def err(code):
-        return {"error": {"code": code, "message": "err"}}
+        body = {"jsonrpc": "2.0", "id": req_id, "result": replies.pop()}
+        await JSONResponse(body)(scope, receive, send)
 
     schema = {"type": "object", "properties": {}}
     prompt = {"mode": "form", "message": "Allow?", "requestedSchema": schema}
@@ -145,7 +141,7 @@ async def test_elicitation_cap_and_http_status_classification():
     }
     link = Link(IDENTITY, {"orders": asgi_binding(asgi)})
     apps = index(link, {"orders": [tool("refund")]})
-    replies[:] = [(200, {"result": asking})] * 11
+    replies[:] = [asking] * 11
     with pytest.raises(ToolCallError) as capped:
         await apps.using(elicit=decline).orders.refund()
     assert (

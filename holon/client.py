@@ -282,7 +282,7 @@ class _HolonAuth(httpx2.Auth):
             if self._override[1] is not None:
                 request.headers["X-Holon-Actor"] = self._override[1]
         elif self._override is None and (context := self._context_token()):
-            request.headers["X-Holon-Context"] = context
+            request.headers["Txn-Token"] = context
         yield request
 
 
@@ -628,6 +628,8 @@ class _Peer:
 
 @dataclass(frozen=True)
 class _Invoke(Generic[Extra]):
+    """Calls a tool by the server's own name, or a prepared :class:`ToolCall`, and returns the whole result."""
+
     _peer: _Peer
     _extensions: tuple[ClientExtension, ...]
     _decode: TypeAdapter[Any]
@@ -882,7 +884,7 @@ def _generated_method(
     method: Any = getattr(function, "__func__", function)
     generated = client._generated if isinstance(client, (App, Own)) else None
     if generated is None or method not in vars(generated).values():
-        given = getattr(function, "__qualname__", function)
+        given = getattr(function, "__qualname__", type(function).__name__)
         raise TypeError(
             f"{given} is not a method of a client. Pass one from holon.apps, as in {use}."
         )

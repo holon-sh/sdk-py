@@ -13,9 +13,9 @@ from generated import index
 from helpers import (
     asynchronous,
     behind_holon,
-    holon_context,
     mcp_request,
     served,
+    txn_token,
 )
 from mcp import Client
 from mcp.server.lowlevel import Server
@@ -247,9 +247,9 @@ async def test_a_stream_ends_with_its_callers_context(monkeypatch):
             "subscriptions/listen",
             {"notifications": {"resourceSubscriptions": [CHANGES]}},
         )
-        principal = {"iss": "https://issuer.test", "sub": "ada"}
-        context = holon_context(principal=principal, exp=time.time() + 0.3)
-        request["headers"]["x-holon-context"] = context
+        person = {"iss": "https://issuer.test", "sub": "ada"}
+        token = txn_token(sub_id=person, exp=time.time() + 0.3)
+        request["headers"]["txn-token"] = token
         async with httpx2.AsyncClient() as http:
             answered = await http.post(url, **request)
     acknowledged, ended = answered.text.strip().split("\r\n\r\n")

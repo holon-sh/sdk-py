@@ -30,18 +30,17 @@ class ToolCallError(ToolError, RuntimeError):
     ) -> None:
         self.result = result
         if isinstance(result, types.InputRequiredResult):
-            message = "additional input required"
-            detail = " ".join(
-                f"{req.params.message} {getattr(req.params, 'url', '')}".strip()
-                for req in (result.input_requests or {}).values()
-                if isinstance(req, types.ElicitRequest)
+            message = f"{app}.{tool}: additional input required:" + "".join(
+                f" {asked.params.message} {getattr(asked.params, 'url', '')}".rstrip()
+                for asked in (result.input_requests or {}).values()
+                if isinstance(asked, types.ElicitRequest)
             )
         else:
-            message = "tool failed"
-            detail = next(
-                (p.text for p in result.content if isinstance(p, types.TextContent)), ""
+            text = "\n".join(
+                p.text for p in result.content if isinstance(p, types.TextContent)
             )
-        super().__init__(f"{app}.{tool}: {message}{f': {detail}' if detail else ''}")
+            message = text if text.strip() else f"{app}.{tool}: tool failed"
+        super().__init__(message)
 
 
 class _TaskError(ToolError, RuntimeError):

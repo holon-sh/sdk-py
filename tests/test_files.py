@@ -36,17 +36,14 @@ from holon.serve import _asgi
 from holon.testing import ToolCallError, accept, connect
 
 EXTENSION = "io.modelcontextprotocol/files"
-
 Csv = Annotated[File, Accept("text/csv", ".csv"), MaxSize(16)]
 Scan = Annotated[File, MaxSize(2**19)]
+LAST = File(b"-")
 
 
 class Report(BaseModel):
     table: Csv
     scans: tuple[Scan, Scan]
-
-
-LAST = File(b"-")
 
 
 class Folder(BaseModel):
@@ -68,9 +65,17 @@ async def chunks(*sent):
         yield chunk
 
 
-async def overflowing():
-    yield b"abc"
-    raise AssertionError("read past its size")
+def sha256_b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+
+
+def entry(raw=b"a,b", file_id="f", **changed):
+    sent = {"id": file_id, "name": "q3.csv", "mimeType": "text/csv", "size": len(raw)}
+    return {**sent, "data": base64.b64encode(raw).decode(), **changed}
+
+
+def without(name):
+    return {key: value for key, value in entry().items() if key != name}
 
 
 @asynchronous
@@ -106,6 +111,10 @@ async def test_a_function_takes_files_and_returns_one(tmp_path):
 
 @asynchronous
 async def test_a_file_is_saved_whole_or_not_at_all(tmp_path):
+    async def overflowing():
+        yield b"abc"
+        raise AssertionError("read past its size")
+
     path = tmp_path / "orders.csv"
     for source, size in [(chunks(b"abc"), 4), (overflowing(), 2)]:
         with pytest.raises(ToolError, match=f"than its size, {size}"):
@@ -116,15 +125,6 @@ async def test_a_file_is_saved_whole_or_not_at_all(tmp_path):
     with pytest.raises(FileExistsError):
         await File(b"xyz").save(path)
     assert path.read_bytes() == b"abc"
-
-
-def entry(raw=b"a,b", file_id="f", **changed):
-    sent = {"id": file_id, "name": "q3.csv", "mimeType": "text/csv", "size": len(raw)}
-    return {**sent, "data": base64.b64encode(raw).decode(), **changed}
-
-
-def without(name):
-    return {key: value for key, value in entry().items() if key != name}
 
 
 @asynchronous
@@ -140,18 +140,20 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
 
     full = entry(b"x" * 16)
     three = {each: {**full, "id": each} for each in "abc"}
-    two = {each: three[each] for each in "ab"}
     assert app.server.extensions == {EXTENSION: {"maxInlineBytes": 3 * 16}}
     async with connect(app) as client:
+        bad_tables = (
+            without("data"),
+            without("id"),
+            entry(data=None),
+            entry(data=None, size=0),
+            entry(data="YSxi!"),
+            entry(size=4),
+            entry(b"x" * 17),
+            entry(name="q3.pdf", mimeType="application/pdf"),
+        )
         for arguments in [
-            {"table": without("data"), "more": {}},
-            {"table": without("id"), "more": {}},
-            {"table": entry(data=None), "more": {}},
-            {"table": entry(data=None, size=0), "more": {}},
-            {"table": entry(data="YSxi!"), "more": {}},
-            {"table": entry(size=4), "more": {}},
-            {"table": entry(b"x" * 17), "more": {}},
-            {"table": entry(name="q3.pdf", mimeType="application/pdf"), "more": {}},
+            *({"table": bad, "more": {}} for bad in bad_tables),
             {"table": entry(), "more": {"a": entry()}},
             {"table": full, "more": three},
         ]:
@@ -163,7 +165,7 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             {"table": entry(mimeType="application/octet-stream"), "more": {}},
             {"table": entry(name="q3", mimeType="text/csv; charset=utf-8"), "more": {}},
             {"table": without("data") | {"size": 0}, "more": {}},
-            {"table": full, "more": two},
+            {"table": full, "more": {k: three[k] for k in "ab"}},
             {"table": entry(), "more": {"a": {"text": "Late."}}},
             {
                 "table": entry(),
@@ -178,31 +180,6 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
 
 @asynchronous
 async def test_a_question_can_name_a_file_and_only_the_function_can_read_it():
-    app = shop()
-
-    async def peek(ctx, table):
-        return ask(f"Import {await table.read()}?")
-
-    @app.fn(confirm=lambda ctx, table: ask(f"Import {table.name}, {table.size} bytes?"))
-    async def load(table: Csv) -> str:
-        """Import a table."""
-        return (await table.read()).decode()
-
-    @app.fn(confirm=peek)
-    async def pry(table: Csv) -> str:
-        """Import a table."""
-        return (await table.read()).decode()
-
-    table = File(b"a,b", name="q3.csv")
-    async with connect(app) as client:
-        sure = client.confirm("Import q3.csv, 3 bytes?")
-        assert await sure.call(load, table) == "a,b"
-        with pytest.raises(MCPError, match="pry failed"):
-            await client.using(elicit=accept).call(pry, table)
-
-
-@asynchronous
-async def test_a_file_counts_wherever_the_function_holds_it():
     app, seen = shop(), []
 
     @dataclass
@@ -216,12 +193,14 @@ async def test_a_file_counts_wherever_the_function_holds_it():
         seen.append(batch.first.name)
         return ask(f"Import {await batch.first.read()}?")
 
-    @app.fn.read
+    @app.fn(
+        confirm=lambda ctx, cover, batch, last=LAST: ask(
+            f"Merge {batch.first.name}, {batch.first.size} bytes?"
+        )
+    )
     async def merge(cover: Csv, batch: Batch, last: Csv = LAST) -> str:
         """Merge tables."""
-        return b"".join(
-            [await part.read() for part in (cover, batch.first, last)]
-        ).decode()
+        return b"".join([await p.read() for p in (cover, batch.first, last)]).decode()
 
     @app.fn(confirm=peek)
     async def pry(cover: Csv, batch: Batch, last: Csv = LAST) -> None:
@@ -229,13 +208,16 @@ async def test_a_file_counts_wherever_the_function_holds_it():
 
     async with connect(app) as client:
         sent = {"cover": entry(), "batch": {"table": entry(file_id="g")}}
-        merged = await client.tools.call("merge", sent)
-        assert merged.structured_content == {"result": "a,ba,b-"}
+        sure = client.confirm("Merge q3.csv, 3 bytes?")
+        assert (await sure.tools.call("merge", sent)).structured_content == {
+            "result": "a,ba,b-"
+        }
         with pytest.raises(MCPError, match="pry failed"):
             await client.tools.call("pry", sent)
         assert seen == ["q3.csv"]
         shared = await client.tools.call("merge", {**sent, "batch": {"table": entry()}})
         assert shared.is_error
+        assert shared.content[0].text.startswith("Invalid arguments")
 
 
 @asynchronous
@@ -267,13 +249,14 @@ async def test_a_read_function_changes_nothing_while_its_file_is_read():
         """Remove an order."""
         removed.append("order")
 
-    async def rows():
-        remove()
-        yield b"a,b"
-
     @app.fn.read
     async def export() -> File:
         """Export orders."""
+
+        async def rows():
+            remove()
+            yield b"a,b"
+
         return File(rows(), size=3)
 
     async with connect(app) as client:
@@ -282,9 +265,16 @@ async def test_a_read_function_changes_nothing_while_its_file_is_read():
     assert removed == []
 
 
-@pytest.mark.parametrize(
-    "sent, name",
-    [
+@asynchronous
+async def test_a_received_file_has_no_folder_in_its_name():
+    app = shop()
+
+    @app.fn.read
+    async def named(table: Scan) -> str:
+        """Name a table."""
+        return str(table.name)
+
+    cases = [
         ("../../q3.csv", "q3.csv"),
         ("..\\..\\q3.csv", "q3.csv"),
         ("//share/q3.csv", "q3.csv"),
@@ -293,27 +283,16 @@ async def test_a_read_function_changes_nothing_while_its_file_is_read():
         ("a/.", None),
         ("a/", None),
         ("9:30 ..é.csv", "9:30 ..é.csv"),
-    ],
-)
-@asynchronous
-async def test_a_received_file_has_no_folder_in_its_name(sent, name):
-    app = shop()
-
-    @app.fn.read
-    async def named(table: Scan) -> str:
-        """Name a table."""
-        return str(table.name)
-
-    argument = {"id": "t", "name": sent, "mimeType": "text/csv", "size": 0}
+    ]
     async with Client(app.server, extensions=[advertise(EXTENSION)]) as client:
-        result = await client.call_tool("named", {"table": argument})
-    assert result.content[0].text == str(name)
-
-    uri = f"file:///{quote(sent, safe='')}"
-    embedded = EmbeddedResource(
-        type="resource", resource=BlobResourceContents(uri=uri, blob="")
-    )
-    assert downloads(CallToolResult(content=[embedded]))[0].name == name
+        for sent, name in cases:
+            arg = {"id": "t", "name": sent, "mimeType": "text/csv", "size": 0}
+            result = await client.call_tool("named", {"table": arg})
+            assert result.content[0].text == str(name)
+            uri = f"file:///{quote(sent, safe='')}"
+            blob = BlobResourceContents(uri=uri, blob="")
+            embedded = EmbeddedResource(type="resource", resource=blob)
+            assert downloads(CallToolResult(content=[embedded]))[0].name == name
 
 
 @asynchronous
@@ -334,13 +313,11 @@ async def test_the_files_of_another_server_are_read_as_it_wrote_them():
         ("hello.md", "text/markdown", "é".encode()),
         ("hello", "text/plain", b""),
     ]
-
-
-def test_a_returned_file_that_is_not_base64_is_refused():
-    blob = BlobResourceContents(uri="file:///q3.csv", blob="YSxi!")
-    embedded = EmbeddedResource(type="resource", resource=blob)
+    bad = BlobResourceContents(uri="file:///q3.csv", blob="YSxi!")
     with pytest.raises(ValueError, match="base64"):
-        downloads(CallToolResult(content=[embedded]))
+        downloads(
+            CallToolResult(content=[EmbeddedResource(type="resource", resource=bad)])
+        )
 
 
 @asynccontextmanager
@@ -385,9 +362,7 @@ async def test_an_app_takes_the_most_file_bytes_one_call_can_carry_however_it_is
 
     most, note = 2 * (16 + 2 * 2**19) + 2 * 2**19, "x" * (4 * 2**20 - 4096)
     arguments = {
-        "reports": [
-            {"table": entry(b"x" * 16, each), "scans": scans(each)} for each in "ab"
-        ],
+        "reports": [{"table": entry(b"x" * 16, k), "scans": scans(k)} for k in "ab"],
         "covers": scans("cover"),
         "note": note,
     }
@@ -456,8 +431,9 @@ async def test_only_a_client_with_the_extension_is_shown_what_takes_a_file():
 
     async def listed(*extensions):
         async with Client(app.server, extensions=extensions) as client:
-            offered = client.server_capabilities.extensions
-            assert offered == {EXTENSION: {"maxInlineBytes": 5 * 16}}
+            assert client.server_capabilities.extensions == {
+                EXTENSION: {"maxInlineBytes": 5 * 16}
+            }
             return {tool.name: tool for tool in (await client.list_tools()).tools}
 
     plain, shown = await listed(), await listed(advertise(EXTENSION))
@@ -465,9 +441,11 @@ async def test_only_a_client_with_the_extension_is_shown_what_takes_a_file():
     assert [*shown] == ["load", "feedback", "export"]
     whole = shown["feedback"].input_schema
     assert whole["properties"].keys() >= {"shot", "cover", "pages", "draft"}
-    rest = {name: whole["properties"][name] for name in ("sender", "rating")}
-    defs = {name: whole["$defs"][name] for name in ("Sender", "Note")}
-    schema = {**whole, "properties": rest, "$defs": defs}
+    schema = {
+        **whole,
+        "properties": {k: whole["properties"][k] for k in ("sender", "rating")},
+        "$defs": {k: whole["$defs"][k] for k in ("Sender", "Note")},
+    }
     assert plain["feedback"] == shown["feedback"].model_copy(
         update={"input_schema": schema}
     )
@@ -525,11 +503,16 @@ def test_a_function_that_cannot_carry_its_files_is_refused(function, message):
         shop().fn(function)
 
 
-def peer(received, *, settings=None, approved=True, **shapes):
-    """The apps of a project that calls another server, whose one tool takes ``shapes``."""
+def peer(received, *, settings=None, approved=True):
+    """The apps of a project that calls another server, whose one tool takes a file."""
+    table = {
+        "type": "object",
+        "x-mcp-file": {},
+        "properties": {"id": {"type": "string"}},
+    }
     save = {
         "name": "save",
-        "inputSchema": {"type": "object", "properties": shapes},
+        "inputSchema": {"type": "object", "properties": {"table": table}},
     }
 
     async def answer(ctx, call_next):
@@ -556,14 +539,6 @@ def peer(received, *, settings=None, approved=True, **shapes):
     return app, index(link, {"reports": [save]})
 
 
-def marked(**rules):
-    return {
-        "type": "object",
-        "x-mcp-file": rules,
-        "properties": {"id": {"type": "string"}},
-    }
-
-
 class Scans(RootModel[list[File]]):
     def __iter__(self):
         return iter(self.root)
@@ -577,16 +552,21 @@ class Memo:
 @asynchronous
 async def test_a_file_is_sent_wherever_the_arguments_hold_one():
     received = []
-    app, apps = peer(received, settings={"maxInlineBytes": 6}, table=marked())
+    app, apps = peer(received, settings={"maxInlineBytes": 6})
     text = File(b"hi", name="note.txt")
-    value = base64.urlsafe_b64encode(hashlib.sha256(b"hi").digest()).decode()
     note = {
         "id": "file-1",
         "name": "note.txt",
         "mimeType": "text/plain",
         "size": 2,
-        "digest": {"algorithm": "sha-256", "value": value.rstrip("=")},
+        "digest": {"algorithm": "sha-256", "value": sha256_b64url(b"hi")},
         "data": "aGk=",
+    }
+    empty = {
+        "id": "file-2",
+        "mimeType": "application/octet-stream",
+        "size": 0,
+        "digest": {"algorithm": "sha-256", "value": sha256_b64url(b"")},
     }
 
     async with app.router.lifespan_context(app):
@@ -601,16 +581,12 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
                 {"app": "reports", "name": "save"}
                 | {"arguments": {"table": {"scans": [note]}}},
             ),
+            ([text, File(b"")], [note, empty]),
         ]:
             await save(table=given)
             assert received.pop() == {"table": expected}
-
         await apps.reports.tasks.start(prepare(save, table=text))
         assert received.pop() == {"table": note}
-        await save(table=[text, File(b"")])
-        [sent] = received
-        assert [each["id"] for each in sent["table"]] == ["file-1", "file-2"]
-        assert "data" not in sent["table"][1]
 
 
 @asynchronous
@@ -621,7 +597,7 @@ async def test_a_call_whose_file_cannot_be_sent_does_not_run():
         ({"maxInlineBytes": 1}, "over 1 bytes"),
     ]:
         received = []
-        app, apps = peer(received, settings=settings, table=marked())
+        app, apps = peer(received, settings=settings)
         async with app.router.lifespan_context(app):
             with pytest.raises(
                 ToolError, match=f"reports.save did not run: .*{reason}"
@@ -633,12 +609,12 @@ async def test_a_call_whose_file_cannot_be_sent_does_not_run():
 @asynchronous
 async def test_a_file_is_sent_once_the_approval_its_discovery_needs_is_given():
     received, limits = [], {"maxInlineBytes": 9}
-    app, apps = peer(received, settings=limits, approved=False, table=marked())
+    app, apps = peer(received, settings=limits, approved=False)
     async with app.router.lifespan_context(app):
         await apps.using(elicit=accept).reports.save(table=File(b"hi"))
     assert ["data" in each["table"] for each in received] == [False, True]
 
-    app, apps = peer(received, settings=limits, approved=False, table=marked())
+    app, apps = peer(received, settings=limits, approved=False)
     async with app.router.lifespan_context(app):
         with pytest.raises(ToolCallError, match="Allow it?.*console.example") as asked:
             await apps.reports.save(table=File(b"hi"))

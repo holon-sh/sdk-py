@@ -43,7 +43,6 @@ __all__ = ["App", "load", "serve"]
 _MCP = re.compile(
     rb"/mcp(/(?!(?:\.|%2[Ee]){1,2}\Z)(?:[^/%]|%(?!2[Ff])[0-9A-Fa-f]{2})+)?"
 )
-_CONTEXT = re.compile(r"[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+")
 _QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
 _NOSNIFF = {"x-content-type-options": "nosniff"}
 _MARKDOWN_TYPE = "text/markdown"
@@ -166,7 +165,8 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
         scope["headers"] = [
             (name, value)
             for name, value in headers
-            if not name.startswith(b"x-holon-") and name != b"authorization"
+            if not name.startswith(b"x-holon-")
+            and name not in (b"authorization", b"txn-token")
         ]
         if not _MCP.fullmatch(scope.get("raw_path") or scope["path"].encode()):
             await _page(app.frontend, scope)(scope, receive, send)
@@ -216,39 +216,37 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
     return dispatch
 
 
-class _Principal(BaseModel, strict=True):
+class _Subject(BaseModel, strict=True):
     iss: Annotated[str, Field(min_length=1)]
     sub: Annotated[str, Field(min_length=1)]
-    client_id: str | None = None
-    scope: str | None = None
-    claims: dict[str, Any] | None = None
-    act: dict[str, Any] | None = None
 
 
 class _Claims(BaseModel, strict=True):
-    principal: _Principal | None = None
+    sub_id: _Subject | None = None
+    client_id: str | None = None
+    scope: str | None = None
+    act: dict[str, Any] | None = None
+    tctx: dict[str, Any] = {}
     exp: float | None = None
 
 
 def _admit(
     headers: list[tuple[bytes, bytes]],
 ) -> tuple[str, AccessToken | None, float | None]:
-    """The request's context, who it comes from, and when the context expires.
+    """The request's Transaction Token, who it comes from, and when the token expires.
 
     Raises:
         ValueError: The waypoint's headers are malformed.
     """
-    contexts = [value for name, value in headers if name == b"x-holon-context"]
+    tokens = [value for name, value in headers if name == b"txn-token"]
     callers = [value for name, value in headers if name == b"x-holon-caller"]
-    if len(contexts) > 1 or len(callers) > 1:
+    if len(tokens) > 1 or len(callers) > 1:
         raise ValueError("repeated header")
     token, claims, extra = "", _Claims(), dict[str, Any]()
-    if contexts:
-        token = contexts[0].decode("latin-1")
-        if (form := _CONTEXT.fullmatch(token)) is None:
-            raise ValueError("malformed context")
-        payload = form[1] + "=" * (-len(form[1]) % 4)
-        claims = _Claims.model_validate_json(base64.urlsafe_b64decode(payload))
+    if tokens:
+        token = tokens[0].decode("latin-1")
+        _, body, _ = token.split(".")
+        claims = _Claims.model_validate_json(base64.urlsafe_b64decode(body + "=="))
     client_id = ""
     if callers:
         raw = callers[0].decode("latin-1")
@@ -257,21 +255,20 @@ def _admit(
             raise ValueError("malformed caller")
         client_id = raw
         extra["caller"] = {"app": app, "session": session}
-    if (principal := claims.principal) is not None:
-        client_id = principal.client_id or ""
-        extra |= {"iss": principal.iss, "sub": principal.sub}
-        if principal.claims is not None:
-            extra["claims"] = principal.claims
-        if principal.act is not None:
-            extra["act"] = principal.act
+    if (person := claims.sub_id) is not None:
+        client_id = claims.client_id or ""
+        extra |= {"iss": person.iss, "sub": person.sub}
+        if (profile := claims.tctx.get("claims")) is not None:
+            extra["claims"] = profile
+        if claims.act is not None:
+            extra["act"] = claims.act
     if not extra:
         return token, None, claims.exp
-    scope = (principal.scope if principal else None) or ""
     admitted = AccessToken(
         token="",
         client_id=client_id,
-        scopes=[each for each in scope.split(" ") if each],
-        subject=principal.sub if principal else None,
+        scopes=(claims.scope or "").split() if person else [],
+        subject=person.sub if person else None,
         claims=extra,
     )
     return token, admitted, claims.exp

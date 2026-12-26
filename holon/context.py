@@ -4,7 +4,7 @@ import copy
 import hashlib
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -137,29 +137,19 @@ def get_context() -> RequestContext:
         ) and _valid_session_name(session):
             caller = Caller(app, session)
     iss = extra.get("iss")
-    if admitted is None or not admitted.subject or not isinstance(iss, str) or not iss:
-        return RequestContext(principal=None, caller=caller)
-    raw_claims = extra.get("claims")
-    raw_actor = extra.get("act")
+    if not (admitted and admitted.subject and isinstance(iss, str) and iss):
+        return RequestContext(None, caller)
+    raw_claims, raw_actor = extra.get("claims"), extra.get("act")
     claims: IdentityClaims = (
         cast(IdentityClaims, copy.deepcopy(raw_claims))
         if isinstance(raw_claims, dict)
         else {}
     )
-    actor: dict[str, Any] | None = (
-        copy.deepcopy(raw_actor) if isinstance(raw_actor, dict) else None
+    actor = copy.deepcopy(raw_actor) if isinstance(raw_actor, dict) else None
+    principal = Principal(
+        iss, admitted.subject, admitted.client_id, list(admitted.scopes), claims, actor
     )
-    return RequestContext(
-        Principal(
-            issuer=iss,
-            subject=admitted.subject,
-            client_id=admitted.client_id,
-            scopes=list(admitted.scopes),
-            claims=claims,
-            actor=actor,
-        ),
-        caller,
-    )
+    return RequestContext(principal, caller)
 
 
 @dataclass
@@ -227,6 +217,7 @@ def _check_call(effect: _Effect, called: str) -> None:
 class _Running:
     name: str
     effect: _Effect
+    changed: Callable[[], None] | None = None
     ended: bool = False
 
     def __enter__(self) -> None:
@@ -236,6 +227,8 @@ class _Running:
     def __exit__(self, *_: object) -> None:
         self.ended = True
         self.within = _live(self.within)
+        if self.changed is not None:
+            self.changed()
 
 
 _running: ContextVar[_Running | None] = ContextVar("holon_running", default=None)

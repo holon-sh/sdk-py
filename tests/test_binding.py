@@ -52,18 +52,20 @@ def test_caller_identifier() -> None:
 @pytest.mark.parametrize(
     ("app", "session"),
     [
-        ("../bad", "production"),
-        ("UPPER", "production"),
-        ("-bad", "production"),
-        ("bad-", "production"),
-        ("a" * 50, "production"),
-        ("app", "a" * 64),
-        ("app\n", "production"),
-        ("app", "production\n"),
-        ("", "production"),
-        ("app", ""),
-        *((app, "production") for app in RESERVED_APPS),
-        *(("tasks", session) for session in RESERVED_SESSIONS),
+        *(
+            (bad, "production")
+            for bad in (
+                "../bad",
+                "UPPER",
+                "-bad",
+                "bad-",
+                "a" * 50,
+                "app\n",
+                "",
+                *RESERVED_APPS,
+            )
+        ),
+        *(("tasks", bad) for bad in ("a" * 64, "production\n", "", *RESERVED_SESSIONS)),
     ],
 )
 def test_caller_identifier_and_get_context_reject_invalid_or_reserved_names(
@@ -71,7 +73,6 @@ def test_caller_identifier_and_get_context_reject_invalid_or_reserved_names(
 ) -> None:
     with pytest.raises(ValueError):
         _ = Caller(app, session).identifier
-
     admitted = AuthenticatedUser(
         AccessToken(
             token="",
@@ -87,19 +88,15 @@ def test_caller_identifier_and_get_context_reject_invalid_or_reserved_names(
         auth_context_var.reset(token)
 
 
-def test_binding_fields_are_optional() -> None:
-    assert Binding().model_dump() == {"env": {}, "egress": []}
-
-
 @asynchronous
 async def test_a_bind_tool_answers_the_calling_app() -> None:
+    assert Binding().model_dump() == {"env": {}, "egress": []}
     server = MCPServer("postgres")
 
     @server.tool()
     def bind() -> Binding:
-        caller = current_caller()
         return Binding(
-            env={"DATABASE_NAME": caller.identifier},
+            env={"DATABASE_NAME": current_caller().identifier},
             egress=[EgressDestination(host="postgres.internal", ports=[5432])],
         )
 
@@ -110,7 +107,6 @@ async def test_a_bind_tool_answers_the_calling_app() -> None:
             "env": {"DATABASE_NAME": "app_tasks"},
             "egress": [{"host": "postgres.internal", "ports": [5432]}],
         }
-
         refused = await tasks.as_(None, caller=None).tools.call("bind")
         assert refused.is_error
         assert (

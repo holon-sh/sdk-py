@@ -63,7 +63,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
 from functools import cached_property, partial
 from math import ceil
@@ -108,6 +108,7 @@ from mcp.server.mcpserver.resources import FunctionResource
 from mcp.server.mcpserver.tools import Tool
 from mcp.server.mcpserver.utilities.context_injection import find_context_parameter
 from mcp.server.mcpserver.utilities.func_metadata import (
+    ArgModelBase,
     FuncMetadata,
     StrictJsonSchema,
     func_metadata,
@@ -150,14 +151,7 @@ from holon.ext.files._file import File, file_ids, marks_file
 from holon.ext.files._server import Files, inline_bytes, returned, unread
 from holon.ext.files._wire import EXTENSION
 
-__all__ = [
-    "App",
-    "Context",
-    "Cursor",
-    "Question",
-    "ToolError",
-    "ask",
-]
+__all__ = ["App", "Context", "Cursor", "Question", "ToolError", "ask"]
 
 _PAGE_URI = "ui://page"
 _CONFIRMED = "sh.holon/confirmed"
@@ -172,8 +166,7 @@ Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
 """Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
 
 
-class _Position:
-    pass
+class _Position: ...
 
 
 Cursor: TypeAlias = Annotated[str, _Position()]
@@ -202,8 +195,6 @@ _Asked: TypeAlias = str | Question | None
 _Confirm: TypeAlias = Callable[
     Concatenate[RequestContext, P], _Asked | Awaitable[_Asked]
 ]
-
-
 _Newest: TypeAlias = str | int | None
 _Now: TypeAlias = Callable[..., _Newest | Awaitable[_Newest]]
 
@@ -239,41 +230,38 @@ def _is_async(function: Callable[..., Any]) -> bool:
     )
 
 
-@contextmanager
-def _telling(effect: _Effect, changed: Callable[[], None]) -> Iterator[None]:
-    try:
-        yield
-    finally:
-        if effect != "read":
-            changed()
+async def _run_read(
+    label: str, fn: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    with _Running(label, "read"):
+        result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+        return await result if inspect.isawaitable(result) else result
 
 
 def _guarded(
     effect: _Effect, function: Callable[..., Any], changed: Callable[[], None]
 ) -> Callable[..., Any]:
-    name = function.__name__
+    name, is_async = function.__name__, _is_async(function)
+    notify = changed if effect != "read" else None
 
-    def finished(result: Any) -> Any:
+    def finish(result: Any) -> Any:
         if isinstance(result, (Iterator, AsyncIterator)):
             _refuse(f"{name} returns an iterator; return a list instead")
         return result
 
     async def awaited(*args: Any, **kwargs: Any) -> Any:
-        with _telling(effect, changed), _Running(name, effect):
-            return finished(await function(*args, **kwargs))
+        with _Running(name, effect, notify):
+            return finish(await function(*args, **kwargs))
 
-    def ran(*args: Any, **kwargs: Any) -> Any:
-        with _telling(effect, changed), _Running(name, effect):
-            return finished(function(*args, **kwargs))
-
-    run = awaited if _is_async(function) else ran
-
-    kept = (*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
-
-    @functools.wraps(function, assigned=kept)
+    @functools.wraps(
+        function, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
+    )
     def called(*args: Any, **kwargs: Any) -> Any:
         _check_call(effect, name)
-        return run(*args, **kwargs)
+        if is_async:
+            return awaited(*args, **kwargs)
+        with _Running(name, effect, notify):
+            return finish(function(*args, **kwargs))
 
     return called
 
@@ -296,8 +284,7 @@ def _has_decorator_above(function: Callable[..., Any]) -> bool:
 
 class _Fn:
     def __init__(self, offer: Callable[..., Tool], changed: Callable[[], None]) -> None:
-        self._offer = offer
-        self._changed = changed
+        self._offer, self._changed = offer, changed
 
     def _declare(
         self,
@@ -319,13 +306,17 @@ class _Fn:
                 raise TypeError(
                     f"{name}: put app.fn outermost, above every other decorator."
                 )
-
-            @functools.wraps(function)
-            def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
-                _refuse(f"{name} asks its caller first, so it runs only as a tool call")
-
             guarded = _guarded(effect, function, self._changed)
-            made: Callable[..., Any] = refuse if confirm else guarded
+            made: Callable[..., Any] = guarded
+            if confirm:
+
+                @functools.wraps(function)
+                def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
+                    _refuse(
+                        f"{name} asks its caller first, so it runs only as a tool call"
+                    )
+
+                made = refuse
             made.__holon__ = self._offer(effect, guarded, confirm, **options)  # type: ignore[attr-defined]
             return made
 
@@ -364,10 +355,10 @@ class _Fn:
         **options: Unpack[_WriteOptions],
     ) -> Any:
         """Declare a function that changes something, and asks first if it has ``confirm``."""
-        additive = options.pop("destructive", True) is False
-        decorate = self._declare(
-            "write" if additive else "destructive", confirm, options
+        effect: _Effect = (
+            "write" if options.pop("destructive", True) is False else "destructive"
         )
+        decorate = self._declare(effect, confirm, options)
         return decorate if function is None else decorate(function)
 
     __call__ = write
@@ -376,13 +367,28 @@ class _Fn:
 class _Start:
     """Answers where an event source stands, so that a subscriber starts from there."""
 
-    def __init__(self, name: str, now: _Now, wire: Sequence[str], rows: str) -> None:
+    def __init__(
+        self, name: str, now: _Now, wire: Sequence[str], result: JsonSchemaValue | None
+    ) -> None:
+        lists = rows(result or {})
+        if len(lists) != 1:
+            raise TypeError(
+                f"now needs a result that holds exactly one list, and this one holds {len(lists)}."
+            )
+        [(held, items)] = lists.items()
+        row = resolved(items, result or {})
+        position = resolved(row.get("properties", {}).get("id", {}), result or {})
+        if position.get("type") not in ("string", "integer") or "id" not in row.get(
+            "required", ()
+        ):
+            raise TypeError(
+                "now needs rows that each have an id, a string or a whole number."
+            )
         read = list(inspect.signature(now, eval_str=True).parameters.values())
         others = [each for each in wire if each != "since"]
-        contexts = (Context, RequestContext)
         self._context = (
             bool(read)
-            and read[0].annotation in contexts
+            and read[0].annotation in (Context, RequestContext)
             and read[0].kind < inspect.Parameter.VAR_POSITIONAL
         )
         by_name = read[self._context :]
@@ -392,22 +398,21 @@ class _Start:
                 "now takes the function's own arguments by the same names, "
                 f"without since: {others}. It can take a Context before them, by position."
             )
-        self._name, self._now, self._rows = name, now, rows
+        self._name, self._now, self._rows = name, now, held
 
     async def __call__(self, arguments: Mapping[str, Any]) -> CallToolResult:
-        given = {name: arguments[name] for name in self._names}
-        asking = partial(self._now, *[get_context()][: self._context], **given)
-        with _Running(f"{self._name}'s now", "read"):
-            newest = await anyio.to_thread.run_sync(asking)
-            if inspect.isawaitable(newest):
-                newest = await newest
+        newest = await _run_read(
+            f"{self._name}'s now",
+            self._now,
+            *[get_context()][: self._context],
+            **{name: arguments[name] for name in self._names},
+        )
         if isinstance(newest, bool) or not isinstance(newest, _Newest):
             raise TypeError(f"now returned {newest!r}, not the id of a row or None.")
-        position = None if newest is None else str(newest)
         return CallToolResult(
             content=[TextContent(type="text", text="[]")],
             structured_content={self._rows: []},
-            _meta={NOW: {"position": position}},
+            _meta={NOW: {"position": None if newest is None else str(newest)}},
         )
 
 
@@ -433,26 +438,6 @@ def _is_cursor_param(hint: Any) -> bool:
     )
 
 
-def _source(
-    name: str, now: _Now, wire: Sequence[str], result: JsonSchemaValue | None
-) -> _Start:
-    lists = rows(result or {})
-    if len(lists) != 1:
-        raise TypeError(
-            f"now needs a result that holds exactly one list, and this one holds {len(lists)}."
-        )
-    [(held, items)] = lists.items()
-    row = resolved(items, result or {})
-    position = resolved(row.get("properties", {}).get("id", {}), result or {})
-    if position.get("type") not in ("string", "integer") or "id" not in row.get(
-        "required", ()
-    ):
-        raise TypeError(
-            "now needs rows that each have an id, a string or a whole number."
-        )
-    return _Start(name, now, wire, held)
-
-
 def _who(_: Any) -> str:
     context = get_context()
     who, caller = context.principal, context.caller
@@ -465,8 +450,30 @@ def _who(_: Any) -> str:
     )
 
 
-class _Unfilled(BaseModel, extra="forbid"):
-    pass
+class _Unfilled(BaseModel, extra="forbid"): ...
+
+
+def _elicit(
+    name: str, ctx: McpContext[Any, Any], asked: Question | None
+) -> Elicit[Any] | None:
+    if asked is None:
+        return None
+    modes = ctx.client_capabilities.elicitation if ctx.client_capabilities else None
+    if (
+        ctx.client_capabilities
+        and f"confirm:{name}" not in (ctx.input_responses or {})
+        and (modes is None or (modes.url and not modes.form))
+    ):
+        raise ToolError(
+            f"{name} asks its caller to confirm first, which this client cannot do."
+        )
+    if asked.typed is None:
+        return Elicit(asked.question, _Unfilled)
+    label = Field(title=f"Type {asked.typed} to confirm")
+    return Elicit(
+        asked.question,
+        create_model("Confirmation", __base__=_Unfilled, confirmation=(str, label)),
+    )
 
 
 def _confirmation(
@@ -485,12 +492,10 @@ def _confirmation(
         )
 
     async def prompt(**arguments: Any) -> Question | None:
-        asking = partial(confirm, get_context(), **unread(arguments))
-        with _Running(f"{name}'s confirm", "read"):
-            asked = await anyio.to_thread.run_sync(asking)
-            if inspect.isawaitable(asked):
-                asked = await asked
-            return asked if isinstance(asked, Question | None) else ask(asked)
+        asked = await _run_read(
+            f"{name}'s confirm", confirm, get_context(), **unread(arguments)
+        )
+        return asked if isinstance(asked, Question | None) else ask(asked)
 
     prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
 
@@ -498,36 +503,19 @@ def _confirmation(
         ctx: McpContext[Any, Any],
         asked: Annotated[Question | None, Resolve(prompt)],
     ) -> Elicit[Any] | None:
-        if asked is None:
-            return None
-        declared = ctx.client_capabilities
-        if declared and f"confirm:{name}" not in (ctx.input_responses or {}):
-            modes = declared.elicitation
-            if modes is None or (modes.url and not modes.form):
-                raise ToolError(
-                    f"{name} asks its caller to confirm first, which this client cannot do."
-                )
-        if asked.typed is None:
-            return Elicit(asked.question, _Unfilled)
-        label = Field(title=f"Type {asked.typed} to confirm")
-        form = create_model(
-            "Confirmation", __base__=_Unfilled, confirmation=(str, label)
-        )
-        return Elicit(asked.question, form)
+        return _elicit(name, ctx, asked)
 
     question.__module__, question.__qualname__ = "confirm", name
     refusal = f"{name} was not confirmed, so it did nothing."
 
-    def refused(ctx: McpContext[Any, Any]) -> None:
-        reply = (ctx.input_responses or {}).get(f"confirm:{name}")
-        if isinstance(reply, ElicitResult) and reply.action != "accept":
-            raise ToolError(refusal)
-
     def confirmed(
-        unrefused: Annotated[None, Resolve(refused)],
+        ctx: McpContext[Any, Any],
         asked: Annotated[Question | None, Resolve(prompt)],
         answer: Annotated[ElicitationResult[Any], Resolve(question)],
     ) -> None:
+        reply = (ctx.input_responses or {}).get(f"confirm:{name}")
+        if isinstance(reply, ElicitResult) and reply.action != "accept":
+            raise ToolError(refusal)
         if asked is None:
             return
         if not isinstance(answer, AcceptedElicitation):
@@ -551,8 +539,9 @@ async def _accept_without_content(
             and answer.get("action") == "accept"
             and answer.get("content") is None
         }
-        params = {**params, "inputResponses": {**answers, **plain}}
-        ctx = dataclasses.replace(ctx, params=params)
+        if plain:
+            params = {**params, "inputResponses": {**answers, **plain}}
+            ctx = dataclasses.replace(ctx, params=params)
     return await call_next(ctx)
 
 
@@ -611,7 +600,7 @@ def _stated(schema: Any, where: str) -> None:
         members.append((f"{where}[]", schema["items"]))
     for key in (*combined, "prefixItems"):
         members += [(where, branch) for branch in schema.get(key, ())]
-    for inside, member in [*members, *schema.get("$defs", {}).items()]:
+    for inside, member in (*members, *schema.get("$defs", {}).items()):
         if inside != "JsonValue":
             _stated(member, inside)
 
@@ -709,8 +698,7 @@ def _output(
     result = returns.json_schema(mode="serialization", schema_generator=_Schema)
     if marks_file(result):
         raise TypeError("a File is returned only by itself, as -> File.")
-    root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
-    if root.get("type") != "object":
+    if resolved(result, result).get("type") != "object":
         output, returns = "value", TypeAdapter(create_model(name, result=(shape, ...)))
         result = returns.json_schema(mode="serialization", schema_generator=_Schema)
         result.pop("title")
@@ -718,18 +706,10 @@ def _output(
     return output, returns, result
 
 
-def _build(
-    effect: _Effect,
+def _check_signature(
     function: Callable[..., Any],
-    confirm: Callable[..., Any] | Literal[False],
-    title: str | None = None,
-    page: bool = False,
-    meta: Mapping[str, Any] | None = None,
-    idempotent: bool | None = None,
-    task: bool = False,
-    now: _Now | None = None,
-) -> Tool:
-    name: str = function.__name__
+) -> tuple[str, Mapping[str, inspect.Parameter], dict[str, Any]]:
+    name = function.__name__
     # https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
     if not (checked := validate_tool_name(name)).is_valid:
         raise TypeError(" ".join(checked.warnings))
@@ -739,80 +719,78 @@ def _build(
         )
     if not (description := (inspect.getdoc(function) or "").strip()):
         raise TypeError("needs a docstring, which is what a model reads to choose it.")
-
     parameters = inspect.signature(function).parameters
     hints = typing.get_type_hints(function, include_extras=True)
-    if any(param.kind not in _BY_NAME for param in parameters.values()):
-        raise TypeError("callers pass arguments by name; write each parameter out.")
-    if any(isinstance(param.default, FieldInfo) for param in parameters.values()):
-        raise TypeError(
-            "write Annotated[T, Field(...)] = default, so that a call from Python "
-            "gets the default too."
-        )
+    for param in parameters.values():
+        if param.kind not in _BY_NAME:
+            raise TypeError("callers pass arguments by name; write each parameter out.")
+        if isinstance(param.default, FieldInfo):
+            raise TypeError(
+                "write Annotated[T, Field(...)] = default, so that a call from Python "
+                "gets the default too."
+            )
     if untyped := [each for each in (*parameters, "return") if each not in hints]:
         raise TypeError(
             f"write the type of {', '.join(untyped)}, so callers know what to send and expect."
         )
-    if task and now:
-        raise TypeError("task=True and now cannot go together.")
-    if task and not _is_async(function):
-        raise TypeError(
-            "write async def for task=True, because a def runs on a thread that "
-            "nothing can stop."
-        )
-    if now and effect != "read":
-        raise TypeError("now is for app.fn.read.")
-    if any(
-        _has_mark(hints[each], _Position)
-        and (
-            each != "since"
-            or param.default is not None
-            or not _is_cursor_param(hints[each])
-        )
-        for each, param in parameters.items()
-    ):
-        raise TypeError("a Cursor is the parameter since: Cursor | None = None.")
+    return description, parameters, hints
+
+
+def _resolve_params(
+    function: Callable[..., Any],
+    parameters: Mapping[str, inspect.Parameter],
+    hints: dict[str, Any],
+    has_confirm: bool,
+) -> tuple[str | None, dict[str, tuple[Resolve, bool]], list[str]]:
     context = find_context_parameter(function)
     resolved_params = find_resolved_parameters(function)
-    if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved_params.values()):
-        raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
-    wire = [param for param in parameters if param not in (context, *resolved_params)]
-    if any(_has_mark(hints[param], Resolve) for param in wire):
-        raise TypeError(
-            "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
-            "inside a type alias or another type, callers would send the value."
-        )
-
-    arguments = func_metadata(
-        function,
-        skip_names=[param for param in parameters if param not in wire],
-        structured_output=False,
-    ).arg_model
-    schema = arguments.model_json_schema(schema_generator=_Arguments)
-    if len(schema["properties"]) != len(wire) or any(
-        not field.alias == field.validation_alias == field.serialization_alias
-        for field in arguments.model_fields.values()
-    ):
-        raise TypeError(
-            "callers send a parameter by its name or its Field(alias=...), "
-            "and no two share one."
-        )
-    if (reason := find_invalid_x_mcp_header(schema)) is not None:
-        raise TypeError(f"invalid x-mcp-header: {reason}")
-    if confirm:
-        if any(marker.fn is not get_context for marker, _ in resolved_params.values()):
+    for marker, _ in resolved_params.values():
+        if hasattr(marker.fn, "__holon__"):
+            raise TypeError(
+                "Resolve(...) takes an ordinary function, not a declared one."
+            )
+        if has_confirm and marker.fn is not get_context:
             raise TypeError(
                 "a function with confirm takes no Resolve(...), which would run "
                 "before its caller accepts; Context says who called."
             )
-        resolved_params[_CONFIRMED] = (_confirmation(name, confirm, wire), False)
-        unconfirmed = function
+    wire = [p for p in parameters if p not in (context, *resolved_params)]
+    for each, param in parameters.items():
+        if _has_mark(hints[each], _Position) and not (
+            each == "since" and param.default is None and _is_cursor_param(hints[each])
+        ):
+            raise TypeError("a Cursor is the parameter since: Cursor | None = None.")
+        if each in wire and _has_mark(hints[each], Resolve):
+            raise TypeError(
+                "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
+                "inside a type alias or another type, callers would send the value."
+            )
+    return context, resolved_params, wire
 
-        @functools.wraps(unconfirmed)
-        def function(**arguments: Any) -> Any:
-            del arguments[_CONFIRMED]
-            return unconfirmed(**arguments)
 
+def _input_schema(
+    function: Callable[..., Any],
+    parameters: Mapping[str, inspect.Parameter],
+    wire: list[str],
+    hints: dict[str, Any],
+    now: _Now | None,
+    is_async: bool,
+) -> tuple[type[ArgModelBase], JsonSchemaValue]:
+    arguments = func_metadata(
+        function,
+        skip_names=[p for p in parameters if p not in wire],
+        structured_output=False,
+    ).arg_model
+    schema = arguments.model_json_schema(schema_generator=_Arguments)
+    if len(schema["properties"]) != len(wire) or any(
+        not f.alias == f.validation_alias == f.serialization_alias
+        for f in arguments.model_fields.values()
+    ):
+        raise TypeError(
+            "callers send a parameter by its name or its Field(alias=...), and no two share one."
+        )
+    if (reason := find_invalid_x_mcp_header(schema)) is not None:
+        raise TypeError(f"invalid x-mcp-header: {reason}")
     if _is_cursor_param(hints.get("since")):
         if "since" not in schema["properties"]:
             raise TypeError("a Cursor has no alias; callers send it as since.")
@@ -831,12 +809,50 @@ def _build(
             raise TypeError(
                 "now cannot go with a File, because a subscription carries no File."
             )
-        if not _is_async(function):
+        if not is_async:
             raise TypeError("write async def, because reading a File is awaited.")
     inline_bytes(schema)
+    return arguments, schema
+
+
+def _build(
+    effect: _Effect,
+    function: Callable[..., Any],
+    confirm: Callable[..., Any] | Literal[False],
+    title: str | None = None,
+    page: bool = False,
+    meta: Mapping[str, Any] | None = None,
+    idempotent: bool | None = None,
+    task: bool = False,
+    now: _Now | None = None,
+) -> Tool:
+    name, is_async = function.__name__, _is_async(function)
+    description, parameters, hints = _check_signature(function)
+    if task and now:
+        raise TypeError("task=True and now cannot go together.")
+    if task and not is_async:
+        raise TypeError(
+            "write async def for task=True, because a def runs on a thread that nothing can stop."
+        )
+    if now and effect != "read":
+        raise TypeError("now is for app.fn.read.")
+    context, resolved_params, wire = _resolve_params(
+        function, parameters, hints, bool(confirm)
+    )
+    arguments, schema = _input_schema(function, parameters, wire, hints, now, is_async)
+    if confirm:
+        resolved_params[_CONFIRMED] = (_confirmation(name, confirm, wire), False)
+        unconfirmed = function
+
+        @functools.wraps(unconfirmed)
+        def function(**arguments: Any) -> Any:
+            del arguments[_CONFIRMED]
+            return unconfirmed(**arguments)
 
     output, returns, result = _output(name, hints["return"])
-
+    own = meta or {}
+    if "sh.holon/fn" in own:
+        raise TypeError("meta cannot set 'sh.holon/fn'.")
     ours: dict[str, Any] = {
         "sh.holon/fn": {
             "effect": effect,
@@ -846,8 +862,6 @@ def _build(
             **({"now": True} if now else {}),
         }
     }
-    if ours.keys() & (own := meta or {}).keys():
-        raise TypeError("meta cannot set 'sh.holon/fn'.")
     if page:
         ours["ui"] = {**own.get("ui", {}), "resourceUri": _PAGE_URI}
     return Tool(
@@ -863,9 +877,9 @@ def _build(
             output_schema=result,
             wrap_output=output == "value",
             returns=returns,
-            start=_source(name, now, wire, result) if now else None,
+            start=_Start(name, now, wire, result) if now else None,
         ),
-        is_async=_is_async(function),
+        is_async=is_async,
         context_kwarg=context,
         resolved_params=resolved_params,
         resolver_plans=build_resolver_plans(resolved_params, set(wire)),
@@ -884,8 +898,9 @@ class _Server(MCPServer[Any]):
     def _fitting(self, options: dict[str, Any]) -> dict[str, Any]:
         inline = self.extensions.get(EXTENSION, {}).get("maxInlineBytes", 0)
         needed = 4 * ceil(inline / 3)
-        usual = DEFAULT_MAX_REQUEST_BODY_SIZE + needed
-        limit = options.setdefault("max_request_body_size", usual)
+        limit = options.setdefault(
+            "max_request_body_size", DEFAULT_MAX_REQUEST_BODY_SIZE + needed
+        )
         if needed and limit <= needed:
             raise ValueError(
                 f"max_request_body_size is {limit} bytes, but the files of one call "
@@ -933,9 +948,8 @@ class _Server(MCPServer[Any]):
 
 
 def _server_json(directory: Path) -> Mapping[str, Any]:
-    paths = [each / "server.json" for each in (directory, *directory.parents)]
-    path = next(filter(Path.is_file, paths), None)
-    if path is None:
+    paths = (each / "server.json" for each in (directory, *directory.parents))
+    if (path := next(filter(Path.is_file, paths), None)) is None:
         return {}
     try:
         declared = json.loads(path.read_text(encoding="utf-8"))
@@ -991,21 +1005,21 @@ class App:
             for key, given in metadata.items():
                 if given is None and isinstance(value := declared.get(key), str):
                     metadata[key] = value.strip() or None
-        required = ("name", "version", "description")
-        if missing := [key for key in required if not (metadata[key] or "").strip()]:
+        if missing := [
+            k
+            for k in ("name", "version", "description")
+            if not (metadata[k] or "").strip()
+        ]:
             raise TypeError(
-                f"App requires non-empty {', '.join(missing)}, "
-                "from App(...) or server.json."
+                f"App requires non-empty {', '.join(missing)}, from App(...) or server.json."
             )
         self._options: dict[str, Any] = {
             **metadata,
             "instructions": instructions,
             "icons": icons,
         }
-        self._lifespan = lifespan
+        self._lifespan, self._changes, self.page = lifespan, Changes(), page
         self._tools: dict[str, Tool] = {}
-        self._changes = Changes()
-        self.page = page
 
     @cached_property
     def fn(self) -> _Fn:

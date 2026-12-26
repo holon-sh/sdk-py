@@ -4,12 +4,23 @@ import sys
 from itertools import count
 from types import ModuleType
 
+from holon._generated import RESERVED
+from holon.client import App, Apps
+from holon.testing import connect
+
 numbers = count()
 
 
 def generate(name, tools):
-    """The module flong writes for a server's ``tools``."""
-    request = {"target": "python", "name": name, "tools": tools}
+    """The files that the CLI has flong write for a server's ``tools``, by name."""
+    request = {
+        "target": "python",
+        "name": name,
+        "tools": tools,
+        "reserved": RESERVED,
+        "structured": True,
+        "fileModule": "holon.ext.files",
+    }
     answered = subprocess.run(
         ["flong", "run"],
         input=json.dumps({"generate": request}),
@@ -17,12 +28,52 @@ def generate(name, tools):
         text=True,
         check=True,
     )
-    return json.loads(answered.stdout)["__init__.py"]
+    return json.loads(answered.stdout)
+
+
+async def contract(app):
+    """The app's tools as the CLI writes them, with what ``app.fn`` says of each beside its annotations."""
+    async with connect(app) as client:
+        listed = await client.tools.list()
+    tools = []
+    for each in listed:
+        tool = each.model_dump(by_alias=True, exclude_none=True)
+        told = tool.pop("_meta")["sh.holon/fn"]
+        if told["effect"] == "read" or "task" in told:
+            marks = {key: told[key] for key in ("effect", "task", "now") if key in told}
+            tool["annotations"]["sh.holon/fn"] = marks
+        tools.append(tool)
+    return tools
 
 
 def generated(*tools):
     """The class of the module flong writes for ``tools``."""
     module = ModuleType(f"generated_{next(numbers)}")
     sys.modules[module.__name__] = module
-    exec(generate("generated", tools), module.__dict__)  # noqa: S102
+    exec(generate("generated", tools)["__init__.py"], module.__dict__)  # noqa: S102
     return module.Generated
+
+
+def index(link, servers):
+    """The apps that holon.apps declares for the tools of ``servers``, by name."""
+    made = {}
+    for name, tools in servers.items():
+        listed = generated(*tools)
+        client = type("Client", (App, listed), {})
+        annotations = {tool["name"]: tool.get("annotations", {}) for tool in tools}
+        made[name] = client, listed, annotations
+
+    class Index(Apps):
+        def __init__(self, link):
+            super().__init__(link)
+            for name, (client, listed, annotations) in made.items():
+                held = client(link, name, listed, annotations)
+                setattr(self, name.replace("-", "_"), held)
+
+        def act_as(self, subject, *, actor=None):
+            return Index(self._link.act_as(subject, actor))
+
+        def as_app(self):
+            return Index(self._link.as_app())
+
+    return Index(link)

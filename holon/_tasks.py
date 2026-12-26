@@ -7,15 +7,14 @@ from mcp.types import (
     CallToolResult,
     ErrorData,
     InputRequests,
+    InputRequiredResult,
     InputResponses,
     Request,
     RequestParams,
     Result,
     TaskStatus,
 )
-from pydantic import Field, Tag, TypeAdapter
-
-from holon.ext.files._wire import RESULT_TYPE, CallResult
+from pydantic import Discriminator, Field, Tag, TypeAdapter
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 TASKS = advertise("io.modelcontextprotocol/tasks")
@@ -58,8 +57,15 @@ class CancelledTask(_Task):
     status: Literal["cancelled"]
 
 
-_Started: TypeAlias = CallResult | Annotated[CreateTaskResult, Tag("task")]
-STARTED: TypeAdapter[_Started] = TypeAdapter(Annotated[_Started, RESULT_TYPE])
+# https://modelcontextprotocol.io/specification/2026-07-28/basic#result-responses
+_RESULT_TYPE = Discriminator(lambda result: result.get("resultType", "complete"))
+_Called: TypeAlias = (
+    Annotated[CallToolResult, Tag("complete")]
+    | Annotated[InputRequiredResult, Tag("input_required")]
+)
+CALLED: TypeAdapter[_Called] = TypeAdapter(Annotated[_Called, _RESULT_TYPE])
+_Started: TypeAlias = _Called | Annotated[CreateTaskResult, Tag("task")]
+STARTED: TypeAdapter[_Started] = TypeAdapter(Annotated[_Started, _RESULT_TYPE])
 
 DetailedTask: TypeAlias = (
     WorkingTask | InputRequiredTask | CompletedTask | FailedTask | CancelledTask

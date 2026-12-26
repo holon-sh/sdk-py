@@ -4,13 +4,14 @@ Connect as someone, and call the app's functions with their own types::
 
     async with connect(app, principal={"subject": "ada"}) as ada:
         assert await ada.call(price_of, item="tea") == {"cents": 450}
-        await ada.confirm("Stop selling tea?").call(remove, item="tea")
-        refused = await ada.as_(None).call_tool("price_of", {"item": 1})
+        await ada.confirm("Stop selling tea?", typed="tea").call(remove, item="tea")
+        refused = await ada.as_(None).tools.call("price_of", {"item": 1})
 """
 
 from __future__ import annotations
 
 import base64
+import builtins
 import dataclasses
 import inspect
 import json
@@ -41,19 +42,20 @@ from mcp.types import (
     InputRequiredResult,
     InputResponses,
 )
-from pydantic import TypeAdapter
+from mcp.types import Tool as ListedTool
 from starlette.types import ASGIApp
 
 import holon.context as _holon_context
-from holon.app import App, Confirmed
+from holon.app import App, _Function
 from holon.client import App as Peer
-from holon.client import Binding, CallOptions, ToolCallError
+from holon.client import Binding, Link, ToolCallError, _Options
 from holon.context import (
     Caller,
     RequestContext,
     _valid_app_name,
     _valid_session_name,
 )
+from holon.ext.files import File, downloads
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
@@ -63,7 +65,7 @@ Elicit = Callable[[ElicitRequestParams], Awaitable[ElicitResult]]
 
 P = ParamSpec("P")
 R = TypeVar("R")
-_Ctx = TypeVar("_Ctx", Confirmed[Any], RequestContext, McpContext[Any, Any])
+_Ctx = TypeVar("_Ctx", RequestContext, McpContext[Any, Any])
 
 
 _ENDPOINT = "http://app.test/mcp"
@@ -115,6 +117,67 @@ def _headers(principal: Who | None, caller: Caller | None) -> dict[str, str]:
     return headers
 
 
+def _holding(files: Mapping[str, File], value: Any) -> Any:
+    if isinstance(value, dict):
+        file = files.get(str(value.get("id")))
+        return file or {key: _holding(files, item) for key, item in value.items()}
+    return (
+        [_holding(files, item) for item in value] if isinstance(value, list) else value
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Tools:
+    _connected: Connected
+
+    def _app(self, elicit: Elicit | None = None) -> Peer:
+        identity = {"name": "holon-testing", "version": "0"}
+        bindings = {"app": self._connected.binding}
+        return Peer(Link(identity, bindings, _options=_Options(elicit=elicit)), "app")
+
+    async def call(
+        self,
+        name: str,
+        arguments: Mapping[str, object] | None = None,
+        *,
+        input_responses: InputResponses | None = None,
+        request_state: str | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        """Call a tool by its name and return the whole result."""
+        expected, asked = self._connected._expected_confirm, list[str]()
+        typed = self._connected._typed
+
+        async def answer(request: ElicitRequestParams) -> ElicitResult:
+            if request.message != expected:
+                raise AssertionError(
+                    f"Expected confirmation prompt {expected!r}, got {request.message!r}."
+                )
+            asked.append(request.message)
+            return ElicitResult(
+                action="accept",
+                content={} if typed is None else {"confirmation": typed},
+            )
+
+        elicit = self._connected._elicit if expected is None else answer
+        result = await self._app(elicit).tools.call(
+            name,
+            arguments,
+            input_responses=input_responses,
+            request_state=request_state,
+        )
+        ran = isinstance(result, CallToolResult) and not result.is_error
+        if ran and expected is not None and not asked:
+            raise AssertionError(
+                f"Expected confirmation prompt {expected!r}, "
+                f"but {name} completed without asking."
+            )
+        return result
+
+    async def list(self) -> builtins.list[ListedTool]:
+        """Return every tool the app lists."""
+        return await self._app().tools.list()
+
+
 @dataclasses.dataclass(frozen=True)
 class Connected:
     """A test client connected to a Holon app as one identity."""
@@ -125,6 +188,7 @@ class Connected:
     _caller: Caller | None = None
     _elicit: Elicit | None = None
     _expected_confirm: str | None = None
+    _typed: str | None = None
 
     def as_(
         self, principal: Who | None, *, caller: Caller | None | EllipsisType = ...
@@ -133,10 +197,10 @@ class Connected:
         next_caller = self._caller if caller is ... else caller
         return dataclasses.replace(self, _principal=principal, _caller=next_caller)
 
-    def confirm(self, expected_question: str) -> Connected:
-        """Return a client view asserting that the next call asks ``expected_question`` and accepting it."""
+    def confirm(self, expected_question: str, *, typed: str | None = None) -> Connected:
+        """Return a client view asserting that the next call asks ``expected_question`` and accepting it, by typing ``typed`` if given."""
         return dataclasses.replace(
-            self, _elicit=None, _expected_confirm=expected_question
+            self, _elicit=None, _expected_confirm=expected_question, _typed=typed
         )
 
     def using(self, *, elicit: Elicit) -> Connected:
@@ -186,35 +250,38 @@ class Connected:
         tool: Tool | None = getattr(fn, "__holon__", None)
         if tool is None or self._offered.get(tool.name) is not tool:
             raise TypeError(f"{fn!r} is not a function that this app's fn returned.")
-        sent = [
-            param
-            for param in inspect.signature(tool.fn).parameters.values()
-            if param.name not in (*tool.resolved_params, tool.context_kwarg)
-        ]
-        bound = inspect.Signature(sent).bind(*args, **kwargs).arguments
-        model = tool.fn_metadata.arg_model
+        declared: _Function = tool.fn_metadata  # type: ignore[assignment]
+        names, model = declared.names, declared.arg_model
+        parameters = inspect.signature(tool.fn).parameters
+        sent = inspect.Signature([parameters[name] for name in names])
+        bound = sent.bind(*args, **kwargs).arguments
         given = {
-            field: bound[param.name]
-            for param, field in zip(sent, model.model_fields, strict=True)
-            if param.name in bound
+            field: bound[name]
+            for name, field in zip(names, model.model_fields, strict=True)
+            if name in bound
         }
+        files: dict[str, File] = {}
         send = partial(
             model.model_construct(**bound).model_copy(update=given).model_dump,
+            context=files,
             mode="json",
             include=set(given),
             by_alias=True,
             round_trip=True,
             warnings=False,
         )
-        arguments = send()
+        arguments = _holding(files, send())
         with suppress(Exception):
-            model.model_validate(explicit := send(exclude_unset=True))
+            explicit = _holding(files, send(exclude_unset=True))
+            model.model_validate(explicit)
             arguments = explicit
-        result = await self.call_tool(tool.name, arguments)
+        result = await self.tools.call(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
         received = result.structured_content
-        returns: TypeAdapter[Any] = tool.fn_metadata.returns  # type: ignore[attr-defined]
+        if (returns := declared.returns) is None:
+            [file] = downloads(result)
+            return file
         dump = partial(returns.dump_json, by_alias=True, round_trip=True)
         try:
             value = returns.validate_json(json.dumps(received))
@@ -225,9 +292,9 @@ class Connected:
         except ValueError as error:
             raise TypeError(
                 f"{tool.name} sent {received}, which does not read back as the type "
-                "it returns. Check what it sent with call_tool()."
+                "it returns. Check what it sent with tools.call()."
             ) from error
-        return value.result if tool.fn_metadata.wrap_output else value
+        return value.result if declared.wrap_output else value
 
     def _http(self) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(
@@ -249,44 +316,10 @@ class Connected:
         ):
             yield client
 
-    async def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        *,
-        input_responses: InputResponses | None = None,
-        request_state: str | None = None,
-    ) -> CallToolResult | InputRequiredResult:
-        """Send a raw ``tools/call`` request and return the full MCP result."""
-        options: CallOptions = {
-            "input_responses": input_responses,
-            "request_state": request_state,
-        }
-        expected, asked = self._expected_confirm, list[str]()
-
-        async def answer(request: ElicitRequestParams) -> ElicitResult:
-            if request.message != expected:
-                raise AssertionError(
-                    f"Expected confirmation prompt {expected!r}, got {request.message!r}."
-                )
-            asked.append(request.message)
-            return ElicitResult(action="accept", content={})
-
-        elicit = self._elicit if expected is None else answer
-        if elicit is not None:
-            options["elicit"] = elicit
-        binding: Binding = {"endpoint": _ENDPOINT, "http_client": self._http}
-        peer = Peer(
-            {"name": "holon-testing", "version": "0"}, "app", None, {"app": binding}
-        )
-        result = await peer._complete(name, options, arguments or {})
-        ran = isinstance(result, CallToolResult) and not result.is_error
-        if ran and expected is not None and not asked:
-            raise AssertionError(
-                f"Expected confirmation prompt {expected!r}, "
-                f"but {name} completed without asking."
-            )
-        return result
+    @property
+    def tools(self) -> _Tools:
+        """The app's tools by name: ``tools.call`` returns the whole result, and ``tools.list`` every tool."""
+        return _Tools(self)
 
 
 @asynccontextmanager

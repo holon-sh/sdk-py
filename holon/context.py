@@ -4,10 +4,13 @@ import copy
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, TypeAlias, cast
 
+import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
 from typing_extensions import TypedDict
 
@@ -46,9 +49,7 @@ def _valid_app_name(app: str) -> bool:
 
 
 def _valid_session_name(session: str) -> bool:
-    return session == "production" or (
-        bool(_SESSION_LABEL.fullmatch(session)) and session not in _RESERVED_SESSIONS
-    )
+    return bool(_SESSION_LABEL.fullmatch(session)) and session not in _RESERVED_SESSIONS
 
 
 class AddressClaims(TypedDict, total=False):
@@ -169,6 +170,28 @@ class _Request:
     authenticated: bool = False
     expires_at: float | None = None
     ended: bool = False
+    _calls: dict[anyio.CancelScope, bool] = field(default_factory=dict)
+
+    @contextmanager
+    def carrying(self, *, stream: bool) -> Iterator[None]:
+        """End what runs inside when the request's caller hangs up. A ``stream`` ends with the request."""
+        with anyio.CancelScope() as scope:
+            self._calls[scope] = stream
+            try:
+                yield
+            finally:
+                del self._calls[scope]
+        if scope.cancelled_caught:
+            raise RuntimeError(
+                "The request that this call was made for is over, so the call was ended. "
+                "Work that outlives its request must call with act_as(...) or as_app()."
+            )
+
+    def end(self, *, hung_up: bool) -> None:
+        self.ended = True
+        for scope, stream in list(self._calls.items()):
+            if hung_up or stream:
+                scope.cancel()
 
 
 _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None)
@@ -179,9 +202,9 @@ _Effect: TypeAlias = Literal["read", "write", "destructive"]
 _RANK: dict[_Effect, int] = {"read": 0, "write": 1, "destructive": 2}
 
 
-def _refuse(refusal: str) -> NoReturn:
+def _refuse(refusal: str, error: type[Exception] = RuntimeError) -> NoReturn:
     _logger.error(refusal)
-    raise RuntimeError(refusal)
+    raise error(refusal)
 
 
 def _live(call: _Running | None) -> _Running | None:

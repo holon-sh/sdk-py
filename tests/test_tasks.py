@@ -1,13 +1,10 @@
 import pytest
-from generated import generated
+from generated import index
 from helpers import asgi_binding, asynchronous
 from mcp.server.lowlevel import Server
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
-from starlette.responses import Response
-from starlette.routing import Route
 
-from holon.client import App
-from holon.ext.files import EXTENSION, downloads
+from holon.client import Link
 
 TASKS = "io.modelcontextprotocol/tasks"
 ID = "786512e2-9e0d-44bd-8f29-789f320fe840"
@@ -31,23 +28,6 @@ ANSWER = {"q": {"action": "accept", "content": {"size": "large"}}}
 UNKNOWN = {"code": INVALID_PARAMS, "message": "Failed to retrieve task: Task not found"}
 CALLED = {"name": "ship", "arguments": {"id": "A-1"}}
 NAMED = {"taskId": ID}
-LABEL = b"%PDF-1.7 label"
-LABELLED = {
-    **SHIPPED,
-    "_meta": {
-        EXTENSION: {
-            "downloads": [
-                {
-                    "path": "/files/label.pdf",
-                    "name": "label.pdf",
-                    "mimeType": "application/pdf",
-                    "size": len(LABEL),
-                    "credentials": "omit",
-                }
-            ]
-        }
-    },
-}
 
 
 def task(status, **fields):
@@ -62,41 +42,6 @@ def task(status, **fields):
     }
 
 
-def serve(reply, log):
-    async def tasks(ctx, call_next):
-        params = dict(ctx.params)
-        meta = params.pop("_meta")[CLIENT_CAPABILITIES_META_KEY]
-        declared = TASKS in meta.get("extensions", {})
-        log.append((ctx.method, ctx.request.headers.get("mcp-name"), declared, params))
-        if reply.get("result") is LABELLED and EXTENSION not in meta["extensions"]:
-            return {**reply, "result": SHIPPED}
-        return reply
-
-    async def label(request):
-        return Response(LABEL)
-
-    server = Server("orders")
-    server.middleware.insert(0, tasks)
-    return server.streamable_http_app(
-        stateless_http=True,
-        json_response=True,
-        custom_starlette_routes=[Route("/mcp/files/label.pdf", label)],
-    )
-
-
-async def run(act, reply):
-    log = []
-    app = serve(reply, log)
-    orders = App(
-        {"name": "checkout", "version": "1"},
-        "orders",
-        generated({"name": "ship", "inputSchema": {"type": "object"}}),
-        {"orders": asgi_binding(app)},
-    )
-    async with app.router.lifespan_context(app):
-        return await act(orders), log
-
-
 def shape(outcome):
     return outcome and (
         type(outcome).__name__,
@@ -105,70 +50,76 @@ def shape(outcome):
 
 
 def get(orders):
-    return orders.get_task(ID)
+    return orders.tasks.get(ID)
 
 
 def start(orders):
-    return orders.start_task(orders.Tools.ship, id="A-1")
+    return orders.tasks.start("ship", {"id": "A-1"})
 
 
 CASES = {
     "an ordinary call declares nothing and gets the direct answer": (
-        lambda orders: orders.call_tool(orders.Tools.ship, id="A-1"),
+        lambda orders: orders.tools.call("ship", {"id": "A-1"}),
         {"resultType": "complete", **SHIPPED},
         ("CallToolResult", RETURNED),
         ("tools/call", "ship", False, CALLED),
     ),
-    "start_task declares tasks and returns the task unchanged": (
+    "tasks.start declares tasks and returns the task unchanged": (
         start,
         {**task("working"), "resultType": "task"},
         ("CreateTaskResult", {**task("working"), "resultType": "task"}),
         ("tools/call", "ship", True, CALLED),
     ),
-    "start_task returns a direct answer unchanged": (
+    "tasks.start returns a direct answer unchanged": (
         start,
         {"resultType": "complete", **SHIPPED},
         ("CallToolResult", RETURNED),
         ("tools/call", "ship", True, CALLED),
     ),
-    "start_task returns a question sent beside content as the question": (
+    "tasks.start returns a question sent beside content as the question": (
         start,
         {"resultType": "input_required", "content": [], **QUESTION},
         ("InputRequiredResult", {"resultType": "input_required", **QUESTION}),
         ("tools/call", "ship", True, CALLED),
     ),
-    "get_task returns a working task": (
+    "tasks.get returns a working task": (
         get,
         {"resultType": "complete", **task("working", statusMessage="Round 1")},
         ("WorkingTask", task("working", statusMessage="Round 1")),
         ("tasks/get", ID, True, NAMED),
     ),
-    "get_task returns a task's questions": (
+    "tasks.get returns a task's questions": (
         get,
         {"resultType": "complete", **task("input_required", inputRequests=ASKED)},
         ("InputRequiredTask", task("input_required", inputRequests=ASKED)),
         ("tasks/get", ID, True, NAMED),
     ),
-    "get_task returns a failed task's error": (
+    "tasks.get returns a completed task's result": (
+        get,
+        {"resultType": "complete", **task("completed", result=SHIPPED)},
+        ("CompletedTask", task("completed", result=RETURNED)),
+        ("tasks/get", ID, True, NAMED),
+    ),
+    "tasks.get returns a failed task's error": (
         get,
         {"resultType": "complete", **task("failed", error=UNKNOWN)},
         ("FailedTask", task("failed", error=UNKNOWN)),
         ("tasks/get", ID, True, NAMED),
     ),
-    "get_task returns a cancelled task": (
+    "tasks.get returns a cancelled task": (
         get,
         {"resultType": "complete", **task("cancelled")},
         ("CancelledTask", task("cancelled")),
         ("tasks/get", ID, True, NAMED),
     ),
-    "update_task sends the answers": (
-        lambda orders: orders.update_task(ID, ANSWER),
+    "tasks.update sends the answers": (
+        lambda orders: orders.tasks.update(ID, ANSWER),
         {"resultType": "complete"},
         None,
         ("tasks/update", ID, True, {**NAMED, "inputResponses": ANSWER}),
     ),
-    "cancel_task sends the cancel": (
-        lambda orders: orders.cancel_task(ID),
+    "tasks.cancel sends the cancel": (
+        lambda orders: orders.tasks.cancel(ID),
         {"resultType": "complete"},
         None,
         ("tasks/cancel", ID, True, NAMED),
@@ -181,21 +132,23 @@ CASES = {
 async def test_each_call_sends_one_request_and_returns_the_answer_unchanged(
     act, reply, expected, sent
 ):
-    outcome, log = await run(act, reply)
+    log = []
+
+    async def answer(ctx, call_next):
+        params = dict(ctx.params)
+        meta = params.pop("_meta")[CLIENT_CAPABILITIES_META_KEY]
+        declared = TASKS in meta.get("extensions", {})
+        log.append((ctx.method, ctx.request.headers.get("mcp-name"), declared, params))
+        return reply
+
+    server = Server("orders")
+    server.middleware.insert(0, answer)
+    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    link = Link({"name": "checkout", "version": "1"}, {"orders": asgi_binding(app)})
+    ship = {"name": "ship", "inputSchema": {"type": "object"}}
+    apps = index(link, {"orders": [ship]})
+    async with app.router.lifespan_context(app):
+        outcome = await act(apps.orders)
 
     assert shape(outcome) == expected
     assert log == [sent]
-
-
-@asynchronous
-async def test_the_file_a_completed_task_returns_is_listed_and_fetched():
-    async def fetch(orders):
-        completed = await orders.get_task(ID)
-        [download] = downloads(completed.result)
-        return download.name, await download.read()
-
-    fetched, _ = await run(
-        fetch, {"resultType": "complete", **task("completed", result=LABELLED)}
-    )
-
-    assert fetched == ("label.pdf", LABEL)

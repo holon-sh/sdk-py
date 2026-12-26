@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator
+from collections.abc import Callable, Coroutine, Generator, Iterator
 from fractions import Fraction
 from functools import cache
 from types import coroutine
-from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias, TypeVar
+from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 from jsonschema.exceptions import best_match
@@ -17,38 +17,39 @@ from jsonschema.validators import extend, validator_for
 from mcp.types import CallToolResult
 from referencing import Registry
 
+RESERVED = ("tools", "tasks", "resources", "events")
+
 
 class Caller(Protocol):
-    def call_tool(
-        self, name: str, arguments: dict[str, Any]
-    ) -> Awaitable[CallToolResult]: ...
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> CallToolResult: ...
 
 
 class Generated(Protocol):
-    def __init__(self, caller: Caller) -> None: ...
+    def __init__(self: object, caller: Caller) -> None: ...
 
 
-Listed = TypeVar("Listed", bound=Generated)
-Arguments = ParamSpec("Arguments")
-Output = TypeVar("Output")
-Method: TypeAlias = Callable[
-    Concatenate[Listed, Arguments], Coroutine[Any, Any, Output]
-]
+@coroutine
+def _hand_over(
+    name: str, arguments: dict[str, Any]
+) -> Generator[tuple[str, dict[str, Any]], CallToolResult, CallToolResult]:
+    return (yield name, arguments)
 
 
 class _Naming:
-    @coroutine
-    def call_tool(
-        self, name: str, arguments: dict[str, Any]
-    ) -> Generator[tuple[str, dict[str, Any]], CallToolResult, CallToolResult]:
-        return (yield name, arguments)
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> CallToolResult:
+        return await _hand_over(name, arguments or {})
 
 
 def named(
-    listed: type[Listed],
-    method: Method[Listed, Arguments, object],
-    *args: Arguments.args,
-    **kwargs: Arguments.kwargs,
+    listed: type[Generated],
+    method: Callable[..., Coroutine[Any, Any, object]],
+    /,
+    *args: Any,
+    **kwargs: Any,
 ) -> tuple[str, dict[str, Any]]:
     """The name and arguments that calling ``method`` sends."""
     call = method(listed(_Naming()), *args, **kwargs)
@@ -57,12 +58,9 @@ def named(
     return name, arguments
 
 
-def definitions(listed: type[Generated]) -> list[dict[str, Any]]:
-    return list(getattr(sys.modules[listed.__module__], "TOOLS", ()))
-
-
 def definition(listed: type[Generated], name: str) -> dict[str, Any] | None:
-    return next((tool for tool in definitions(listed) if tool["name"] == name), None)
+    tools = sys.modules[listed.__module__].TOOLS
+    return next((tool for tool in tools if tool["name"] == name), None)
 
 
 def _multiple_of(
@@ -76,11 +74,39 @@ def _multiple_of(
         yield ValidationError(f"{instance!r} is not a multiple of {divisor}")
 
 
+def resolved(schema: dict[str, Any], within: dict[str, Any]) -> dict[str, Any]:
+    """``schema``, or what its ``$ref`` names in the ``$defs`` of ``within``."""
+    named: dict[str, Any] = within.get("$defs", {})
+    seen: set[str] = set()
+    while (ref := str(schema.get("$ref", ""))[8:]) in named and ref not in seen:
+        seen.add(ref)
+        schema = named[ref]
+    return schema
+
+
+def rows(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The schema of the items of each list that an object with the schema ``result`` holds, by property."""
+    members = {
+        name: resolved(member, result)
+        for name, member in resolved(result, result).get("properties", {}).items()
+    }
+    return {
+        name: member.get("items", {})
+        for name, member in members.items()
+        if member.get("type") == "array"
+    }
+
+
 @cache
-def _validator(listed: type[Generated], name: str) -> Validator | None:
+def _validator(
+    listed: type[Generated], name: str, *, row: bool = False
+) -> Validator | None:
     schema = (definition(listed, name) or {}).get("outputSchema")
     if schema is None:
         return None
+    if row:
+        [items] = rows(schema).values()
+        schema = {**items, "$defs": schema.get("$defs", {})}
     stock = validator_for(schema)
     stock.check_schema(schema)
     inexact = Draft202012Validator.VALIDATORS["multipleOf"]
@@ -100,7 +126,10 @@ def _validator(listed: type[Generated], name: str) -> Validator | None:
     )
 
 
-def validate(listed: type[Generated], name: str, value: Any, label: str) -> None:
-    validator = _validator(listed, name)
+def validate(
+    listed: type[Generated], name: str, value: Any, label: str, *, row: bool = False
+) -> None:
+    """Check ``value`` against the tool's output schema, or as one ``row`` of the list in it."""
+    validator = _validator(listed, name, row=row)
     if validator is not None and (error := best_match(validator.iter_errors(value))):
         raise ValueError(f"Invalid {label}: {error.message}") from error

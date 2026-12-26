@@ -8,7 +8,7 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
     from pydantic import Field
     from typing_extensions import TypedDict
 
-    from holon.app import App, Confirmed, Context, Prompt, ToolError, ask
+    from holon.app import App, Context, Question, ToolError, ask
     from holon.testing import connect
 
     app = App("com.example/orders", version="0.1.0", description="Customer orders")
@@ -26,32 +26,31 @@ Declare functions with ``app.fn``, and test them with ``holon.testing``::
             raise ToolError(f"{item} is not on sale.")
         return {"cents": PRICES[item]}
 
-    def confirm_remove(ctx: Context, item: str) -> Prompt[int]:
+    def confirm_remove(ctx: Context, item: str) -> Question:
         if ctx.principal is None:
             raise ToolError("Sign in to change what is on sale.")
-        return ask(f"Stop selling {item}?", price_of(item)["cents"])
+        return ask(f"Stop selling {item}?", typed=item)
 
     @app.fn.write(confirm=confirm_remove)
-    def remove(confirmed: Confirmed[int], item: Item) -> Price:
+    def remove(item: Item) -> Price:
         \"\"\"Stop selling an item, and say what it cost.\"\"\"
-        del PRICES[item]
-        return {"cents": confirmed.value}
+        return {"cents": PRICES.pop(item)}
 
     async def sell_and_remove() -> None:
         async with connect(app, principal={"subject": "ada"}) as ada:
             assert await ada.call(price_of, item="tea") == {"cents": 450}
-            sure = ada.confirm("Stop selling tea?")
+            sure = ada.confirm("Stop selling tea?", typed="tea")
             assert await sure.call(remove, item="tea") == {"cents": 450}
 
     def test_orders() -> None:
         asyncio.run(sell_and_remove())
 """
 
-import copy
 import dataclasses
 import functools
 import inspect
 import json
+import logging
 import os
 import sys
 import typing
@@ -63,24 +62,25 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, contextmanager
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
+from math import ceil
 from pathlib import Path
 from typing import (
     Annotated,
     Any,
     Concatenate,
-    Generic,
     Literal,
     NoReturn,
     ParamSpec,
+    Protocol,
     TypeAlias,
     TypedDict,
     TypeVar,
     Unpack,
     get_args,
-    get_origin,
     overload,
 )
 from uuid import uuid4
@@ -88,6 +88,8 @@ from uuid import uuid4
 import anyio.to_thread
 from mcp.server import CallNext, HandlerResult, MCPServer, ServerRequestContext
 from mcp.server.apps import Apps
+from mcp.server.context import ServerMiddleware
+from mcp.server.extension import Extension, MethodBinding
 from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Elicit, Resolve
 from mcp.server.mcpserver.exceptions import (
@@ -110,21 +112,31 @@ from mcp.server.mcpserver.utilities.func_metadata import (
     func_metadata,
 )
 from mcp.server.request_state import RequestStateSecurity
-from mcp.shared.exceptions import NoBackChannelError
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
+from mcp.shared.exceptions import MCPError, NoBackChannelError
 from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
+    INTERNAL_ERROR,
     CallToolResult,
+    ElicitResult,
     Icon,
     InputRequiredResult,
+    PaginatedRequestParams,
+    RequestParams,
     TextContent,
     ToolAnnotations,
 )
-from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
+from starlette.applications import Starlette
 
+from holon._events import EVENTS
+from holon._generated import RESERVED, resolved, rows
+from holon._serving import Call, Calls, Changes
+from holon._serving import call as _call
 from holon.context import (
     Caller,
     Principal,
@@ -135,74 +147,88 @@ from holon.context import (
     _Running,
     get_context,
 )
+from holon.ext.files._file import File, file_ids, marks_file
+from holon.ext.files._server import Files, inline_bytes, returned, unread
+from holon.ext.files._wire import EXTENSION
 
 __all__ = [
     "App",
-    "Confirmed",
     "Context",
-    "Prompt",
+    "Cursor",
+    "Question",
     "ToolError",
     "ask",
 ]
 
 _PAGE_URI = "ui://page"
+_CONFIRMED = "sh.holon/confirmed"
+_BEGINNING = "start"
+"""The cursor of an event source before its first row. Every other cursor is the ``id`` of a row."""
+_logger = logging.getLogger(__name__)
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
 P = ParamSpec("P")
 R = TypeVar("R")
-T = TypeVar("T")
-T_co = TypeVar("T_co", covariant=True)
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
 """Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
 
 
-@dataclasses.dataclass(frozen=True)
-class Confirmed(Generic[T_co]):
-    """What a function receives once the caller accepted the question ``confirm`` asked.
+class _Position:
+    pass
 
-    ``value`` is what ``confirm`` passed to ``ask``. ``holon.context.get_context()`` says who accepted.
-    """
 
-    value: T_co
+Cursor: TypeAlias = Annotated[str, _Position()]
+"""Annotates the parameter ``since: Cursor | None = None``, which takes the ``id`` of the last row its caller has."""
 
 
 @dataclasses.dataclass(frozen=True)
-class Prompt(Generic[T_co]):
-    """The question ``confirm`` asks, and the value the function receives once it is accepted."""
+class Question:
+    """The question ``confirm`` asks, and the text its caller has to type to accept it, if any."""
 
     question: str
-    value: T_co
+    typed: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.question.strip():
-            raise ValueError("Confirmation question must be a non-empty string.")
+        said = [self.question, *([] if self.typed is None else [self.typed])]
+        if not all(isinstance(each, str) and each.strip() for each in said):
+            raise ValueError("A question and its typed text must be non-empty strings.")
 
 
-@overload
-def ask(question: str) -> Prompt[None]: ...
-@overload
-def ask(question: str, value: T) -> Prompt[T]: ...
-def ask(question: str, value: Any = None) -> Prompt[Any]:
-    """Ask the caller ``question`` before the function runs, and hand it ``value`` as ``Confirmed.value``."""
-    return Prompt(question, value)
+def ask(question: str, *, typed: str | None = None) -> Question:
+    """Ask the caller ``question`` before the function runs. With ``typed``, the caller accepts by typing that text."""
+    return Question(question, typed)
 
 
+_Asked: TypeAlias = str | Question | None
 _Confirm: TypeAlias = Callable[
-    Concatenate[RequestContext, P], Prompt[T] | Awaitable[Prompt[T]]
+    Concatenate[RequestContext, P], _Asked | Awaitable[_Asked]
 ]
-_ConfirmText: TypeAlias = Callable[Concatenate[RequestContext, P], str | Awaitable[str]]
-_Confirming: TypeAlias = Callable[
-    [Callable[Concatenate[Confirmed[T], P], R]],
-    Callable[Concatenate[Confirmed[T], P], R],
-]
+
+
+_Newest: TypeAlias = str | int | None
+_Now: TypeAlias = Callable[..., _Newest | Awaitable[_Newest]]
+
+
+class _Confirming(Protocol[P]):
+    @overload
+    def __call__(
+        self, function: Callable[Concatenate[RequestContext, P], R], /
+    ) -> Callable[Concatenate[RequestContext, P], R]: ...
+    @overload
+    def __call__(self, function: Callable[P, R], /) -> Callable[P, R]: ...
 
 
 class _Options(TypedDict, total=False):
     title: str | None
     page: bool
     meta: Mapping[str, Any] | None
+    task: bool
+
+
+class _ReadOptions(_Options, total=False):
+    now: _Now | None
 
 
 class _WriteOptions(_Options, total=False):
@@ -216,7 +242,18 @@ def _is_async(function: Callable[..., Any]) -> bool:
     )
 
 
-def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any]:
+@contextmanager
+def _telling(effect: _Effect, changed: Callable[[], None]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        if effect != "read":
+            changed()
+
+
+def _guarded(
+    effect: _Effect, function: Callable[..., Any], changed: Callable[[], None]
+) -> Callable[..., Any]:
     name = function.__name__
 
     def finished(result: Any) -> Any:
@@ -225,11 +262,11 @@ def _guarded(effect: _Effect, function: Callable[..., Any]) -> Callable[..., Any
         return result
 
     async def awaited(*args: Any, **kwargs: Any) -> Any:
-        with _Running(name, effect):
+        with _telling(effect, changed), _Running(name, effect):
             return finished(await function(*args, **kwargs))
 
     def ran(*args: Any, **kwargs: Any) -> Any:
-        with _Running(name, effect):
+        with _telling(effect, changed), _Running(name, effect):
             return finished(function(*args, **kwargs))
 
     run = awaited if _is_async(function) else ran
@@ -261,8 +298,9 @@ def _has_decorator_above(function: Callable[..., Any]) -> bool:
 
 
 class _Fn:
-    def __init__(self, offer: Callable[..., Tool]) -> None:
+    def __init__(self, offer: Callable[..., Tool], changed: Callable[[], None]) -> None:
         self._offer = offer
+        self._changed = changed
 
     def _declare(
         self,
@@ -289,7 +327,7 @@ class _Fn:
             def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
                 _refuse(f"{name} asks its caller first, so it runs only as a tool call")
 
-            guarded = _guarded(effect, function)
+            guarded = _guarded(effect, function, self._changed)
             made: Callable[..., Any] = refuse if confirm else guarded
             made.__holon__ = self._offer(effect, guarded, confirm, **options)  # type: ignore[attr-defined]
             return made
@@ -299,12 +337,12 @@ class _Fn:
     @overload
     def read(self, function: _F, /) -> _F: ...
     @overload
-    def read(self, /, **options: Unpack[_Options]) -> Callable[[_F], _F]: ...
+    def read(self, /, **options: Unpack[_ReadOptions]) -> Callable[[_F], _F]: ...
     def read(
         self,
         function: Callable[..., Any] | None = None,
         /,
-        **options: Unpack[_Options],
+        **options: Unpack[_ReadOptions],
     ) -> Any:
         """Declare a function that changes nothing."""
         decorate = self._declare("read", False, options)
@@ -314,12 +352,8 @@ class _Fn:
     def write(self, function: _F, /) -> _F: ...
     @overload
     def write(
-        self, /, *, confirm: _Confirm[P, T], **options: Unpack[_WriteOptions]
-    ) -> _Confirming[T, P, R]: ...
-    @overload
-    def write(
-        self, /, *, confirm: _ConfirmText[P], **options: Unpack[_WriteOptions]
-    ) -> _Confirming[None, P, R]: ...
+        self, /, *, confirm: _Confirm[P], **options: Unpack[_WriteOptions]
+    ) -> _Confirming[P]: ...
     @overload
     def write(
         self, /, *, confirm: Literal[False] = False, **options: Unpack[_WriteOptions]
@@ -340,6 +374,70 @@ class _Fn:
         return decorate if function is None else decorate(function)
 
     __call__ = write
+
+
+class _Start:
+    """Answers where an event source stands, so that a subscriber starts from there."""
+
+    def __init__(
+        self, event: dict[str, Any], now: _Now, wire: Sequence[str], rows: str
+    ) -> None:
+        read = list(inspect.signature(now, eval_str=True).parameters.values())
+        others = [each for each in wire if each != "since"]
+        contexts = (Context, RequestContext)
+        self._context = (
+            bool(read)
+            and read[0].annotation in contexts
+            and read[0].kind < inspect.Parameter.VAR_POSITIONAL
+        )
+        by_name = read[self._context :]
+        self._names = [each.name for each in by_name if each.kind in _BY_NAME]
+        if len(self._names) != len(by_name) or not {*self._names} <= {*others}:
+            raise TypeError(
+                "now takes the function's own arguments by the same names, "
+                f"without since: {others}. It can take a Context before them, by position."
+            )
+        self.event, self._now, self.rows = event, now, rows
+
+    async def __call__(self, arguments: Mapping[str, Any]) -> CallToolResult:
+        given = {name: arguments[name] for name in self._names}
+        asking = partial(self._now, *[get_context()][: self._context], **given)
+        with _Running(f"{self.event['name']}'s now", "read"):
+            newest = await anyio.to_thread.run_sync(asking)
+            if inspect.isawaitable(newest):
+                newest = await newest
+        if isinstance(newest, bool) or not isinstance(newest, _Newest):
+            raise TypeError(f"now returned {newest!r}, not the id of a row or None.")
+        cursor = _BEGINNING if newest in (None, "") else str(newest)
+        return CallToolResult(content=[], structured_content={"cursor": cursor})
+
+
+def _is_cursor(hint: Any) -> bool:
+    marks = getattr(hint, "__metadata__", ())
+    return any(isinstance(mark, _Position) for mark in marks) or any(
+        _is_cursor(part) for part in get_args(hint)
+    )
+
+
+def _source(
+    event: dict[str, Any], now: _Now, wire: Sequence[str], result: JsonSchemaValue
+) -> _Start:
+    lists = rows(result)
+    if len(lists) != 1:
+        raise TypeError(
+            f"now needs a result that holds exactly one list, and this one holds {len(lists)}."
+        )
+    [(held, items)] = lists.items()
+    row = resolved(items, result)
+    position = resolved(row.get("properties", {}).get("id", {}), result)
+    if position.get("type") not in ("string", "integer") or "id" not in row.get(
+        "required", ()
+    ):
+        raise TypeError(
+            "now needs rows that each have an id, a string or a whole number."
+        )
+    event["payloadSchema"] = {**items, "$defs": result.get("$defs", {})}
+    return _Start(event, now, wire, held)
 
 
 def _who(_: Any) -> str:
@@ -373,28 +471,56 @@ def _confirmation(
             f"then the function's own arguments by the same names: {wire}."
         )
 
-    async def prompt(**arguments: Any) -> Any:
-        asking = partial(confirm, get_context(), **copy.deepcopy(arguments))
+    async def prompt(**arguments: Any) -> Question | None:
+        asking = partial(confirm, get_context(), **unread(arguments))
         with _Running(f"{name}'s confirm", "read"):
             asked = await anyio.to_thread.run_sync(asking)
             if inspect.isawaitable(asked):
                 asked = await asked
-            return ask(asked) if isinstance(asked, str) else asked
+            return asked if isinstance(asked, Question | None) else ask(asked)
 
     prompt.__signature__ = inspect.Signature(read[1:])  # type: ignore[attr-defined]
 
-    def question(asked: Annotated[Prompt[Any], Resolve(prompt)]) -> Elicit[_Unfilled]:
-        return Elicit(asked.question, _Unfilled)
+    def question(
+        ctx: McpContext[Any, Any],
+        asked: Annotated[Question | None, Resolve(prompt)],
+    ) -> Elicit[Any] | None:
+        if asked is None:
+            return None
+        declared = ctx.client_capabilities
+        if declared and f"confirm:{name}" not in (ctx.input_responses or {}):
+            modes = declared.elicitation
+            if modes is None or (modes.url and not modes.form):
+                raise ToolError(
+                    f"{name} asks its caller to confirm first, which this client cannot do."
+                )
+        if asked.typed is None:
+            return Elicit(asked.question, _Unfilled)
+        label = Field(title=f"Type {asked.typed} to confirm")
+        form = create_model(
+            "Confirmation", __base__=_Unfilled, confirmation=(str, label)
+        )
+        return Elicit(asked.question, form)
 
     question.__module__, question.__qualname__ = "confirm", name
+    refusal = f"{name} was not confirmed, so it did nothing."
+
+    def refused(ctx: McpContext[Any, Any]) -> None:
+        reply = (ctx.input_responses or {}).get(f"confirm:{name}")
+        if isinstance(reply, ElicitResult) and reply.action != "accept":
+            raise ToolError(refusal)
 
     def confirmed(
-        asked: Annotated[Prompt[Any], Resolve(prompt)],
-        answer: Annotated[ElicitationResult[_Unfilled], Resolve(question)],
-    ) -> Confirmed[Any]:
+        unrefused: Annotated[None, Resolve(refused)],
+        asked: Annotated[Question | None, Resolve(prompt)],
+        answer: Annotated[ElicitationResult[Any], Resolve(question)],
+    ) -> None:
+        if asked is None:
+            return
         if not isinstance(answer, AcceptedElicitation):
-            raise ToolError(f"{name} was not confirmed, so it did nothing.")
-        return Confirmed(asked.value)
+            raise ToolError(refusal)
+        if asked.typed is not None and answer.data.confirmation != asked.typed:
+            raise ToolError(f"{refusal} Type {asked.typed} to confirm.")
 
     return Resolve(confirmed)
 
@@ -442,8 +568,6 @@ class _Arguments(_Schema):
             raise TypeError(
                 "use Context to read Holon identity; do not accept it as a wire argument."
             )
-        if issubclass(schema["cls"], Confirmed):
-            raise TypeError("only confirm gives a Confirmed; callers cannot send one.")
         return _closed(super().dataclass_schema(schema))
 
 
@@ -493,17 +617,28 @@ def _number(text: str) -> float:
     return int(number) if number == number.to_integral_value() else float(text)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Answered:
+    whole: CallToolResult
+
+
 class _Function(FuncMetadata):
     names: list[str]
-    returns: TypeAdapter[Any]
+    effect: _Effect
+    returns: TypeAdapter[Any] | None
+    start: _Start | None = None
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
-        check = partial(self.arg_model.model_validate_json, strict=True, extra="forbid")
-
         def read(given: dict[str, Any]) -> BaseModel:
             sent = json.dumps(given)
+            check = partial(
+                self.arg_model.model_validate_json,
+                strict=True,
+                extra="forbid",
+                context=file_ids(given),
+            )
             try:
                 return check(sent)
             except ValidationError:
@@ -516,16 +651,40 @@ class _Function(FuncMetadata):
         fields = zip(self.names, self.arg_model.model_fields, strict=True)
         return {name: getattr(arguments, field) for name, field in fields}
 
+    async def call_fn(
+        self,
+        fn: Callable[..., Any],
+        fn_is_async: bool,
+        arguments: dict[str, Any],
+        arguments_to_pass_directly: dict[str, Any] | None = None,
+    ) -> Any:
+        call = _call.get() or Call()
+        if call.now:
+            assert self.start is not None
+            return _Answered(await self.start(arguments))
+        if not call.cancelled:
+            with call.running():
+                result = await super().call_fn(
+                    fn, fn_is_async, arguments, arguments_to_pass_directly
+                )
+                if self.returns is not None:
+                    return result
+                with _Running(fn.__name__, self.effect):
+                    return await returned(result)
+        raise ToolError(f"{fn.__name__} was cancelled.")
+
     def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:
-        if isinstance(result, InputRequiredResult):
-            return result
-        returned = self.returns.validate_python(
+        if isinstance(result, _Answered):
+            return result.whole
+        if self.returns is None or isinstance(result, InputRequiredResult):
+            return result  # type: ignore[no-any-return]
+        checked = self.returns.validate_python(
             {"result": result} if self.wrap_output else result,
             from_attributes=True,
             by_name=True,
         )
         sent = self.returns.dump_python(
-            returned, mode="json", by_alias=True, warnings="error"
+            checked, mode="json", by_alias=True, warnings="error"
         )
         [shown] = sent.values() if self.wrap_output else [sent]
         if not isinstance(shown, str):
@@ -533,6 +692,24 @@ class _Function(FuncMetadata):
         return CallToolResult(
             content=[TextContent(type="text", text=shown)], structured_content=sent
         )
+
+
+def _output(
+    name: str, shape: Any
+) -> tuple[str, TypeAdapter[Any] | None, JsonSchemaValue | None]:
+    if shape is File:
+        return "file", None, None
+    output, returns = "object", TypeAdapter[Any](shape)
+    result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+    if marks_file(result):
+        raise TypeError("a File is returned only by itself, as -> File.")
+    root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
+    if root.get("type") != "object":
+        output, returns = "value", TypeAdapter(create_model(name, result=(shape, ...)))
+        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
+        result.pop("title")
+    _stated(result, "returns")
+    return output, returns, result
 
 
 def _build(
@@ -543,11 +720,17 @@ def _build(
     page: bool = False,
     meta: Mapping[str, Any] | None = None,
     idempotent: bool | None = None,
+    task: bool = False,
+    now: _Now | None = None,
 ) -> Tool:
     name: str = function.__name__
     # https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
     if not (checked := validate_tool_name(name)).is_valid:
         raise TypeError(" ".join(checked.warnings))
+    if name in RESERVED:
+        raise TypeError(
+            f"every client keeps the names {', '.join(RESERVED)} for MCP; use another."
+        )
     if not (description := (inspect.getdoc(function) or "").strip()):
         raise TypeError("needs a docstring, which is what a model reads to choose it.")
 
@@ -564,20 +747,25 @@ def _build(
         raise TypeError(
             f"write the type of {', '.join(untyped)}, so callers know what to send and expect."
         )
-    proven = [
-        param
-        for param in parameters
-        if (get_origin(hints[param]) or hints[param]) is Confirmed
-    ]
-    if len(proven) != bool(confirm):
+    if task and now:
+        raise TypeError("task=True and now cannot go together.")
+    if task and not _is_async(function):
         raise TypeError(
-            "a function takes one Confirmed[...] parameter if it sets confirm, and none otherwise."
+            "write async def for task=True, because a def runs on a thread that "
+            "nothing can stop."
         )
+    if now and effect != "read":
+        raise TypeError("now is for app.fn.read.")
+    if any(
+        _is_cursor(hints[each]) and (each != "since" or param.default is not None)
+        for each, param in parameters.items()
+    ):
+        raise TypeError("a Cursor is the parameter since: Cursor | None = None.")
     context = find_context_parameter(function)
-    resolved = find_resolved_parameters(function)
-    if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved.values()):
+    resolved_params = find_resolved_parameters(function)
+    if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved_params.values()):
         raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
-    wire = [param for param in parameters if param not in (*proven, context, *resolved)]
+    wire = [param for param in parameters if param not in (context, *resolved_params)]
     if any(_hides_resolve(hints[param]) for param in wire):
         raise TypeError(
             "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
@@ -601,28 +789,63 @@ def _build(
     if (reason := find_invalid_x_mcp_header(schema)) is not None:
         raise TypeError(f"invalid x-mcp-header: {reason}")
     if confirm:
-        if resolved:
+        if any(marker.fn is not get_context for marker, _ in resolved_params.values()):
             raise TypeError(
-                "a function with confirm takes no Context or Resolve(...); "
-                "holon.context.get_context() says who called, and Confirmed.value "
-                "holds what confirm passes to ask(question, value)."
+                "a function with confirm takes no Resolve(...), which would run "
+                "before its caller accepts; Context says who called."
             )
-        resolved[proven[0]] = (_confirmation(name, confirm, wire), False)
+        resolved_params[_CONFIRMED] = (_confirmation(name, confirm, wire), False)
+        unconfirmed = function
+
+        @functools.wraps(unconfirmed)
+        def function(**arguments: Any) -> Any:
+            del arguments[_CONFIRMED]
+            return unconfirmed(**arguments)
+
+    if _is_cursor(hints.get("since")):
+        if "since" not in schema["properties"]:
+            raise TypeError("a Cursor has no alias; callers send it as since.")
+        told = schema["properties"]["since"].get("description")
+        schema["properties"]["since"] = {
+            "type": "string",
+            **({"description": told} if told else {}),
+        }
+    elif now:
+        raise TypeError("now needs the parameter since: Cursor | None = None.")
     if wire:
         _stated(schema, "arguments")
     schema.pop("title")
+    if marks_file(schema):
+        if now:
+            raise TypeError(
+                "now cannot go with a File, because a subscription carries no File."
+            )
+        if not _is_async(function):
+            raise TypeError("write async def, because reading a File is awaited.")
+    inline_bytes(schema)
 
-    shape: Any = hints["return"]
-    returns: TypeAdapter[Any] = TypeAdapter(shape)
-    result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-    root = result.get("$defs", {}).get(result.get("$ref", "")[8:], result)
-    if wrapped := root.get("type") != "object":
-        returns = TypeAdapter(create_model(name, result=(shape, ...)))
-        result = returns.json_schema(mode="serialization", schema_generator=_Schema)
-        result.pop("title")
-    _stated(result, "returns")
+    output, returns, result = _output(name, hints["return"])
 
-    ours: dict[str, Any] = {"sh.holon/fn": {"effect": effect, "confirm": bool(confirm)}}
+    start = None
+    if now:
+        asked = {k: v for k, v in schema["properties"].items() if k != "since"}
+        event = {
+            "name": name,
+            "description": description,
+            "delivery": ["poll"],
+            "inputSchema": {**schema, "properties": asked},
+        }
+        start = _source(event, now, wire, result or {})
+
+    ours: dict[str, Any] = {
+        "sh.holon/fn": {
+            "effect": effect,
+            "output": output,
+            "confirm": bool(confirm),
+            **({"task": True} if task else {}),
+            **({"now": True} if now else {}),
+        }
+    }
     if ours.keys() & (own := meta or {}).keys():
         raise TypeError("meta cannot set 'sh.holon/fn'.")
     if page:
@@ -636,14 +859,16 @@ def _build(
         fn_metadata=_Function(
             arg_model=arguments,
             names=wire,
+            effect=effect,
             output_schema=result,
-            wrap_output=wrapped,
+            wrap_output=output == "value",
             returns=returns,
+            start=start,
         ),
         is_async=_is_async(function),
         context_kwarg=context,
-        resolved_params=resolved,
-        resolver_plans=build_resolver_plans(resolved, set(wire)),
+        resolved_params=resolved_params,
+        resolver_plans=build_resolver_plans(resolved_params, set(wire)),
         annotations=ToolAnnotations(
             read_only_hint=effect == "read",
             destructive_hint=None if effect == "read" else effect == "destructive",
@@ -653,8 +878,88 @@ def _build(
     )
 
 
+class _Poll(RequestParams):
+    name: str
+    arguments: dict[str, Any] | None = None
+    cursor: str | None = None
+    max_events: int | None = None
+
+
+class _Events(Extension):
+    """Offers the functions declared with ``now`` as MCP's events, https://modelcontextprotocol.io/seps/3415."""
+
+    identifier = EVENTS
+    server: MCPServer[Any]
+
+    def __init__(self, sources: Mapping[str, _Start]) -> None:
+        self._sources = sources
+
+    def methods(self) -> Sequence[MethodBinding]:
+        return [
+            MethodBinding("events/list", PaginatedRequestParams, self._list),
+            MethodBinding("events/poll", _Poll, self._poll),
+        ]
+
+    async def _list(self, *_: Any) -> HandlerResult:
+        return {"events": [source.event for source in self._sources.values()]}
+
+    async def _poll(
+        self, ctx: ServerRequestContext[Any, Any], poll: _Poll
+    ) -> HandlerResult:
+        name, cursor = poll.name, poll.cursor
+        if name not in self._sources:
+            raise MCPError(-32023, f"There is no event {name}.")
+        since = {} if cursor in (None, _BEGINNING) else {"since": cursor}
+        context = McpContext(request_context=ctx, mcp_server=self.server)
+        _call.set(Call(now=cursor is None))
+        try:
+            read = await self.server.call_tool(
+                name, {**(poll.arguments or {}), **since}, context
+            )
+        except ToolError as error:
+            raise MCPError(-32024, str(error)) from error
+        assert isinstance(read, CallToolResult) and read.structured_content is not None
+        rows = read.structured_content.get(self._sources[name].rows, [])
+        rows = rows[: poll.max_events]
+        last = str(rows[-1]["id"]) if rows else cursor
+        told = {"name": name, "timestamp": datetime.now(UTC).isoformat()}
+        return {
+            "events": [
+                {**told, "eventId": str(row["id"]), "data": row} for row in rows
+            ],
+            "cursor": last or read.structured_content["cursor"],
+            "truncated": False,
+            "hasMore": last != cursor,
+            "nextPollMs": 10_000,
+        }
+
+
 class _Server(MCPServer[Any]):
     page: Path | None = None
+
+    def _fitting(self, options: dict[str, Any]) -> dict[str, Any]:
+        inline = self.extensions.get(EXTENSION, {}).get("maxInlineBytes", 0)
+        needed = 4 * ceil(inline / 3)
+        usual = DEFAULT_MAX_REQUEST_BODY_SIZE + needed
+        limit = options.setdefault("max_request_body_size", usual)
+        if needed and limit <= needed:
+            raise ValueError(
+                f"max_request_body_size is {limit} bytes, but the files of one call "
+                f"alone take {needed} as base64: raise it, or lower their MaxSize."
+            )
+        return options
+
+    def streamable_http_app(self, **options: Any) -> Starlette:
+        return super().streamable_http_app(**self._fitting(options))
+
+    async def run_streamable_http_async(self, **options: Any) -> None:
+        await super().run_streamable_http_async(**self._fitting(options))
+
+    def sse_app(self, **options: Any) -> Starlette:
+        return super().sse_app(**self._fitting(options))
+
+    async def run_sse_async(self, **options: Any) -> None:
+        await super().run_sse_async(**self._fitting(options))
 
     async def call_tool(
         self,
@@ -669,9 +974,9 @@ class _Server(MCPServer[Any]):
                 f"{name} asks its caller first, and this connection cannot carry the question."
             ) from error
         except UnexpectedToolError as error:
-            raise UnexpectedToolError(
-                f"{name} failed. The app's logs have the cause, under {uuid4()}."
-            ) from error
+            crash = f"{name} failed. The app's logs have the cause, under {uuid4()}."
+            _logger.exception(crash)
+            raise MCPError(INTERNAL_ERROR, crash) from error
         except ToolError as error:
             cause = error.__cause__
             if not isinstance(cause, ValidationError):
@@ -755,16 +1060,17 @@ class App:
         }
         self._lifespan = lifespan
         self._tools: dict[str, Tool] = {}
+        self._changes = Changes()
         self.page = page
 
     @cached_property
     def fn(self) -> _Fn:
         """Declares the functions this app offers: ``app.fn.read`` for one that changes nothing and
         ``app.fn.write`` for one that changes something; ``@app.fn`` is short for ``@app.fn.write``.
-        Each is the outermost decorator, and takes ``title``, ``page`` and ``meta``. A write also takes
+        Each is the outermost decorator, and takes ``title``, ``page``, ``meta`` and ``task``. A write also takes
         ``idempotent``, and ``destructive=False``, which promises that it only adds: without it callers
         are told that it may destroy something. A function in another module is offered once that module
-        is imported. One without ``confirm`` may take a ``Context`` first, which says who called.
+        is imported. It may take a ``Context`` first, which says who called.
 
         While a function runs, calling a function or another app's tool of a stronger effect is refused.
         A tool without MCP annotations is not noticed, nor is a function that changes data itself, through
@@ -772,13 +1078,42 @@ class App:
 
         A write with ``confirm`` asks its caller first. ``confirm`` takes the ``Context``, then the
         function's own arguments by the same names, in the same order and with the same defaults, and
-        returns the question, or ``ask(question, value)`` to hand the function a value. Nothing else of
-        the function runs until the caller accepts. ``confirm`` runs as a read function, and may run again
-        once the caller accepts: the function receives the latest value, so name in the question whatever
-        must not change in between. A function with ``confirm`` runs only as a tool call; code it shares
-        goes in an ordinary function.
+        returns the question, ``ask(question, typed=text)`` for one the caller accepts by typing that
+        text, or ``None`` when there is nothing to ask. Nothing else of the function runs until the caller
+        accepts. ``confirm`` runs as a read function, and runs again once the caller accepts: an answer
+        counts only for the question it was given to, so name in the question whatever must not change in
+        between. A function with ``confirm`` runs only as a tool call; code it shares goes in an ordinary
+        function.
+
+        Callers can start a function with ``task=True`` as a task, which goes on after they leave. Holon
+        keeps the task: the function is an ordinary ``async def`` that returns its value, runs once, and is
+        cancelled as any coroutine is, so that ``finally`` can await what it cleans up. A caller that awaits
+        it gets its value as from any other function.
+
+        Callers can subscribe to a read with ``now``, an event source. It returns one list of rows, oldest
+        first, each with an ``id`` that is its position: those after ``since``, or the first ones without
+        it. ``now`` takes the function's other arguments by the same names, and returns the ``id`` of the
+        newest row, or ``None`` when there are none. Here ``db`` is the app's own database::
+
+            @app.fn.read(now=lambda store: db.newest_order_id(store))
+            async def order_placed(store: str, since: Cursor | None = None) -> list[Order]:
+                return await db.orders_after(store, since, limit=100)
+
+        ``now`` runs as a read function, before a subscription starts, and refuses it by raising
+        ``ToolError``. Positions follow the order in which rows become visible: one that appears later
+        with a lower position is skipped.
+
+        Callers can watch every read. They read again once a function that writes has run, and after
+        :meth:`changed`.
         """
-        return _Fn(self._offer)
+        return _Fn(self._offer, self._changes.tell)
+
+    async def changed(self) -> None:
+        """Tell the callers that watch or subscribe to this app's functions to read again.
+
+        Only for a change that no function of this app made. After a function that writes, they are told.
+        """
+        self._changes.tell()
 
     def _offer(
         self, effect: _Effect, function: Callable[..., Any], *args: Any, **options: Any
@@ -806,7 +1141,8 @@ class App:
 
         Declare functions before using it.
         """
-        extensions: list[Apps] = []
+        extensions: list[Extension] = []
+        middleware: list[ServerMiddleware[Any]] = [_accept_without_content, Calls()]
         if (page := self.page) is not None:
             built, flat = page / "mcp" / "index.html", page / "index.html"
 
@@ -816,20 +1152,34 @@ class App:
                 except OSError:
                     raise ResourceError("The app's page has not been built.") from None
 
-            extensions.append(Apps())
-            extensions[0].add_resource(
+            apps = Apps()
+            apps.add_resource(
                 FunctionResource(uri=_PAGE_URI, name="Page", fn=read_page)
             )
-        lifespan = self._lifespan
+            extensions.append(apps)
+        lifespan, tools = self._lifespan, list(self._tools.values())
+        if any(marks_file(tool.parameters) for tool in tools):
+            extensions.append(files := Files(tools))
+            middleware.append(files.list_tools)
+        sources = {
+            tool.name: tool.fn_metadata.start
+            for tool in tools
+            if isinstance(tool.fn_metadata, _Function) and tool.fn_metadata.start
+        }
+        if sources:
+            extensions.append(events := _Events(sources))
         server = _Server(
             **self._options,
-            tools=list(self._tools.values()),
+            tools=tools,
             lifespan=None if lifespan is None else lambda _: lifespan(self),
             extensions=extensions,
-            middleware=[_accept_without_content],
+            middleware=middleware,
+            subscriptions=self._changes,
             request_state_security=RequestStateSecurity(
                 keys=[os.urandom(32)], bind_principal=_who
             ),
         )
         server.page = page
+        if sources:
+            events.server = server
         return server

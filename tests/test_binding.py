@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import httpx2
 import pytest
-from helpers import asynchronous, mcp_request, served
+from helpers import asynchronous
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
@@ -10,7 +9,7 @@ from mcp.server.auth.provider import AccessToken
 
 from holon.binding import Binding, EgressDestination, current_caller
 from holon.context import Caller, get_context
-from holon.serve import App, _asgi
+from holon.testing import connect
 
 RESERVED_APPS = (
     "api",
@@ -93,10 +92,7 @@ def test_binding_fields_are_optional() -> None:
 
 
 @asynchronous
-async def test_binding_tool_round_trips_over_holon_serve(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("HOLON_PLATFORM", "1")
+async def test_a_bind_tool_answers_the_calling_app() -> None:
     server = MCPServer("postgres")
 
     @server.tool()
@@ -107,33 +103,16 @@ async def test_binding_tool_round_trips_over_holon_serve(
             egress=[EgressDestination(host="postgres.internal", ports=[5432])],
         )
 
-    request = mcp_request("tools/call", {"name": "bind", "arguments": {}})
-    async with (
-        served(_asgi(App(server))) as origin,
-        httpx2.AsyncClient() as http,
-    ):
-        response = await http.post(
-            origin + "/mcp",
-            json=request["json"],
-            headers={**request["headers"], "x-holon-caller": "production/tasks"},
-        )
-        assert response.status_code == 200
-        result = response.json()["result"]
-        assert not result.get("isError")
-        assert result["structuredContent"] == {
+    async with connect(server, caller=Caller("tasks", "production")) as tasks:
+        bound = await tasks.tools.call("bind")
+        assert not bound.is_error
+        assert bound.structured_content == {
             "env": {"DATABASE_NAME": "app_tasks"},
             "egress": [{"host": "postgres.internal", "ports": [5432]}],
         }
 
-        missing = await http.post(
-            origin + "/mcp",
-            json=request["json"],
-            headers=request["headers"],
-        )
-        assert missing.status_code == 200
-        errored = missing.json()["result"]
-        assert errored["isError"] is True
+        refused = await tasks.as_(None, caller=None).tools.call("bind")
+        assert refused.is_error
         assert (
-            "Binding tools require a Holon caller context."
-            in errored["content"][0]["text"]
+            "Binding tools require a Holon caller context." in refused.content[0].text
         )

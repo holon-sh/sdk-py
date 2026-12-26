@@ -53,6 +53,7 @@ import json
 import logging
 import os
 import sys
+import types
 import typing
 from collections.abc import (
     AsyncIterator,
@@ -80,6 +81,7 @@ from typing import (
     TypeVar,
     Unpack,
     get_args,
+    get_origin,
     overload,
 )
 from uuid import uuid4
@@ -409,10 +411,25 @@ class _Start:
         )
 
 
-def _is_cursor(hint: Any) -> bool:
-    marks = getattr(hint, "__metadata__", ())
-    return any(isinstance(mark, _Position) for mark in marks) or any(
-        _is_cursor(part) for part in get_args(hint)
+def _has_mark(hint: Any, kind: type, within: tuple[Any, ...] = ()) -> bool:
+    inner = (*get_args(hint), getattr(hint, "__value__", None))
+    return isinstance(hint, kind) or (
+        hint not in within
+        and any(_has_mark(part, kind, (*within, hint)) for part in inner)
+    )
+
+
+def _is_cursor_param(hint: Any) -> bool:
+    while get_origin(hint) is Annotated:
+        hint = get_args(hint)[0]
+    args = get_args(hint) if get_origin(hint) in (typing.Union, types.UnionType) else ()
+    if len(args) != 2 or types.NoneType not in args:
+        return False
+    [base] = [part for part in args if part is not types.NoneType]
+    return (
+        get_origin(base) is Annotated
+        and get_args(base)[0] is str
+        and any(isinstance(mark, _Position) for mark in get_args(base)[1:])
     )
 
 
@@ -599,14 +616,6 @@ def _stated(schema: Any, where: str) -> None:
             _stated(member, inside)
 
 
-def _hides_resolve(hint: Any, within: tuple[Any, ...] = ()) -> bool:
-    inner = (*get_args(hint), getattr(hint, "__value__", None))
-    return isinstance(hint, Resolve) or (
-        hint not in within
-        and any(_hides_resolve(part, (*within, hint)) for part in inner)
-    )
-
-
 def _number(text: str) -> float:
     # https://json-schema.org/draft/2020-12/json-schema-core#section-4.2.3
     number = Decimal(text)
@@ -754,7 +763,12 @@ def _build(
     if now and effect != "read":
         raise TypeError("now is for app.fn.read.")
     if any(
-        _is_cursor(hints[each]) and (each != "since" or param.default is not None)
+        _has_mark(hints[each], _Position)
+        and (
+            each != "since"
+            or param.default is not None
+            or not _is_cursor_param(hints[each])
+        )
         for each, param in parameters.items()
     ):
         raise TypeError("a Cursor is the parameter since: Cursor | None = None.")
@@ -763,7 +777,7 @@ def _build(
     if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved_params.values()):
         raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
     wire = [param for param in parameters if param not in (context, *resolved_params)]
-    if any(_hides_resolve(hints[param]) for param in wire):
+    if any(_has_mark(hints[param], Resolve) for param in wire):
         raise TypeError(
             "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
             "inside a type alias or another type, callers would send the value."
@@ -799,7 +813,7 @@ def _build(
             del arguments[_CONFIRMED]
             return unconfirmed(**arguments)
 
-    if _is_cursor(hints.get("since")):
+    if _is_cursor_param(hints.get("since")):
         if "since" not in schema["properties"]:
             raise TypeError("a Cursor has no alias; callers send it as since.")
         told = schema["properties"]["since"].get("description")

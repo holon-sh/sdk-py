@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import functools
 import importlib
+import inspect
 import json
 import re
 import tempfile
@@ -159,13 +160,27 @@ def returning(annotation, value=None):
     return app, app.fn.read(giving(annotation, value))
 
 
-def taking(annotation):
-    def take(it):
+def taking(
+    annotation,
+    *,
+    name="it",
+    default=inspect.Parameter.empty,
+    declare=None,
+):
+    def take(since=default):
         """Take a value."""
         return "taken"
 
-    take.__annotations__ = {"it": annotation, "return": str}
-    return offering().fn.read(take)
+    if name != "since":
+
+        def take(it=default):
+            """Take a value."""
+            return "taken"
+
+    if default is inspect.Parameter.empty:
+        take.__defaults__ = ()
+    take.__annotations__ = {name: annotation, "return": str}
+    return (declare or offering().fn.read)(take)
 
 
 @asynchronous
@@ -178,10 +193,20 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         meta={"x-team": "sales", "ui": {"visibility": ["app"]}},
     )
     def look_up(
-        ctx: Context, name: Annotated[str, Field(description="Whose.")], item: Item
+        ctx: Context,
+        name: Annotated[str, Field(description="Whose.")],
+        item: Item,
+        since: Annotated[Cursor | None, Field(description="After.")] = None,
     ) -> Item:
         """Look an item up."""
         return item
+
+    @app.fn.read
+    def page_after(
+        since: Annotated[Cursor, Field(description="Pos.")] | None = None,
+    ) -> list[str]:
+        """List after a cursor."""
+        return []
 
     @app.fn.write(destructive=False, idempotent=True)
     def rename(name: str) -> str:
@@ -200,6 +225,10 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
     assert described == {
         "look_up": (
             {"effect": "read", "output": "object", "confirm": False},
+            {"read_only_hint": True},
+        ),
+        "page_after": (
+            {"effect": "read", "output": "value", "confirm": False},
             {"read_only_hint": True},
         ),
         "rename": (
@@ -222,6 +251,10 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
     assert shown.input_schema["properties"] == {
         "name": {"type": "string", "description": "Whose."},
         "item": {"$ref": "#/$defs/Item"},
+        "since": {"type": "string", "description": "After."},
+    }
+    assert listed["page_after"].input_schema["properties"] == {
+        "since": {"type": "string"}
     }
     assert shown.input_schema["$defs"]["Item"]["additionalProperties"] is False
     assert shown.output_schema["required"] == ["name"]
@@ -551,7 +584,27 @@ def bad_header(
         (lambda fn: fn.read(page=True)(giving()), "has no page="),
         (lambda fn: fn.write(task=True)(giving()), "write async def for task=True"),
         (lambda fn: fn.write(now=lambda: 1)(giving()), "now is for app.fn.read"),
-        (lambda _: taking(Cursor | None), "is the parameter since"),
+        *(
+            (lambda _, a=a, kw=kw: taking(a, **kw), "is the parameter since")
+            for a, kw in (
+                (Cursor | None, {}),
+                (list[Cursor] | None, {"name": "since", "default": None}),
+                (dict[str, Cursor] | None, {"name": "since", "default": None}),
+                (Cursor, {"name": "since", "default": None}),
+                (Cursor | int | None, {"name": "since", "default": None}),
+                (Cursor | str | None, {"name": "since", "default": None}),
+                (Cursor | None, {"name": "since"}),
+                (Cursor | None, {"name": "since", "default": "1"}),
+            )
+        ),
+        (
+            lambda _: taking(
+                Annotated[Cursor | None, Field(alias="after")],
+                name="since",
+                default=None,
+            ),
+            "a Cursor has no alias",
+        ),
     ],
 )
 def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(

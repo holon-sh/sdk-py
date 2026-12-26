@@ -12,7 +12,7 @@ from typing import Annotated, ClassVar
 import httpx2
 import pytest
 from generated import index
-from helpers import asynchronous, holon_context, mcp_request, served
+from helpers import asynchronous, holon_context, served
 from mcp import Client
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -122,11 +122,7 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
 @asynchronous
 async def test_a_malformed_context_is_a_bad_request(monkeypatch):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
-    discover = mcp_request("server/discover", {})
-    async with (
-        served(_asgi(App(MCPServer("strict")))) as origin,
-        httpx2.AsyncClient() as http,
-    ):
+    async with browsing(None) as http:
         for malformed in [
             [(CONTEXT, holon_context())] * 2,
             [(CALLER, REPORTER)] * 2,
@@ -138,11 +134,9 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
             [(CONTEXT, holon_context(principal={"iss": "https://id.example"}))],
             [(CONTEXT, holon_context(principal={"iss": "", "sub": "ann"}))],
         ]:
-            headers = [*malformed, *discover["headers"].items()]
-            response = await http.post(
-                origin + "/mcp", json=discover["json"], headers=headers
-            )
-            assert response.status_code == 400, malformed
+            response = await http.post("/mcp", headers=malformed)
+            said = (response.status_code, response.text)
+            assert said == (400, "Malformed Holon context\n"), malformed
 
 
 @asynchronous
@@ -222,7 +216,6 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
                 (apps, (None, None, ann, "Bearer secret")),
                 (apps.act_as("bob", actor="  "), ("bob", None, None, "Bearer secret")),
                 (apps.act_as("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
-                (apps.as_app(), nobody),
                 (apps.as_app().using(timeout=5), nobody),
                 (explicit, (None, None, None, None)),
             ]:
@@ -314,7 +307,7 @@ async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_reque
 
 
 @asynchronous
-async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
+async def test_x_mcp_header_params_are_sent_on_tool_calls():
     seen = []
     server = MCPServer("routed")
 
@@ -324,9 +317,9 @@ async def test_x_mcp_header_params_are_sent_on_tool_calls(monkeypatch):
         return tenant
 
     tenant = {"type": "string", "x-mcp-header": "Tenant"}
-    apps = index(Link(IDENTITY), {"routed": [tool("query", tenant=tenant)]})
-    async with served(_asgi(App(server))) as origin:
-        monkeypatch.setenv("ROUTED_MCP_URL", origin + "/mcp")
+    async with connect(server) as client:
+        link = Link(IDENTITY, {"routed": client.binding})
+        apps = index(link, {"routed": [tool("query", tenant=tenant)]})
         await apps.routed.query(tenant="acme")
     assert seen == ["acme"]
 

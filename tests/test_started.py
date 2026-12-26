@@ -219,6 +219,7 @@ async def test_task_start_limit_retries_and_poll_interval(monkeypatch):
     serving, reports = scripted(
         MCPError(-32025, FAILURE, {"limit": "tasks"}),
         *restarting,
+        told("working", pollIntervalMs=-50),
         told("working", pollIntervalMs=0),
         told("working", pollIntervalMs=250),
         *restarting,
@@ -234,4 +235,4 @@ async def test_task_start_limit_retries_and_poll_interval(monkeypatch):
             assert await hc.task(reports.export_orders, ID).result() == {"url": "u"}
             with pytest.raises(MCPError, match="Down"):
                 await hc.task(reports.export_orders, ID).result()
-    assert sleeps[:8] == [0, 0, 0, 1.0, 0.25, 0, 0, 0]
+    assert sleeps[:9] == [0, 0, 0, 1.0, 1.0, 0.25, 0, 0, 0]

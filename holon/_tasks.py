@@ -161,7 +161,10 @@ class Task(Generic[Output]):
             waits = _errors.Waits()
             if isinstance(state := await self._state(task), Done):
                 return state.value
-            await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
+            interval = task.poll_interval_ms
+            await asyncio.sleep(
+                (interval if interval and interval > 0 else 1000) / 1000
+            )
 
     async def status(self) -> Done[Output] | Working:
         """Ask once how the task is."""

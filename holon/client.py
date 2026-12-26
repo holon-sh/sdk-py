@@ -1085,7 +1085,7 @@ async def start(
     *args: Arguments.args,
     **arguments: Arguments.kwargs,
 ) -> Task[Output]:
-    """Start another app's function, declared with ``task=True``, and return without waiting for it to finish.
+    """Start another app's function, declared with ``task=True``, and return once it has begun, not once it is done.
 
     The work goes on if this app or its caller goes away::
 
@@ -1093,8 +1093,9 @@ async def start(
         report = await run.result()
 
     Raises:
-        ToolCallError: The function asks its caller something first. Answer it with
-            ``apps.using(elicit=...)``. What the function itself raises comes from ``result``.
+        ToolCallError: The function did not begin, so there is no task: its arguments were refused, or its
+            caller did not confirm. ``apps.using(elicit=...)`` answers its question. What the function
+            itself raises comes from ``result``.
         TaskLimitError: Too many tasks are running.
         NotATask: The function is no longer declared with ``task=True``. It did not run.
     """

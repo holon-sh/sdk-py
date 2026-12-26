@@ -6,12 +6,13 @@ import random
 import pytest
 from generated import generated, index
 from helpers import asgi_binding, asynchronous, behind_holon
+from mcp import Client
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR
+from mcp.types import INTERNAL_ERROR, ElicitResult
 from typing_extensions import TypedDict
 
-from holon.app import App, ToolError
+from holon.app import App, Question, ToolError
 from holon.client import (
     Done,
     Link,
@@ -61,6 +62,11 @@ def reports():
         """Pack."""
         app.log.append("packed")
         return {"url": ""}
+
+    @app.fn.write(task=True, confirm=lambda ctx, store: Question(f"Clear {store}?"))
+    async def clear(store: str) -> None:
+        """Clear a store's orders."""
+        app.log.append(f"cleared {store}")
 
     return app
 
@@ -124,6 +130,45 @@ async def test_a_refusal_is_raised_by_the_task_it_ends(monkeypatch):
         for ask in (gone.status, gone.result, gone.cancel):
             with pytest.raises(TaskGone, match="Task not found"):
                 await ask()
+
+
+@asynchronous
+async def test_a_start_that_its_function_does_not_begin_raises_as_a_call_does(
+    monkeypatch,
+):
+    app = reports()
+    async with behind_holon(monkeypatch, reports=app) as (apps, holon):
+        with pytest.raises(ToolCallError, match="store"):
+            await start(apps.reports.export_orders, store=3)
+        with pytest.raises(ToolCallError, match="asks its caller to confirm first"):
+            await start(apps.reports.clear, store="sf")
+        assert holon.tasks == {}
+    assert app.log == []
+
+
+@asynchronous
+async def test_a_task_begins_once_its_caller_has_confirmed():
+    app, told = reports(), []
+
+    async def tell(notice):
+        told.append((notice.params.progress_token, notice.params.meta, *app.log))
+
+    for action, text, begins in [
+        ("decline", "clear was not confirmed, so it did nothing.", []),
+        ("accept", "null", [("run-1", {"sh.holon/began": True})]),
+    ]:
+
+        async def answer(ctx, params, action=action):
+            return ElicitResult(action=action)
+
+        async with Client(
+            app.server, message_handler=tell, elicitation_callback=answer
+        ) as client:
+            arguments, meta = {"store": "sf"}, {"sh.holon/run": "run-1"}
+            result = await client.call_tool("clear", arguments, meta=meta)
+        assert result.content[0].text == text
+        assert told == begins
+    assert app.log == ["cleared sf"]
 
 
 @asynchronous

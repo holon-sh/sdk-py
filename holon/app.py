@@ -659,6 +659,8 @@ class _Function(FuncMetadata):
             return _Answered(await self.start(arguments))
         if not call.cancelled:
             with call.running():
+                if call.tell_began is not None:
+                    await call.tell_began()
                 result = await super().call_fn(
                     fn, fn_is_async, arguments, arguments_to_pass_directly
                 )

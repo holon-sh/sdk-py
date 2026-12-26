@@ -161,6 +161,8 @@ async def stop_export(export_id: str) -> None:
 
 The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone.
 
+When `start` returns, the function has begun. Until then it is like a call: it asks what the function's `confirm` asks, and it raises `ToolCallError` when the person declines or the arguments are wrong, and there is no task.
+
 A task runs once and is never run again. `cancel` raises `asyncio.CancelledError` in the function, which can clean up in `finally` before the task ends. `result` and `status` raise what else became of it: `ToolCallError` when the function failed, `TaskCancelled`, `TaskInterrupted` when a crash or a deploy cut it, `TaskTimedOut`, `TaskLimitError`, or `TaskGone` when its id is unknown or has expired.
 
 ### Watching a read

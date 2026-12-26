@@ -1006,13 +1006,12 @@ class _Answer:
 
 @dataclass(frozen=True)
 class _Remote(Generic[Output]):
-    """A function of another app, and the arguments to call it with."""
+    """A function of another app, and the arguments to call it with. ``decode`` returns what a call answered with a result returns."""
 
     peer: _Peer
-    generated: type[Generated]
-    method: Callable[..., Coroutine[Any, Any, Output]]
     name: str
     arguments: dict[str, Any]
+    decode: Callable[[CallToolResult], Awaitable[Output]]
 
     @classmethod
     def of(
@@ -1031,7 +1030,14 @@ class _Remote(Generic[Output]):
             raise TypeError(
                 f"{client._name}.{name} is this app's own: {use} takes a function of another app."
             )
-        return cls(client._peer, generated, method, name, sent)
+        peer = client._peer
+
+        async def decode(result: CallToolResult) -> Output:
+            peer.check(name, result)
+            returned: Output = await method(generated(_Answer(result)))
+            return returned
+
+        return cls(peer, name, sent, decode)
 
     @property
     def app(self) -> str:
@@ -1047,7 +1053,7 @@ class _Remote(Generic[Output]):
                 f"{self.label} is not declared with {how} in the contract that holon.apps was generated from."
             )
 
-    async def start(self) -> str:
+    async def start(self) -> Task[Output]:
         marks = {TASK: True}
         try:
             started = await self.peer.call(
@@ -1058,7 +1064,7 @@ class _Remote(Generic[Output]):
                 raise
             raise meant from error
         if isinstance(started, CreateTaskResult):
-            return started.task_id
+            return Task(started.task_id, self)
         if isinstance(started, InputRequiredResult) or started.is_error:
             raise ToolCallError(self.app, self.name, started)
         raise NotATask(f"{self.label} ran as a plain call, not as a task.")
@@ -1070,13 +1076,26 @@ class _Remote(Generic[Output]):
         params = TaskParams(task_id=task_id)
         await self.peer.task("tasks/cancel", params, EmptyResult)
 
-    async def decode(self, result: CallToolResult) -> Output:
-        """What calling the function returns when it is answered with ``result``."""
-        self.peer.check(self.name, result)
-        return await self.method(self.generated(_Answer(result)))
+    def watch(self) -> AsyncGenerator[Output, None]:
+        sent = repeatable(self.arguments)
+        return watching(
+            self.label,
+            lambda: self.peer.call_tool(self.name, sent),
+            self.peer.changes,
+            self.decode,
+        )
 
-    def check_row(self, row: object) -> None:
-        validate(self.generated, self.name, row, f"event from {self.label}", row=True)
+    async def subscribe(self) -> Subscription[Any]:
+        sent = {**self.arguments}
+        cursor = sent.pop("since", None)
+        opening = partial(self.peer.events, self.name, sent)
+        timeout = self.peer.options.timeout
+        return await subscribed(self.label, opening, cursor, self._check_row, timeout)
+
+    def _check_row(self, row: object) -> None:
+        if self.peer.tools:
+            event = f"event from {self.label}"
+            validate(self.peer.tools, self.name, row, event, row=True)
 
 
 async def start(
@@ -1101,7 +1120,7 @@ async def start(
     """
     remote = _Remote.of("start", function, *args, **arguments)
     remote.needs("task" in remote.peer.marks(remote.name), "task=True")
-    return Task(await remote.start(), remote)
+    return await remote.start()
 
 
 def task(
@@ -1133,13 +1152,7 @@ def watch(
     """
     remote = _Remote.of("watch", function, *args, **arguments)
     remote.needs(remote.peer.marks(remote.name).get("effect") == "read", "app.fn.read")
-    sent = repeatable(remote.arguments)
-    return watching(
-        remote.label,
-        lambda: remote.peer.call_tool(remote.name, sent),
-        remote.peer.changes,
-        remote.decode,
-    )
+    return remote.watch()
 
 
 async def subscribe(
@@ -1170,7 +1183,4 @@ async def subscribe(
     """
     remote = _Remote.of("subscribe", function, *args, **arguments)
     remote.needs("now" in remote.peer.marks(remote.name), "now")
-    cursor = remote.arguments.pop("since", None)
-    opening = partial(remote.peer.events, remote.name, remote.arguments)
-    timeout = remote.peer.options.timeout
-    return await subscribed(remote.label, opening, cursor, remote.check_row, timeout)
+    return await remote.subscribe()

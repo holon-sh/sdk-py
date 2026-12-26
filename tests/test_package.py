@@ -304,6 +304,12 @@ async def misuse() -> None:
         await client.call(price_of, item=1)  # type: ignore[call-overload]
         sales: list[Sale] = await client.call(sold, item="tea")
         ordered: int = await client.call(restock, item="tea")
+        arrived: int = await (await client.start(restock, item="tea")).result()
+        async for later in client.watch(sold_later, item="tea"):
+            sales = later
+        client.watch(sold, item=1)  # type: ignore[call-overload]
+        async for event in await client.subscribe(sold, item="tea", since="1"):
+            print(event.data["id"])
 """
     (tmp_path / "misuse.py").write_text(misuse)
     env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}

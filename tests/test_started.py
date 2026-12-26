@@ -82,7 +82,7 @@ async def test_a_started_task_is_found_again_by_its_id_and_gives_its_value(monke
         assert sent["x-holon-subject"] == "ada"
         assert "authorization" not in sent
         assert await run.status() == Working(None)
-        later = task(apps.reports.export_orders, run.id)
+        later = task(ada.reports.export_orders, run.id)
         assert later == run
         waiting = asyncio.create_task(later.result())
         app.go.set()
@@ -137,12 +137,13 @@ async def test_a_start_that_its_function_does_not_begin_raises_as_a_call_does(
     monkeypatch,
 ):
     app = reports()
-    async with behind_holon(monkeypatch, reports=app) as (apps, holon):
+    async with behind_holon(monkeypatch, reports=app) as (apps, _):
         with pytest.raises(ToolCallError, match="store"):
             await start(apps.reports.export_orders, store=3)
-        with pytest.raises(ToolCallError, match="asks its caller to confirm first"):
+        with pytest.raises(
+            ToolCallError, match=r"additional input required: Clear sf\?"
+        ):
             await start(apps.reports.clear, store="sf")
-        assert holon.tasks == {}
     assert app.log == []
 
 

@@ -159,7 +159,7 @@ async def stop_export(export_id: str) -> None:
     await task(apps.reports.export_orders, export_id).cancel()
 ```
 
-The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone.
+The id works for the same person through the same app, until an hour after the task ends. Holon keeps the task, so a start is refused with `NotATask` where no Holon is in front of the app, as under `python -m holon.serve` alone. In a test, [`holon.testing`](#testing) stands in for it.
 
 When `start` returns, the function has begun. Until then it is like a call: it asks what the function's `confirm` asks, and it raises `ToolCallError` when the person declines or the arguments are wrong, and there is no task.
 
@@ -224,6 +224,64 @@ async def reserve_new_orders() -> None:
 ```
 
 `subscribe` waits for `shop` if that is not up yet, and a subscription reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=cursor)` does the same by name.
+
+## Testing
+
+`holon.testing` serves an app in a test as Holon does, and calls its functions as someone. `start`, `watch` and `subscribe` do what those of `holon.client` do, and take the function itself. This tests `reports`:
+
+```python
+# reports/test_server.py
+import asyncio
+
+from holon.testing import connect
+from server import app, export_orders
+
+
+async def export() -> None:
+    async with connect(app, principal={"subject": "ada"}) as ada:
+        run = await ada.start(export_orders, store="sf")
+        assert (await run.result())["url"].endswith(".csv")
+
+
+def test_export_orders() -> None:
+    asyncio.run(export())
+```
+
+An app that `admin` requires is reached at the address in a variable, so a test of `admin` serves one there: `reports` itself, or a stand-in that declares the functions `admin` calls:
+
+```python
+# admin/test_server.py
+import asyncio
+
+import pytest
+from typing_extensions import TypedDict
+
+from holon.app import App
+from holon.testing import connect
+from server import app, start_export
+
+reports = App("com.example/reports", version="0.1.0", description="Stands in for reports")
+
+
+class Export(TypedDict):
+    url: str
+
+
+@reports.fn.write(destructive=False, task=True)
+async def export_orders(store: str) -> Export:
+    """Export a store's orders to a file."""
+    return {"url": f"https://files.example.com/{store}.csv"}
+
+
+async def begin(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with connect(reports) as served, connect(app) as admin:
+        monkeypatch.setenv("REPORTS_MCP_URL", served.url)
+        assert await admin.call(start_export, store="sf")
+
+
+def test_start_export(monkeypatch: pytest.MonkeyPatch) -> None:
+    asyncio.run(begin(monkeypatch))
+```
 
 ## Acting on behalf of a user or the app
 

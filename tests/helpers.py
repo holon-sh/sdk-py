@@ -22,10 +22,10 @@ from mcp.types import (
     LATEST_PROTOCOL_VERSION,
     PROTOCOL_VERSION_META_KEY,
 )
-from relay import Relay
 
 from holon.client import Link
 from holon.serve import App, _asgi
+from holon.testing import connect
 
 ENDPOINT = "http://127.0.0.1:8000/mcp"
 
@@ -54,21 +54,36 @@ async def served(app, **options):
         await task
 
 
+class Holon:
+    """Every one of ``apps`` at ``/<app>/mcp``. ``seen`` has the method, the app and the headers of each request."""
+
+    def __init__(self, apps):
+        self.apps, self.seen = apps, []
+
+    async def __call__(self, scope, receive, send):
+        _, app, path = scope["path"].split("/")
+        headers = {name.decode(): value.decode() for name, value in scope["headers"]}
+        self.seen.append((headers["mcp-method"], app, headers))
+        scope = {**scope, "path": f"/{path}", "raw_path": f"/{path}".encode()}
+        await self.apps[app](scope, receive, send)
+
+
 @asynccontextmanager
 async def behind_holon(monkeypatch, **apps):
     """The clients of ``apps``, each served on its own, with Holon's tasks and events in front of them."""
     async with AsyncExitStack() as stack:
-        urls = {}
+        fronts = {}
         for name, app in apps.items():
             origin = await stack.enter_async_context(served(_asgi(App(app.server))))
-            urls[name] = f"{origin}/mcp"
-            monkeypatch.setenv(f"{name.upper()}_MCP_URL", urls[name])
-        relay = Relay(urls)
-        await stack.enter_async_context(relay.server.session_manager.run())
-        holon = await stack.enter_async_context(served(relay, lifespan="off"))
-        monkeypatch.setenv("HOLON_APPS_URL", holon)
+            monkeypatch.setenv(f"{name.upper()}_MCP_URL", f"{origin}/mcp")
+            connected = await stack.enter_async_context(connect(app))
+            fronts[name] = connected._served.stand_in
+        holon = Holon(fronts)
+        origin = await stack.enter_async_context(served(holon, lifespan="off"))
+        monkeypatch.setenv("HOLON_APPS_URL", origin)
         contracts = {name: await contract(app) for name, app in apps.items()}
-        yield index(Link({"name": "caller", "version": "1"}), contracts), relay
+        link = Link({"name": "caller", "version": "1"})
+        yield index(link, contracts).as_app(), holon
 
 
 def asgi_binding(app, **client_kwargs):

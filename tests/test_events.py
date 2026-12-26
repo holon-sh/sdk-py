@@ -6,9 +6,10 @@ import random
 from contextlib import suppress
 from typing import Annotated, NotRequired
 
+import httpx2
 import pytest
 from generated import contract, index
-from helpers import asynchronous, behind_holon, served
+from helpers import asynchronous, behind_holon, mcp_request, served
 from mcp import Client, RequestTimeoutError
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
@@ -25,6 +26,8 @@ from holon._events import EventsListRequest, EventsPage
 from holon.app import App, Context, Cursor, File, ToolError
 from holon.client import Event, Link, subscribe, watch
 from holon.ext.files import MaxSize
+from holon.serve import App as Serve
+from holon.serve import _asgi
 from holon.testing import connect
 
 
@@ -347,6 +350,23 @@ def named(*, ctx: Context, store: str) -> int:
 class Two(TypedDict):
     orders: list[Order]
     names: list[str]
+
+
+@asynchronous
+async def test_a_poll_whose_header_names_another_function_is_refused():
+    # Holon checks the access rule of the function that the header names.
+    request = mcp_request(
+        "events/poll", {"name": "order_placed", "arguments": {"store": "sf"}}
+    )
+    server = Serve(shop().server)
+    async with served(_asgi(server)) as origin, httpx2.AsyncClient() as web:
+        for name, status in (("order_placed", 200), ("count", 400)):
+            request["headers"]["mcp-name"] = name
+            answer = await web.post(f"{origin}/mcp", **request)
+            assert answer.status_code == status, (name, answer.text)
+        del request["headers"]["mcp-protocol-version"]
+        answer = await web.post(f"{origin}/mcp", **request)
+        assert '"code":-32601' in answer.text, "an older version has no such header"
 
 
 REFUSED = {

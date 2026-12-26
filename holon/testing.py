@@ -43,11 +43,10 @@ from mcp.types import (
     InputResponses,
 )
 from mcp.types import Tool as ListedTool
-from pydantic import TypeAdapter
 from starlette.types import ASGIApp
 
 import holon.context as _holon_context
-from holon.app import App
+from holon.app import App, _Function
 from holon.client import App as Peer
 from holon.client import Binding, Link, ToolCallError, _Options
 from holon.context import (
@@ -251,17 +250,15 @@ class Connected:
         tool: Tool | None = getattr(fn, "__holon__", None)
         if tool is None or self._offered.get(tool.name) is not tool:
             raise TypeError(f"{fn!r} is not a function that this app's fn returned.")
-        sent = [
-            param
-            for param in inspect.signature(tool.fn).parameters.values()
-            if param.name not in (*tool.resolved_params, tool.context_kwarg)
-        ]
-        bound = inspect.Signature(sent).bind(*args, **kwargs).arguments
-        model = tool.fn_metadata.arg_model
+        declared: _Function = tool.fn_metadata  # type: ignore[assignment]
+        names, model = declared.names, declared.arg_model
+        parameters = inspect.signature(tool.fn).parameters
+        sent = inspect.Signature([parameters[name] for name in names])
+        bound = sent.bind(*args, **kwargs).arguments
         given = {
-            field: bound[param.name]
-            for param, field in zip(sent, model.model_fields, strict=True)
-            if param.name in bound
+            field: bound[name]
+            for name, field in zip(names, model.model_fields, strict=True)
+            if name in bound
         }
         files: dict[str, File] = {}
         send = partial(
@@ -282,8 +279,7 @@ class Connected:
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
         received = result.structured_content
-        returns: TypeAdapter[Any] | None = tool.fn_metadata.returns  # type: ignore[attr-defined]
-        if returns is None:
+        if (returns := declared.returns) is None:
             [file] = downloads(result)
             return file
         dump = partial(returns.dump_json, by_alias=True, round_trip=True)
@@ -298,7 +294,7 @@ class Connected:
                 f"{tool.name} sent {received}, which does not read back as the type "
                 "it returns. Check what it sent with tools.call()."
             ) from error
-        return value.result if tool.fn_metadata.wrap_output else value
+        return value.result if declared.wrap_output else value
 
     def _http(self) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(

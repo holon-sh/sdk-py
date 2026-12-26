@@ -105,15 +105,17 @@ class Written:
                 raise ToolError(
                     f"{label} did not run: its files are over {limit} bytes, the most the app takes"
                 )
-        sent: dict[str, dict[str, Any]] = {}
+        sent, cached = dict[str, dict[str, Any]](), dict[int, dict[str, Any]]()
         for i, (key, file) in enumerate(self._files.items(), 1):
-            sent[key] = described(file, f"file-{i}")
-            if ready:
+            if ready and id(file) not in cached:
                 raw = await file.read()
-                value = b64url(hashlib.sha256(raw).digest())
-                sent[key]["digest"] = {"algorithm": "sha-256", "value": value}
-                if raw:
-                    sent[key]["data"] = base64.b64encode(raw).decode()
+                digest = {
+                    "algorithm": "sha-256",
+                    "value": b64url(hashlib.sha256(raw).digest()),
+                }
+                data = {"data": base64.b64encode(raw).decode()} if raw else {}
+                cached[id(file)] = {"digest": digest, **data}
+            sent[key] = {**described(file, f"file-{i}"), **cached.get(id(file), {})}
         arguments: dict[str, Any] = json.loads(
             self._json, object_hook=lambda v: sent.get(str(v.get("id")), v)
         )

@@ -568,6 +568,7 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
         "size": 0,
         "digest": {"algorithm": "sha-256", "value": sha256_b64url(b"")},
     }
+    once = File(chunks(b"h", b"i"), size=2, name="note.txt")
 
     async with app.router.lifespan_context(app):
         save, memo = apps.reports.save, Memo(Scans([text]))
@@ -581,6 +582,7 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
                 {"app": "reports", "name": "save"}
                 | {"arguments": {"table": {"scans": [note]}}},
             ),
+            ([once, once], [note, {**note, "id": "file-2"}]),
             ([text, File(b"")], [note, empty]),
         ]:
             await save(table=given)

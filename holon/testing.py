@@ -99,9 +99,7 @@ def _headers(principal: Who | None, caller: Caller | None) -> dict[str, str]:
         }
         headers["txn-token"] = f"e30.{b64url(json.dumps(body).encode())}.test"
     if caller is not None:
-        if not _context._valid_app_name(caller.app) or not _context._valid_session_name(
-            caller.session
-        ):
+        if not _context._valid_caller(caller.app, caller.session):
             raise ValueError(
                 f"{caller}: Holon names an app and a session in lowercase letters, digits "
                 "and hyphens, like 'mail' and 'session-1', and reserves a few names."

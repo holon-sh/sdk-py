@@ -45,12 +45,13 @@ _RESERVED_APPS = frozenset(
 _RESERVED_SESSIONS = frozenset({"dev", "admin", "console"})
 
 
-def _valid_app_name(app: str) -> bool:
-    return bool(_APP_LABEL.fullmatch(app)) and app not in _RESERVED_APPS
-
-
-def _valid_session_name(session: str) -> bool:
-    return bool(_SESSION_LABEL.fullmatch(session)) and session not in _RESERVED_SESSIONS
+def _valid_caller(app: str, session: str) -> bool:
+    return (
+        bool(_APP_LABEL.fullmatch(app))
+        and app not in _RESERVED_APPS
+        and bool(_SESSION_LABEL.fullmatch(session))
+        and session not in _RESERVED_SESSIONS
+    )
 
 
 class AddressClaims(TypedDict, total=False):
@@ -111,7 +112,7 @@ class Caller:
     @property
     def identifier(self) -> str:
         """Deterministic lowercase identifier for this caller, at most 63 characters."""
-        if not _valid_app_name(self.app) or not _valid_session_name(self.session):
+        if not _valid_caller(self.app, self.session):
             raise ValueError(f"Invalid caller: {self.session!r}/{self.app!r}")
         slug = self.app.replace("-", "_")
         if self.session == "production":
@@ -133,9 +134,7 @@ def get_context() -> RequestContext:
     extra = (admitted.claims or {}) if admitted else {}
     caller: Caller | None = None
     match extra.get("caller"):
-        case {"app": str(app), "session": str(session)} if _valid_app_name(
-            app
-        ) and _valid_session_name(session):
+        case {"app": str(app), "session": str(session)} if _valid_caller(app, session):
             caller = Caller(app, session)
     iss = extra.get("iss")
     if admitted is None or not admitted.subject or not isinstance(iss, str) or not iss:

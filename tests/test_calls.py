@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from holon.client import App, Link, Own, ToolCall, ToolCallError, Unread, prepare
-from holon.ext.files import File
+from holon.files import File
 from holon.testing import decline
 
 FILES = {"io.modelcontextprotocol/files": {"maxInlineBytes": 1024}}

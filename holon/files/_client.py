@@ -25,7 +25,7 @@ from mcp.types import (
 )
 from pydantic_core import to_json
 
-from holon.ext.files._file import (
+from holon.files._file import (
     EXTENSION,
     File,
     b64url,

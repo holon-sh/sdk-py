@@ -27,9 +27,9 @@ from mcp.types import LATEST_PROTOCOL_VERSION
 from typing_extensions import TypedDict
 
 import holon._watch
-from holon.app import App, File
+from holon.app import App
 from holon.client import ToolCallError, watch
-from holon.ext.files import MaxSize
+from holon.files import File, MaxSize
 from holon.serve import App as Served
 from holon.serve import _asgi
 

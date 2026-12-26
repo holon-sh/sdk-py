@@ -28,7 +28,7 @@ from pydantic.dataclasses import dataclass
 
 from holon.app import App, ToolError, ask
 from holon.client import prepare
-from holon.ext.files import Accept, File, MaxSize, downloads
+from holon.files import Accept, File, MaxSize, downloads
 from holon.serve import App as Served
 from holon.serve import _asgi
 from holon.testing import ToolCallError, accept, connect

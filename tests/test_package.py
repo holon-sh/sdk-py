@@ -242,7 +242,8 @@ from orders import app, confirm_remove, price_of
 
 from typing_extensions import TypedDict
 
-from holon.app import App, Context, Cursor
+from holon.app import App, Cursor
+from holon.context import Context
 from holon.testing import connect
 
 

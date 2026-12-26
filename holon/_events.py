@@ -100,7 +100,7 @@ class Event(Generic[Row_co]):
 
 Frames = AsyncIterator[JSONRPCNotification]
 Opening = Callable[[str | None], AbstractAsyncContextManager[Frames]]
-_Next = tuple[str | None, Event[Any] | None] | Exception
+_Next = tuple[str | None, Event[Any] | None]
 
 
 class Subscription(Generic[Row]):
@@ -116,11 +116,12 @@ class Subscription(Generic[Row]):
     def __init__(
         self,
         ahead: MemoryObjectReceiveStream[_Next],
-        reading: asyncio.Task[None],
+        reading: asyncio.Task[Exception | None],
         check: Callable[[Any], None] | None,
     ) -> None:
         self.cursor: str | None = None
         self._ahead, self._reading, self._check = ahead, reading, check
+        self._raised = False
         loop = asyncio.get_running_loop()
         self._forgotten = weakref.finalize(self, _let_go, loop, reading, ahead)
         self._forgotten.atexit = False
@@ -128,15 +129,24 @@ class Subscription(Generic[Row]):
     def __aiter__(self) -> Self:
         return self
 
+    async def _ended(self) -> Exception | None:
+        if self._raised or self._reading.cancelled():
+            return None
+        try:
+            error = await asyncio.shield(self._reading)
+        except asyncio.CancelledError:
+            if self._reading.cancelled():
+                return None
+            raise
+        self._raised = True
+        return error
+
     async def __anext__(self) -> Event[Row]:
         while True:
             try:
-                item = await self._ahead.receive()
+                cursor, event = await self._ahead.receive()
             except (anyio.EndOfStream, anyio.ClosedResourceError):
-                raise StopAsyncIteration from None
-            if isinstance(item, Exception):
-                raise item
-            cursor, event = item
+                raise await self._ended() or StopAsyncIteration from None
             if event is not None and self._check is not None:
                 self._check(event.data)
             self.cursor = cursor
@@ -145,6 +155,7 @@ class Subscription(Generic[Row]):
 
     async def aclose(self) -> None:
         """End the subscription."""
+        self._raised = True
         self._forgotten.detach()
         self._ahead.close()
         self._reading.cancel()
@@ -159,7 +170,7 @@ class Subscription(Generic[Row]):
 
 def _let_go(
     loop: asyncio.AbstractEventLoop,
-    reading: asyncio.Task[None],
+    reading: asyncio.Task[Exception | None],
     ahead: MemoryObjectReceiveStream[_Next],
 ) -> None:
     def end() -> None:
@@ -228,41 +239,38 @@ async def subscribed(
                         _Problem.model_validate(params).error
                     )
 
-    async def run() -> None:
+    async def run() -> Exception | None:
         nonlocal active
         waits, now = Waits(), asyncio.get_running_loop().time
         async with send:
             while True:
                 started, active = now(), False
-                ended: Exception | None = None
                 try:
                     async with opening(cursor) as frames:
-                        ended = await relay(frames)
+                        if (ended := await relay(frames)) is not None:
+                            return ended
                 except Exception as error:  # noqa: BLE001
                     if not passing(error):
-                        ended = error
-                if ended is not None:
-                    with suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
-                        await send.send(ended)
-                    return
+                        return error
                 if active and now() - started > _STEADY:
                     waits = Waits()
                 await waits.next()
 
     placed = Subscription[Any](receive, asyncio.create_task(run()), check)
     try:
+        async with asyncio.timeout(timeout):
+            placed.cursor, _ = await receive.receive()
+    except BaseException as error:
         try:
-            async with asyncio.timeout(timeout):
-                first = await receive.receive()
-        except (anyio.EndOfStream, TimeoutError):
-            raise RequestTimeoutError(
+            finished = (
+                await placed._ended() if isinstance(error, anyio.EndOfStream) else None
+            )
+        finally:
+            await placed.aclose()
+        if isinstance(error, (anyio.EndOfStream, TimeoutError)):
+            raise finished or RequestTimeoutError(
                 REQUEST_TIMEOUT, f"The subscription to {name} timed out."
             ) from None
-        if isinstance(first, Exception):
-            raise first
-        placed.cursor, _ = first
-    except BaseException:
-        await placed.aclose()
         raise
     return placed
 

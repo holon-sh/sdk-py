@@ -14,6 +14,7 @@ from operator import attrgetter, methodcaller
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
+from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
@@ -1033,10 +1034,12 @@ async def test_a_client_is_asked_once_or_told_that_it_cannot_be():
         needs = {"requiredCapabilities": {"elicitation": {"form": {}}}}
         raise MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, "Declare it.", needs)
 
+    began = AsyncMock()
     async with Client(app.server, mode="legacy", elicitation_callback=answer) as client:
-        result = await client.call_tool("kept", {"it": "a"})
-        declined = await client.call_tool("kept", {"it": "b"})
+        result = await client.call_tool("kept", {"it": "a"}, progress_callback=began)
+        declined = await client.call_tool("kept", {"it": "b"}, progress_callback=began)
     assert (result.content[0].text, seen) == ("a", ["a?", "b?"])
+    began.assert_awaited_once_with(0, None, None)
     assert "kept was not confirmed" in declined.content[0].text
     async with (
         served(_asgi(Served(app.server))) as origin,

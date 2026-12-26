@@ -1085,17 +1085,15 @@ async def start(
     *args: Arguments.args,
     **arguments: Arguments.kwargs,
 ) -> Task[Output]:
-    """Start another app's function, declared with ``task=True``, and return once it has begun, not once it is done.
+    """Start another app's function, declared with ``task=True``, and return once it has begun.
 
-    The work goes on if this app or its caller goes away::
+    The work goes on if this app or its caller goes away, and what it raises comes from ``result``::
 
         run = await start(apps.reports.export_orders, store="sf")
         report = await run.result()
 
     Raises:
-        ToolCallError: The function did not begin, so there is no task: its arguments were refused, or its
-            caller did not confirm. ``apps.using(elicit=...)`` answers its question. What the function
-            itself raises comes from ``result``.
+        ToolCallError: Its arguments were refused, or nobody confirmed it, which ``apps.using(elicit=...)`` does.
         TaskLimitError: Too many tasks are running.
         NotATask: The function is no longer declared with ``task=True``. It did not run.
     """

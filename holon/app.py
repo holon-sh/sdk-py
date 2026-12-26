@@ -657,17 +657,16 @@ class _Function(FuncMetadata):
             if self.start is None:
                 raise MCPError(INVALID_PARAMS, f"{fn.__name__} is not an event source.")
             return _Answered(await self.start(arguments))
-        if not call.cancelled:
-            with call.running():
-                if call.tell_began is not None:
-                    await call.tell_began()
-                result = await super().call_fn(
-                    fn, fn_is_async, arguments, arguments_to_pass_directly
-                )
-                if self.returns is not None:
-                    return result
-                with _Running(fn.__name__, self.effect):
-                    return await returned(result)
+        with call.running():
+            if call.ctx is not None:  # Holon answers a start at the first progress.
+                await call.ctx.session.report_progress(0)
+            result = await super().call_fn(
+                fn, fn_is_async, arguments, arguments_to_pass_directly
+            )
+            if self.returns is not None:
+                return result
+            with _Running(fn.__name__, self.effect):
+                return await returned(result)
         raise ToolError(f"{fn.__name__} was cancelled.")
 
     def convert_result(self, result: Any) -> CallToolResult | InputRequiredResult:

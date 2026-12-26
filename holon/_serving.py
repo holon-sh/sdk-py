@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial
 from typing import Any
 
 import anyio
@@ -20,12 +19,7 @@ from mcp.server.subscriptions import (
     ServerEvent,
 )
 from mcp.shared.exceptions import MCPError
-from mcp.types import (
-    INVALID_PARAMS,
-    METHOD_NOT_FOUND,
-    ProgressNotification,
-    ProgressNotificationParams,
-)
+from mcp.types import INVALID_PARAMS, METHOD_NOT_FOUND
 
 from holon._errors import FAILED
 from holon._started import NOT_A_TASK, TASK
@@ -34,10 +28,6 @@ from holon.context import _request
 
 RUN = "sh.holon/run"
 """The task that Holon holds this call for, in the request's ``_meta``. Holon cancels the call by it."""
-
-BEGAN = "sh.holon/began"
-"""Says, in the ``_meta`` of a progress notice about the call that has ``RUN``, that the function now runs.
-Holon answers ``start`` with a task then, and with what the app answers if that comes first."""
 
 NOW = "sh.holon/now"
 """Asks, in a request's ``_meta``, where an event source stands, and answers it in the result's."""
@@ -49,10 +39,10 @@ _APART = 0.25
 class Call:
     """The tool call being answered."""
 
+    ctx: ServerRequestContext[Any, Any] | None = None
     now: bool = False
     failed: bool = False
     cancelled: bool = False
-    tell_began: Callable[[], Awaitable[None]] | None = None
     _running: asyncio.Task[Any] | None = None
 
     def cancel(self) -> None:
@@ -110,10 +100,9 @@ class Calls:
                 "Only Holon starts tasks, and this call reached the app itself.",
                 {"reason": NOT_A_TASK},
             )
-        current, run = Call(now=meta.get(NOW) is True), meta.get(RUN)
+        current, run = Call(ctx, now=meta.get(NOW) is True), meta.get(RUN)
         if isinstance(run, str):
             self._held[run] = current
-            current.tell_began = partial(_tell_began, ctx, run)
         within = call.set(current)
         try:
             result = await call_next(ctx)
@@ -138,15 +127,6 @@ class Calls:
             if error.error.code != METHOD_NOT_FOUND:
                 raise
             raise MCPError(INVALID_PARAMS, "Task not found") from None
-
-
-async def _tell_began(ctx: ServerRequestContext[Any, Any], run: str) -> None:
-    params = ProgressNotificationParams(
-        progress_token=run, progress=0, _meta={BEGAN: True}
-    )
-    await ctx.session.send_notification(
-        ProgressNotification(params=params), related_request_id=ctx.request_id
-    )
 
 
 async def _until_the_caller_expires(

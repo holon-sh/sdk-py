@@ -16,13 +16,11 @@ from mcp.types import (
     CallToolResult,
     EmptyResult,
     Notification,
-    ProgressNotification,
 )
 
 from holon._tasks import TaskParams, TaskRequest
 
 TASK, RUN, NOW = "sh.holon/task", "sh.holon/run", "sh.holon/now"
-BEGAN = "sh.holon/began"
 FAILED = "sh.holon/failed"
 CHANGES = "holon://changes"
 
@@ -51,14 +49,14 @@ class Relay:
             }
         await self._app(scope, receive, send)
 
-    def _client(self, app, **options):
-        return Client(self.urls[app], mode=LATEST_PROTOCOL_VERSION, **options)
+    def _client(self, app):
+        return Client(self.urls[app], mode=LATEST_PROTOCOL_VERSION)
 
-    async def _call(self, app, name, arguments, noticed=None, **marks):
+    async def _call(self, app, name, arguments, begun=None, **marks):
         params = CallToolRequestParams(name=name, arguments=arguments, _meta=marks)
-        async with self._client(app, message_handler=noticed) as client:
+        async with self._client(app) as client:
             return await client.session.send_request(
-                CallToolRequest(params=params), CallToolResult
+                CallToolRequest(params=params), CallToolResult, progress_callback=begun
             )
 
     async def _relay(self, ctx, call_next):
@@ -85,25 +83,16 @@ class Relay:
     async def _start(self, app, name, arguments, ctx):
         async with self._client(app) as client:
             listed = {tool.name: tool for tool in (await client.list_tools()).tools}
-        marked = listed[name].meta["sh.holon/fn"].get("task")
-        if not marked:
+        if not listed[name].meta["sh.holon/fn"].get("task"):
             assert ctx.meta[TASK]
             raise MCPError(INVALID_PARAMS, "Not a task", {"reason": "not_a_task"})
         run = f"run-{next(self._ids)}"
-        began = asyncio.Event()
-
-        async def noticed(notice):
-            if isinstance(notice, ProgressNotification) and notice.params.meta.get(
-                BEGAN
-            ):
-                began.set()
-
-        marks = {RUN: run, "progressToken": run}
-        call = asyncio.create_task(self._call(app, name, arguments, noticed, **marks))
-        begins = asyncio.create_task(began.wait())
-        await asyncio.wait([call, begins], return_when=asyncio.FIRST_COMPLETED)
-        if not began.is_set():
-            begins.cancel()
+        first = asyncio.Queue()
+        call = asyncio.create_task(
+            self._call(app, name, arguments, lambda *_: first.put(None), **{RUN: run})
+        )
+        call.add_done_callback(first.put_nowait)
+        if await first.get() is call:  # It was answered before its function began.
             return call.result()
         self.tasks[run] = {"app": app, "call": call, "cancelled": False}
         return {**self._told(run, "working"), "resultType": "task"}

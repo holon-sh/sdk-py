@@ -46,6 +46,7 @@ from mcp.client import Transport
 from mcp.client.extension import ClientExtension, advertise
 from mcp.client.session import ClientRequestContext
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import (
     MCP_METHOD_HEADER,
@@ -335,8 +336,8 @@ class _HolonAuth(httpx2.Auth):
                     )
             elif current.token:
                 if current.expires_at is not None and time.time() >= current.expires_at:
-                    raise RuntimeError(
-                        "The active request's caller context has expired; long-running work must call dependencies with act_as(...) or as_app()."
+                    raise ToolError(
+                        "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with act_as(...) or as_app()."
                     )
                 request.headers["X-Holon-Context"] = current.token
         yield request

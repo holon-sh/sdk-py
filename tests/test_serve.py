@@ -232,7 +232,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
 
             expired = holon_context(principal=PERSON, exp=1)
             refused, reached = await during(expired, apps.peer.ping)
-            assert refused.is_error and not reached
+            assert "identity has expired" in refused.content[0].text and not reached
 
             received.clear()
             with pytest.raises(RuntimeError):  # On the platform, but in no request.

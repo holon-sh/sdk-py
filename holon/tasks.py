@@ -59,10 +59,10 @@ _Starts = TypeVar("_Starts", bound=Callable[..., str | Awaitable[str]])
 
 def _values(states: Any) -> list[Any]:
     """The type in each ``Completed[...]`` of what ``get`` returns, also inside ``type`` aliases."""
-    parts = get_args(getattr(states, "__value__", states))
+    states = getattr(states, "__value__", states)
     if typing.get_origin(states) is Completed:
-        return [*parts]
-    return [value for part in parts for value in _values(part)]
+        return [*get_args(states)]
+    return [value for part in get_args(states) for value in _values(part)]
 
 
 def task(*, get: _Get, cancel: _Cancel | None = None) -> Callable[[_Starts], _Starts]:

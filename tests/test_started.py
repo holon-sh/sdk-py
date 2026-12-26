@@ -29,8 +29,8 @@ class Export(TypedDict):
 def reports():
     app = App("com.example/reports", version="1", description="Reports")
     app.jobs = {}
-    ended = TypeAliasType("ended", Completed[Export] | ht.Failed | ht.Cancelled)
-    States = TypeAliasType("States", Working | ended)
+    Exported = TypeAliasType("Exported", Completed[Export])
+    States = TypeAliasType("States", Working | Exported | ht.Failed | ht.Cancelled)
 
     async def export_state(ctx: Context, id: str) -> States | None:
         if id == "locked":

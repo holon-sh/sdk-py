@@ -158,7 +158,7 @@ class Task(Generic[Output]):
                     raise
                 await waits.next()
                 continue
-            waits = _errors.Waits()
+            waits.count = 0
             if isinstance(state := await self._state(task), Done):
                 return state.value
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)

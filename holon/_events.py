@@ -32,8 +32,6 @@ STREAM = "events/stream"
 
 _logger = logging.getLogger(__name__)
 _HEARTBEAT = 30.0
-_STEADY = 10.0
-"""Seconds a stream stays open before its end counts as the first in a row."""
 _AHEAD = 64
 """Events read from the server before the subscriber asks for them."""
 
@@ -243,10 +241,10 @@ async def subscribed(
 
     async def run() -> Exception | None:
         nonlocal active
-        waits, now = Waits(), asyncio.get_running_loop().time
+        waits = Waits()
         async with send:
             while True:
-                started, active = now(), False
+                started, active = asyncio.get_running_loop().time(), False
                 try:
                     async with opening(cursor) as frames:
                         if (ended := await relay(frames)) is not None:
@@ -254,9 +252,7 @@ async def subscribed(
                 except Exception as error:  # noqa: BLE001
                     if not passing(error):
                         return error
-                if active and now() - started > _STEADY:
-                    waits = Waits()
-                await waits.next()
+                await waits.next(since=started if active else None)
 
     placed = Subscription[Any](receive, asyncio.create_task(run()), check)
     try:

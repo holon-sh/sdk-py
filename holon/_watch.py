@@ -16,20 +16,18 @@ CHANGES = "holon://changes"
 
 _CONNECTING = 1.0
 _LONGEST = 60.0
-_STEADY = 10.0
-"""Seconds a stream stays open before its end counts as the first in a row."""
 
 Output = TypeVar("Output")
 Notices = AbstractAsyncContextManager[AsyncIterator[object]]
 
 
 async def _listen(open_notices: Callable[[], Notices], woken: asyncio.Event) -> None:
-    waits, now = Waits(), asyncio.get_running_loop().time
+    waits = Waits()
     while True:
         opened: float | None = None
         try:
             async with open_notices() as notices:
-                opened = now()
+                opened = asyncio.get_running_loop().time()
                 woken.set()
                 async for _ in notices:
                     woken.set()
@@ -38,9 +36,7 @@ async def _listen(open_notices: Callable[[], Notices], woken: asyncio.Event) -> 
                 # The read says what is wrong, or works without notices.
                 woken.set()
                 return
-        if opened is not None and now() - opened > _STEADY:
-            waits = Waits()
-        await waits.next()
+        await waits.next(since=opened)
 
 
 async def _wait(woken: asyncio.Event, longest: float) -> None:
@@ -71,7 +67,7 @@ async def watching(
                     raise
                 await waits.next()
                 continue
-            waits = Waits()
+            waits.count = 0
             answer = (result.content, result.structured_content)
             if answer != last:
                 last = answer

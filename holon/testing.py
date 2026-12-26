@@ -10,7 +10,6 @@ Connect as someone, and call the app's functions with their own types::
 
 from __future__ import annotations
 
-import base64
 import builtins
 import dataclasses
 import inspect
@@ -45,17 +44,13 @@ from mcp.types import (
 from mcp.types import Tool as ListedTool
 from starlette.types import ASGIApp
 
-import holon.context as _holon_context
+from holon import context as _context
 from holon.app import App, _Function
 from holon.client import App as Peer
 from holon.client import Binding, Link, ToolCallError, _Options
-from holon.context import (
-    Caller,
-    RequestContext,
-    _valid_app_name,
-    _valid_session_name,
-)
-from holon.ext.files import File, downloads
+from holon.context import Caller, RequestContext
+from holon.ext.files._client import downloads
+from holon.ext.files._file import File, b64url
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
@@ -66,9 +61,8 @@ Elicit = Callable[[ElicitRequestParams], Awaitable[ElicitResult]]
 P = ParamSpec("P")
 R = TypeVar("R")
 _Ctx = TypeVar("_Ctx", RequestContext, McpContext[Any, Any])
-
-
 _ENDPOINT = "http://app.test/mcp"
+_IDENTITY = {"name": "holon-testing", "version": "0"}
 
 
 class Who(TypedDict):
@@ -103,10 +97,11 @@ def _headers(principal: Who | None, caller: Caller | None) -> dict[str, str]:
             "act": principal.get("actor"),
             "tctx": {"claims": principal.get("claims")},
         }
-        encoded = base64.urlsafe_b64encode(json.dumps(body).encode()).rstrip(b"=")
-        headers["txn-token"] = f"e30.{encoded.decode()}.test"
+        headers["txn-token"] = f"e30.{b64url(json.dumps(body).encode())}.test"
     if caller is not None:
-        if not _valid_app_name(caller.app) or not _valid_session_name(caller.session):
+        if not _context._valid_app_name(caller.app) or not _context._valid_session_name(
+            caller.session
+        ):
             raise ValueError(
                 f"{caller}: Holon names an app and a session in lowercase letters, digits "
                 "and hyphens, like 'mail' and 'session-1', and reserves a few names."
@@ -117,8 +112,9 @@ def _headers(principal: Who | None, caller: Caller | None) -> dict[str, str]:
 
 def _holding(files: Mapping[str, File], value: Any) -> Any:
     if isinstance(value, dict):
-        file = files.get(str(value.get("id")))
-        return file or {key: _holding(files, item) for key, item in value.items()}
+        return files.get(str(value.get("id"))) or {
+            key: _holding(files, item) for key, item in value.items()
+        }
     return (
         [_holding(files, item) for item in value] if isinstance(value, list) else value
     )
@@ -128,10 +124,9 @@ def _holding(files: Mapping[str, File], value: Any) -> Any:
 class _Tools:
     _connected: Connected
 
-    def _app(self, elicit: Elicit | None = None) -> Peer:
-        identity = {"name": "holon-testing", "version": "0"}
+    def _peer(self, elicit: Elicit | None = None) -> Peer:
         bindings = {"app": self._connected.binding}
-        return Peer(Link(identity, bindings, _options=_Options(elicit=elicit)), "app")
+        return Peer(Link(_IDENTITY, bindings, _options=_Options(elicit=elicit)), "app")
 
     async def call(
         self,
@@ -142,38 +137,39 @@ class _Tools:
         request_state: str | None = None,
     ) -> CallToolResult | InputRequiredResult:
         """Call a tool by its name and return the whole result."""
-        expected, asked = self._connected._expected_confirm, list[str]()
-        typed = self._connected._typed
+        elicit, asked = self._connected._elicit, False
+        if (confirm := self._connected._confirm) is not None:
+            expected, typed = confirm
 
-        async def answer(request: ElicitRequestParams) -> ElicitResult:
-            if request.message != expected:
-                raise AssertionError(
-                    f"Expected confirmation prompt {expected!r}, got {request.message!r}."
+            async def elicit(request: ElicitRequestParams) -> ElicitResult:
+                nonlocal asked
+                if request.message != expected:
+                    raise AssertionError(
+                        f"Expected confirmation prompt {expected!r}, got {request.message!r}."
+                    )
+                asked = True
+                return ElicitResult(
+                    action="accept",
+                    content={} if typed is None else {"confirmation": typed},
                 )
-            asked.append(request.message)
-            return ElicitResult(
-                action="accept",
-                content={} if typed is None else {"confirmation": typed},
-            )
 
-        elicit = self._connected._elicit if expected is None else answer
-        result = await self._app(elicit).tools.call(
+        result = await self._peer(elicit).tools.call(
             name,
             arguments,
             input_responses=input_responses,
             request_state=request_state,
         )
         ran = isinstance(result, CallToolResult) and not result.is_error
-        if ran and expected is not None and not asked:
+        if ran and confirm is not None and not asked:
             raise AssertionError(
-                f"Expected confirmation prompt {expected!r}, "
+                f"Expected confirmation prompt {confirm[0]!r}, "
                 f"but {name} completed without asking."
             )
         return result
 
     async def list(self) -> builtins.list[ListedTool]:
         """Return every tool the app lists."""
-        return await self._app().tools.list()
+        return await self._peer().tools.list()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -185,8 +181,7 @@ class Connected:
     _principal: Who | None = None
     _caller: Caller | None = None
     _elicit: Elicit | None = None
-    _expected_confirm: str | None = None
-    _typed: str | None = None
+    _confirm: tuple[str, str | None] | None = None
 
     def as_(
         self, principal: Who | None, *, caller: Caller | None | EllipsisType = ...
@@ -198,12 +193,12 @@ class Connected:
     def confirm(self, expected_question: str, *, typed: str | None = None) -> Connected:
         """Return a client view asserting that the next call asks ``expected_question`` and accepting it, by typing ``typed`` if given."""
         return dataclasses.replace(
-            self, _elicit=None, _expected_confirm=expected_question, _typed=typed
+            self, _elicit=None, _confirm=(expected_question, typed)
         )
 
     def using(self, *, elicit: Elicit) -> Connected:
         """Return a client view answering elicitations with ``elicit``."""
-        return dataclasses.replace(self, _elicit=elicit, _expected_confirm=None)
+        return dataclasses.replace(self, _elicit=elicit, _confirm=None)
 
     @overload
     async def call(
@@ -237,22 +232,16 @@ class Connected:
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> R: ...
-    async def call(
-        self,
-        fn: Callable[..., Any],
-        /,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
+    async def call(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         """Call a declared function over MCP HTTP and hydrate its typed return value."""
         tool: Tool | None = getattr(fn, "__holon__", None)
         if tool is None or self._offered.get(tool.name) is not tool:
             raise TypeError(f"{fn!r} is not a function that this app's fn returned.")
         declared: _Function = tool.fn_metadata  # type: ignore[assignment]
         names, model = declared.names, declared.arg_model
-        parameters = inspect.signature(tool.fn).parameters
-        sent = inspect.Signature([parameters[name] for name in names])
-        bound = sent.bind(*args, **kwargs).arguments
+        params = inspect.signature(tool.fn).parameters
+        sig = inspect.Signature([params[name] for name in names])
+        bound = sig.bind(*args, **kwargs).arguments
         given = {
             field: bound[name]
             for name, field in zip(names, model.model_fields, strict=True)
@@ -260,7 +249,7 @@ class Connected:
         }
         files: dict[str, File] = {}
         send = partial(
-            model.model_construct(**bound).model_copy(update=given).model_dump,
+            model.model_construct().model_copy(update=given).model_dump,
             context=files,
             mode="json",
             include=set(given),
@@ -276,20 +265,19 @@ class Connected:
         result = await self.tools.call(tool.name, arguments)
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
-        received = result.structured_content
         if (returns := declared.returns) is None:
             [file] = downloads(result)
             return file
         dump = partial(returns.dump_json, by_alias=True, round_trip=True)
         try:
-            value = returns.validate_json(json.dumps(received))
+            value = returns.validate_json(json.dumps(result.structured_content))
             if dump(value) != dump(value, exclude_unset=True):
                 raise ValueError("A default stands in for something that was sent.")
             if returns.validate_json(dump(value)) != value:
                 raise ValueError("What was sent is not all of what was returned.")
         except ValueError as error:
             raise TypeError(
-                f"{tool.name} sent {received}, which does not read back as the type "
+                f"{tool.name} sent {result.structured_content}, which does not read back as the type "
                 "it returns. Check what it sent with tools.call()."
             ) from error
         return value.result if declared.wrap_output else value
@@ -331,7 +319,7 @@ async def connect(
     server, offered = (app.server, app._tools) if isinstance(app, App) else (app, {})
     asgi = _asgi(ServeApp(server), platform=True)
     failure: BaseException | None = None
-    _holon_context._serving_on_platform += 1
+    _context._serving_on_platform += 1
     try:
         async with server.session_manager.run():
             try:
@@ -339,6 +327,6 @@ async def connect(
             except BaseException as error:  # noqa: BLE001
                 failure = error
     finally:
-        _holon_context._serving_on_platform -= 1
+        _context._serving_on_platform -= 1
         if failure is not None:
             raise failure

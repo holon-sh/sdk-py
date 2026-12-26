@@ -11,6 +11,6 @@ class Waits:
         self.count = 0
 
     async def next(self) -> None:
-        longest = min(0.5 * 2.0**self.count, 30)
+        longest = min(0.5 * 2 ** min(self.count, 6), 30)
         self.count += 1
         await asyncio.sleep(random.uniform(longest / 2, longest))

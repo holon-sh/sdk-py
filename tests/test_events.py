@@ -15,6 +15,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, Notification
 from typing_extensions import TypedDict
 
+from holon._waits import Waits
 from holon.app import App, Context, Cursor, File, ToolError
 from holon.client import Event, Link, subscribe, watch
 from holon.ext.files import MaxSize
@@ -202,6 +203,19 @@ async def test_a_subscription_waits_for_an_app_that_is_away_and_says_so_once(
     assert len(asked) == 3
     (warned,) = caplog.records
     assert "shop.order_placed: subscribing failed" in warned.getMessage()
+
+
+@asynchronous
+async def test_the_waits_of_an_outage_that_lasts_for_days_stay_at_half_a_minute(
+    monkeypatch,
+):
+    longest: list[float] = []
+    monkeypatch.setattr(random, "uniform", lambda _, most: longest.append(most) or 0)
+    waits = Waits()
+    for _ in range(5000):
+        await waits.next()
+    assert longest[:7] == [0.5, 1, 2, 4, 8, 16, 30]
+    assert set(longest[7:]) == {30}
 
 
 @asynchronous

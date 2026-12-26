@@ -202,9 +202,9 @@ _Effect: TypeAlias = Literal["read", "write", "destructive"]
 _RANK: dict[_Effect, int] = {"read": 0, "write": 1, "destructive": 2}
 
 
-def _refuse(refusal: str) -> NoReturn:
+def _refuse(refusal: str, error: type[Exception] = RuntimeError) -> NoReturn:
     _logger.error(refusal)
-    raise RuntimeError(refusal)
+    raise error(refusal)
 
 
 def _live(call: _Running | None) -> _Running | None:

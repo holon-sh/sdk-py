@@ -543,6 +543,18 @@ class _Peer:
                     return content
                 return result
 
+    def _cancel_effect(self, task_id: str, tool_name: str | None) -> _Effect:
+        own = self.effect_of(tool_name) if tool_name else None
+        prefix, sep, rest = task_id.partition(":")
+        if sep and prefix != tool_name:
+            encoded = self.effect_of(prefix)
+            if encoded is not None:
+                return encoded if own is None or _RANK[encoded] > _RANK[own] else own
+            began, has_raw, raw = rest.partition(":")
+            if has_raw and raw and began.isdigit() and len(began) >= 13:
+                return "destructive"
+        return own or "destructive"
+
     async def task(
         self,
         method: Literal["tasks/get", "tasks/update", "tasks/cancel"],
@@ -552,10 +564,8 @@ class _Peer:
         tool_name: str | None = None,
     ) -> Reply:
         if method == "tasks/cancel":
-            prefix, sep, _ = params.task_id.partition(":")
-            target = prefix if sep else tool_name
             _check_call(
-                (self.effect_of(target) if target else None) or "destructive",
+                self._cancel_effect(params.task_id, tool_name),
                 f"{self.name}.{method}",
             )
         params.meta = self.link._options.meta

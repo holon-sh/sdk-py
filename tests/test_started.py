@@ -404,3 +404,41 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
                 with pytest.raises(raised, match=said):
                     await run.result()
     assert replies == []
+
+    # Opaque peer task IDs containing colons keep their handle's effect without downgrading writes.
+    audit_def = tool_def(
+        "audit",
+        outputSchema=url,
+        annotations={
+            "readOnlyHint": True,
+            "sh.holon/fn": {"effect": "read", "output": "object", "task": True},
+        },
+    )
+    cancelled: list[str] = []
+
+    async def opaque_reply(ctx, call_next):
+        if ctx.method == "tasks/cancel":
+            cancelled.append(ctx.params["taskId"])
+            return {}
+        return await call_next(ctx)
+
+    async with peer_apps("reports", opaque_reply, [export, audit_def]) as apps:
+        caller = App("com.example/caller", version="1", description="Caller")
+
+        @caller.fn.read
+        async def cancel_opaque_read(task_id: str) -> None:
+            """Read cancelling an opaque colon-bearing task ID from a read tool."""
+            await apps.reports.audit.task(task_id).cancel()
+
+        @caller.fn.read
+        async def cancel_opaque_write(task_id: str) -> None:
+            """Read attempting to cancel an opaque task ID from a write tool."""
+            await apps.reports.export_orders.task(task_id).cancel()
+
+        await cancel_opaque_read("jobs:7")
+        await cancel_opaque_read("urn:task:7")
+        with pytest.raises(RuntimeError, match="is declared read .* may be destructive"):
+            await cancel_opaque_read("unlisted:1700000000000:sf")
+        with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
+            await cancel_opaque_write("audit:7")
+    assert cancelled == ["jobs:7", "urn:task:7"]

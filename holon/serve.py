@@ -68,7 +68,7 @@ class App:
 def load(entry: str) -> App:
     """Import an app's module, such as ``server.py``, ``src/server.py``, or an absolute path.
 
-    The module defines ``server``, an ``MCPServer``, or ``app``, a ``holon.App``, and may define
+    The module defines ``server``, an ``MCPServer``, or ``app``, a ``holon.app.App``, and may define
     ``frontend``, the directory of its page. Without one, an ``App`` serves its ``page``.
     """
     path = Path(entry)

@@ -32,10 +32,10 @@ from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.responses import RedirectResponse
 
-from holon import App as HolonApp
-from holon import Caller, Principal, RequestContext, context, get_context
 from holon._client import App as Dependency
 from holon._client import Link
+from holon.app import App as HolonApp
+from holon.app import Caller, Principal, RequestContext, context, get_context
 from holon.serve import App, _asgi, load
 from holon.testing import connect, waypoint
 
@@ -460,7 +460,7 @@ def test_load_serves_an_app_and_the_page_it_names(tmp_path):
     source = (
         "from __future__ import annotations\n"
         "from dataclasses import dataclass\n"
-        "from holon import App\n"
+        "from holon.app import App\n"
         "from pathlib import Path\n"
         "@dataclass\n"
         "class Config:\n"
@@ -540,7 +540,7 @@ def test_python_m_holon_serve_runs_an_entry_exports_spans_and_releases_task_hold
         """import asyncio
 from pathlib import Path
 
-from holon import App, Completed, TaskState, Working
+from holon.app import App, Completed, TaskState, Working
 
 app = App("large", version="1", description="Large")
 

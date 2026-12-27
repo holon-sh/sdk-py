@@ -13,7 +13,7 @@ from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, LATEST_PROTOCOL_VERSION
 from typing_extensions import TypeAliasType, TypedDict
 
 import holon._app as _app_mod
-from holon import (
+from holon.app import (
     App,
     Cancelled,
     Completed,

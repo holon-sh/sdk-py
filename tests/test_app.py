@@ -45,7 +45,9 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon import (
+from holon._client import App as Dependency
+from holon._client import Link
+from holon.app import (
     App,
     Caller,
     Completed,
@@ -57,8 +59,6 @@ from holon import (
     context,
     get_context,
 )
-from holon._client import App as Dependency
-from holon._client import Link
 from holon.serve import App as Served
 from holon.serve import _asgi, load
 from holon.testing import accept, connect, decline
@@ -600,7 +600,7 @@ def test_an_app_reads_its_metadata_from_server_json(tmp_path):
     def metadata(files, given="", entry="server.py"):
         root = Path(tempfile.mkdtemp(dir=tmp_path))
         (root / entry).parent.mkdir(parents=True, exist_ok=True)
-        (root / entry).write_text(f"from holon import App\napp = App({given})\n")
+        (root / entry).write_text(f"from holon.app import App\napp = App({given})\n")
         for name, content in files.items():
             text = content if isinstance(content, str) else json.dumps(content)
             (root / name).write_text(text)
@@ -653,7 +653,7 @@ def test_an_app_that_would_miss_a_function_is_refused(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(tmp_path)
     entry = tmp_path / "src" / "entry.py"
     entry.parent.mkdir()
-    app = "from holon import App\napp = App('a', version='1', description='A')\n"
+    app = "from holon.app import App\napp = App('a', version='1', description='A')\n"
     find = "@app.fn.read\ndef find() -> str:\n    'Find.'\n    return ''\n"
     (tmp_path / "core.py").write_text(app)
     (tmp_path / "failing.py").write_text(f"from core import app\n{find}1 / 0\n")

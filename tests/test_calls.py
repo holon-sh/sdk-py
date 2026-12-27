@@ -13,8 +13,8 @@ from mcp import RequestTimeoutError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from holon import File, ToolCall, ToolCallError
 from holon._client import App, Link, Own, Unread
+from holon.app import File, ToolCall, ToolCallError
 from holon.testing import decline
 
 FILES = {"io.modelcontextprotocol/files": {"maxInlineBytes": 1024}}

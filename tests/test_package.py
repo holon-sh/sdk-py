@@ -1,4 +1,4 @@
-"""Consumer contracts at the generated ``holon_apps`` and single-root ``holon`` boundaries."""
+"""Consumer contracts at the generated ``holon.apps`` and ``holon.app`` boundaries."""
 
 import json
 import os
@@ -10,7 +10,7 @@ from functools import partial
 
 from generated import generate
 
-import holon
+import holon.app
 
 STRING, INTEGER = {"type": "string"}, {"type": "integer"}
 
@@ -54,7 +54,7 @@ LISTS = {
 
 SHOP_PYI = """
 from typing import TypeAlias, TypedDict, Unpack, overload
-from holon import Event, Subscription, Task, ToolCall, WatchStream
+from holon.app import Event, Subscription, Task, ToolCall, WatchStream
 
 class StoreInput(TypedDict):
     store: str
@@ -112,7 +112,7 @@ class Shop:
 ORDERS_PYI = """
 from typing import NotRequired, TypeAlias, TypedDict, Unpack, overload
 from mcp.types import CallToolResult
-from holon import ToolCall, WatchStream
+from holon.app import ToolCall, WatchStream
 
 ReadInput = TypedDict(
     "ReadInput",
@@ -178,7 +178,7 @@ class Orders:
 PLANNER_PYI = """
 from typing import TypedDict, Unpack
 from mcp.types import CallToolResult
-from holon import ToolCall
+from holon.app import ToolCall
 
 class PlanWeekInput(TypedDict):
     week: int
@@ -247,7 +247,7 @@ CHECK = """from typing import Any
 
 from mcp.types import CallToolResult, ElicitRequestParams, ElicitResult, InputRequiredResult, Tool
 
-from holon import (
+from holon.app import (
     Binding,
     Caller,
     Cancelled,
@@ -263,8 +263,8 @@ from holon import (
     context,
 )
 from holon._client import App, CreateTaskResult, DetailedTask, Link, ToolResult
-from holon_apps import apps, create_apps, shop
-from holon_apps.orders import Inputs, Outputs
+from holon.apps import apps, create_apps, shop
+from holon.apps.orders import Inputs, Outputs
 
 async def ask(asked: ElicitRequestParams) -> ElicitResult:
     return ElicitResult(action="decline")
@@ -371,13 +371,13 @@ REFUSED = {
 
 MISUSE = """from check import open_call, prepared
 from holon._client import ToolResult
-from holon_apps import apps, create_apps, shop
+from holon.apps import apps, create_apps, shop
 async def refused() -> None:
 """
 
 
-def test_generated_holon_apps_combines_app_types_with_installed_runtime(tmp_path):
-    apps_dir = tmp_path / "holon_apps"
+def test_generated_clients_combine_app_types_with_installed_runtime(tmp_path):
+    apps_dir = tmp_path / "holon" / "apps"
     for name, tools in LISTS.items():
         (apps_dir / name).mkdir(parents=True)
         for file, text in generate(name, tools).items():
@@ -406,7 +406,7 @@ def test_generated_holon_apps_combines_app_types_with_installed_runtime(tmp_path
 
 
 def test_the_documented_app_and_confirm_lambda_types_and_runs(tmp_path):
-    documented = textwrap.dedent((holon.__doc__ or "").partition("::\n")[2])
+    documented = textwrap.dedent((holon.app.__doc__ or "").partition("::\n")[2])
     (tmp_path / "orders.py").write_text(documented)
     misuse = """from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -414,7 +414,7 @@ from contextlib import asynccontextmanager
 from orders import app, price_of
 from typing_extensions import TypedDict
 
-from holon import App, Completed, TaskState, Working, context
+from holon.app import App, Completed, TaskState, Working, context
 from holon.testing import connect
 
 
@@ -512,7 +512,7 @@ def test_canonical_reports_and_shop_example_typechecks_lints_and_runs(tmp_path):
         from typing import Annotated
         from uuid import uuid4
 
-        from holon import (
+        from holon.app import (
             Accept,
             App,
             Cancelled,
@@ -682,10 +682,10 @@ def test_canonical_reports_and_shop_example_typechecks_lints_and_runs(tmp_path):
         """\
         from pathlib import Path
 
-        from holon import File, Working
+        from holon.app import File, Working
         from mcp.types import ElicitRequestParams, ElicitResult
 
-        from holon_apps import apps
+        from holon.apps import apps
 
 
         async def yes(_question: ElicitRequestParams) -> ElicitResult:
@@ -728,7 +728,7 @@ def test_canonical_reports_and_shop_example_typechecks_lints_and_runs(tmp_path):
                 saved.write_text(event.cursor)
         """
     )
-    reports_apps = tmp_path / "holon_apps"
+    reports_apps = tmp_path / "holon" / "apps"
     (reports_apps / "reports").mkdir(parents=True)
     reports_tools = [
         tool("orders", closed("store", store=STRING), closed("result", result={"type": "array", "items": closed("id", "item", id=INTEGER, item=STRING)})),
@@ -742,7 +742,7 @@ def test_canonical_reports_and_shop_example_typechecks_lints_and_runs(tmp_path):
         textwrap.dedent(
             """\
             from typing import TypedDict, Unpack, overload
-            from holon import File, Subscription, Task, ToolCall, WatchStream
+            from holon.app import File, Subscription, Task, ToolCall, WatchStream
 
             class StoreIn(TypedDict):
                 store: str
@@ -863,11 +863,11 @@ def test_canonical_reports_and_shop_example_typechecks_lints_and_runs(tmp_path):
         import os
         import socket
         import uvicorn
-        from holon import Caller
+        from holon.app import Caller
         from holon.testing import waypoint
         import server
         import client
-        from holon_apps import apps
+        from holon.apps import apps
 
         async def main() -> None:
             owner = "user:https://issuer.test:ada"

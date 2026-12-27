@@ -8,7 +8,7 @@ Declare functions, tasks, and events on an ``App``, and test them with ``holon.t
     from pydantic import Field
     from typing_extensions import TypedDict
 
-    from holon import App, Question, ToolError, ask, context
+    from holon.app import App, Question, ToolError, ask, context
     from holon.testing import connect
 
     app = App("com.example/orders", version="0.1.0", description="Customer orders")

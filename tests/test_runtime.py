@@ -8,9 +8,9 @@ from mcp.server import MCPServer
 from mcp.types import CLIENT_INFO_META_KEY, CallToolResult, TextContent
 from typing_extensions import TypedDict
 
-from holon import App as ServerApp
-from holon import File, ToolCallError
 from holon._client import App, Link
+from holon.app import App as ServerApp
+from holon.app import File, ToolCallError
 
 READ = {
     "name": "read",

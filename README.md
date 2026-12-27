@@ -52,7 +52,7 @@ uv run holon types check
 This checks your calls against each server's tools. A misspelled tool name or a wrong argument fails the check:
 
 ```python
-from holon_apps import apps
+from holon.apps import apps
 
 await apps.huggingface.hub_repo_search(query="llama")
 
@@ -103,7 +103,7 @@ A call lasts as long as its caller waits. For work that should go on without the
 from typing_extensions import TypedDict
 
 from exports import add_export, find_export, stop_export
-from holon import App, Cancelled, Completed, Failed, TaskState, Working, context
+from holon.app import App, Cancelled, Completed, Failed, TaskState, Working, context
 
 app = App()
 
@@ -139,8 +139,8 @@ Callers see a function that returns an `Export`. `await apps.reports.export_orde
 
 ```python
 # admin/server.py
-from holon import App, Completed
-from holon_apps import apps
+from holon.app import App, Completed
+from holon.apps import apps
 
 app = App()
 
@@ -173,7 +173,7 @@ async def stop_export(export_id: str) -> None:
 Every `@app.fn.read` can be watched with `.watch(...)`, yielding the unwrapped result immediately and again whenever it changes:
 
 ```python
-from holon_apps import apps
+from holon.apps import apps
 
 async for orders in apps.shop.orders.watch(store="sf"):
     print(orders)
@@ -190,7 +190,7 @@ Declare an event source with `@app.event(now=...)`. Events appear only on `event
 from typing_extensions import TypedDict
 
 from db import newest_order_id, orders_after
-from holon import App
+from holon.app import App
 
 app = App()
 
@@ -211,7 +211,7 @@ Subscribers fetch `now(...)` once when no cursor is saved, then iterate `subscri
 ```python
 # warehouse/reserve.py
 from pathlib import Path
-from holon_apps import apps
+from holon.apps import apps
 
 
 async def reserve_new_orders(store: str) -> None:

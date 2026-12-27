@@ -1,4 +1,4 @@
-"""Runtime client primitives used by generated ``holon_apps`` modules."""
+"""Runtime client primitives used by generated ``holon.apps`` modules."""
 
 from __future__ import annotations
 
@@ -475,7 +475,7 @@ class _Peer:
         label = f"{self.name}.{name}"
         if self.annotations is not None and name not in self.annotations:
             raise ValueError(
-                f"{label} is not in the contract that holon_apps was generated from."
+                f"{label} is not in the contract that holon.apps was generated from."
             )
         if (effect := self.effect_of(name)) not in (None, "read"):
             _check_call(effect, label)
@@ -1102,7 +1102,7 @@ class Unread:
 
 
 class Apps:
-    """The apps a project calls. ``holon_apps`` declares one attribute for each."""
+    """The apps a project calls. ``holon.apps`` declares one attribute for each."""
 
     def __init__(self, link: Link) -> None:
         self._link = link

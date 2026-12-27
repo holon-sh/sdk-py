@@ -7,7 +7,7 @@ from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 
-from holon import (
+from holon.app import (
     Binding,
     Caller,
     EgressDestination,

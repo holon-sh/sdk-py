@@ -31,11 +31,11 @@ from pydantic import BaseModel, computed_field
 from relay import Happened, Poll, Polled
 from typing_extensions import TypedDict
 
-from holon import App, Completed, Event, File, MaxSize, ToolError, context
 from holon._client import Link
 from holon._events import EventsListRequest, EventsPage
 from holon._tasks import TASKS
 from holon._watch import CHANGES
+from holon.app import App, Completed, Event, File, MaxSize, ToolError, context
 from holon.serve import App as Serve
 from holon.serve import _asgi
 from holon.testing import connect

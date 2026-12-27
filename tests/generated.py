@@ -23,7 +23,7 @@ def generate(name, tools):
         "tools": tools,
         "reserved": RESERVED,
         "structured": True,
-        "fileModule": "holon",
+        "fileModule": "holon.app",
     }
     answered = subprocess.run(
         ["flong", "run"],
@@ -68,7 +68,7 @@ def generated(*tools):
 
 
 def index(link, servers):
-    """The apps that ``holon_apps`` declares for the tools and events of ``servers``, by name."""
+    """The apps that ``holon.apps`` declares for the tools and events of ``servers``, by name."""
     made = {}
     for name, spec in servers.items():
         if isinstance(spec, dict):

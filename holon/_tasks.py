@@ -1,8 +1,9 @@
-"""The messages of MCP tasks."""
+"""App-owned task states and MCP tasks wire messages."""
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, TypeAlias
+from dataclasses import dataclass
+from typing import Annotated, Generic, Literal, TypeAlias, TypeVar
 
 from mcp import types
 from mcp.client.extension import advertise
@@ -10,6 +11,37 @@ from pydantic import Discriminator, Field, Tag, TypeAdapter
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 TASKS = advertise("io.modelcontextprotocol/tasks")
+
+Output_co = TypeVar("Output_co", covariant=True)
+
+
+@dataclass(frozen=True)
+class Working:
+    """The task is still running. ``message`` says how far it is."""
+
+    message: str | None = None
+
+
+@dataclass(frozen=True)
+class Completed(Generic[Output_co]):
+    """The task has finished, and ``value`` is what its callers get."""
+
+    value: Output_co
+
+
+@dataclass(frozen=True)
+class Failed:
+    """The task has ended without a value. Its callers get ``message``, as from ``ToolError``."""
+
+    message: str
+
+
+@dataclass(frozen=True)
+class Cancelled:
+    """The task was cancelled."""
+
+
+TaskState: TypeAlias = Working | Completed[Output_co] | Failed | Cancelled
 
 
 class _Task(types.Result):

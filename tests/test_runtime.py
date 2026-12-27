@@ -3,11 +3,14 @@ import json
 import httpx2
 import pytest
 from generated import index
-from helpers import asynchronous, served
+from helpers import asynchronous, behind_holon, served
 from mcp.server import MCPServer
 from mcp.types import CLIENT_INFO_META_KEY, CallToolResult, TextContent
+from typing_extensions import TypedDict
 
-from holon.client import App, Link, ToolCallError
+from holon import App as ServerApp
+from holon import File, ToolCallError
+from holon._client import App, Link
 
 READ = {
     "name": "read",
@@ -78,6 +81,69 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
             await bound.legacy_orders.read(id="")
         assert await env.legacy_orders.read(id="good") == {"total": 5}
     assert clients and all(c.is_closed for c in clients)
+
+
+@asynchronous
+async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
+    class Order(TypedDict):
+        id: int
+        item: str
+
+    app = ServerApp("com.example/shop", version="1", description="Shop")
+
+    @app.fn.read
+    def orders() -> list[Order]:
+        """List orders."""
+        return [{"id": 1, "item": "tea"}]
+
+    @app.fn.write(destructive=False)
+    def note(text: str) -> None:
+        """Record a note."""
+
+    @app.fn.read
+    async def receipt() -> File:
+        """Download receipt."""
+        return File(b"Paid", name="receipt.pdf", mime_type="application/pdf")
+
+    async with behind_holon(monkeypatch, shop=app) as (apps, _):
+        assert await apps.shop.orders() == [{"id": 1, "item": "tea"}]
+        assert await apps.shop.note(text="ok") is None
+        got = await apps.shop.receipt()
+        assert isinstance(got, File)
+        assert (got.name, got.mime_type, await got.read()) == (
+            "receipt.pdf",
+            "application/pdf",
+            b"Paid",
+        )
+
+    # Also verify a server sending output="text" and output="void" with no structuredContent.
+    plain = MCPServer("plain")
+
+    @plain.tool()
+    def say() -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text="hello")])
+
+    @plain.tool()
+    def noop() -> CallToolResult:
+        return CallToolResult(content=[])
+
+    tools = [
+        {
+            "name": "say",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"sh.holon/fn": {"effect": "read", "output": "text"}},
+        },
+        {
+            "name": "noop",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"sh.holon/fn": {"effect": "write", "output": "void"}},
+        },
+    ]
+    async with served(plain.streamable_http_app(stateless_http=True)) as origin:
+        link = Link({"name": "checkout", "version": "1"}, {"plain": {"endpoint": f"{origin}/mcp"}})
+        apps = index(link, {"plain": tools})
+        assert await apps.plain.say() == "hello"
+        assert await apps.plain.noop() is None
 
 
 @asynchronous

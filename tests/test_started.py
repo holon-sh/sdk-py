@@ -1,22 +1,30 @@
-"""Tasks: a function declared with ``task``, and what starts it from another app."""
+"""Tasks: ``@app.task.{read,write}``, non-task holds, cancellation effects, and client tasks."""
 
 import asyncio
 import random
 import re
+import time
 
 import pytest
-from generated import generated
 from helpers import asynchronous, behind_holon, peer_apps, tool_def
+from mcp import Client
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, MISSING_REQUIRED_CLIENT_CAPABILITY
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, LATEST_PROTOCOL_VERSION
 from typing_extensions import TypeAliasType, TypedDict
 
-import holon.client as hc
-import holon.tasks as ht
-from holon.app import App, ToolError
-from holon.context import Context
-from holon.files import File
-from holon.tasks import Completed, Task, Working, start, task
+import holon._app as _app_mod
+from holon import (
+    App,
+    Cancelled,
+    Completed,
+    Failed,
+    File,
+    TaskState,
+    ToolCallError,
+    ToolError,
+    Working,
+    context,
+)
 from holon.testing import connect
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -30,22 +38,25 @@ def reports():
     app = App("com.example/reports", version="1", description="Reports")
     app.jobs = {}
     Exported = TypeAliasType("Exported", Completed[Export])
-    States = TypeAliasType("States", Working | Exported | ht.Failed | ht.Cancelled)
+    States = TypeAliasType("States", Working | Exported | Failed | Cancelled)
 
-    async def export_state(ctx: Context, id: str) -> States | None:
+    async def export_state(id: str) -> States | None:
         if id == "locked":
-            raise ToolError(f"{ctx.principal.subject} may not see it.")
+            raise ToolError(f"{context().principal.subject} may not see it.")
         return app.jobs.get(id)
 
+    def stop_export(id: str) -> None:
+        app.jobs[id] = Cancelled()
+
     @app.fn.write
-    def drop(ctx: Context, id: str) -> None:
-        """Drop an export."""
-        app.jobs[id] = ht.Cancelled()
+    def wipe() -> None:
+        """Destructive helper."""
+        app.jobs.clear()
 
-    export_task = task(get=export_state, cancel=drop)
+    def destructive_cancel(id: str) -> None:
+        wipe()
 
-    @export_task
-    @app.fn.write(destructive=False)
+    @app.task.write(status=export_state, cancel=stop_export, destructive=False)
     async def export_orders(store: str) -> str:
         """Export a store's orders."""
         if store == "none":
@@ -56,21 +67,25 @@ def reports():
 
     async def rows(id: str):
         if id == "dropping":
-            drop(None, id)
+            wipe()
         yield b"a,b"
 
-    def file_state(ctx: Context, id: str) -> Completed[File]:
+    def file_state(id: str) -> Completed[File]:
         return Completed(File(rows(id), name=f"{id}.csv", size=3))
 
-    @export_task
-    @app.fn.read
+    @app.task.read(status=export_state, cancel=stop_export)
     def audit(store: str) -> str:
         """Audit a store's orders."""
         app.jobs[store] = Working()
         return store
 
-    @task(get=file_state)
-    @app.fn.write(confirm=lambda ctx, id: "Print it?")
+    @app.task.read(status=export_state, cancel=destructive_cancel)
+    def bad_read_cancel(store: str) -> str:
+        """A read task whose cancel tries to call a destructive tool."""
+        app.jobs[store] = Working()
+        return store
+
+    @app.task.write(status=file_state, confirm=lambda id: "Print it?")
     def print_orders(id: str) -> str:
         """Print orders."""
         return id
@@ -80,22 +95,24 @@ def reports():
         """Pack."""
         return {"url": store}
 
-    app.export_orders, app.print_orders = export_orders, print_orders
+    app.export_orders = export_orders
+    app.audit = audit
+    app.bad_read_cancel = bad_read_cancel
+    app.print_orders = print_orders
     return app
 
 
 @asynchronous
-async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypatch):
+async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
     app, heard = reports(), []
-    # The functions have the real one already, so this hears only the cancel.
     monkeypatch.setattr(app._changes, "tell", lambda: heard.append("changed"))
     async with behind_holon(monkeypatch, reports=app) as (apps, holon):
         export = apps.reports.export_orders
-        run = await start(export, store="são:1")
+        run = await export.start(store="são:1")
         assert re.fullmatch(r"export_orders:\d{13}:são:1", run.id)
         assert await run.status() == Working(None)
         app.jobs["são:1"] = Working("Reading orders")
-        later = Task(export, run.id)
+        later = export.task(run.id)
         assert await later.status() == Working("Reading orders")
 
         # Leaving the wait leaves the work.
@@ -103,22 +120,52 @@ async def test_a_function_starts_work_that_its_caller_follows_by_its_id(monkeypa
             await asyncio.wait_for(later.result(), 0.1)
         app.jobs["são:1"] = Completed({"url": "file"})
         assert await later.result() == {"url": "file"}
-        await later.cancel()  # which finds nothing to stop
+        await later.cancel()  # already terminal: does nothing
         assert await later.status() == Completed({"url": "file"})
         assert await export(store="quick") == {"url": "quick"}
 
-        # A read can start work too.
-        for function in (export, apps.reports.audit):
-            run = await start(function, store="la")
+        # Cancelled status returns Cancelled(); result() raises ToolCallError (never CancelledError).
+        for fn in (export, apps.reports.audit):
+            run = await fn.start(store="la")
             assert await run.status() == Working(None)
             await run.cancel()
-            for ask in (run.status, run.result):
-                with pytest.raises(ht.TaskCancelled, match=f"{function.__name__} was"):
-                    await ask()
-        assert heard == ["changed"] * 2
-        with pytest.raises(TypeError, match="app.fn.read alone"):
-            hc.watch(apps.reports.audit, store="ny")
-    # Tasks go to the app itself.
+            assert await run.status() == Cancelled()
+            with pytest.raises(ToolCallError, match=f"{fn._name} was cancelled"):
+                await run.result()
+
+        # Only write task cancel triggers app change notices (read cancel does not mutate).
+        assert heard == ["changed"]
+        assert not hasattr(apps.reports.audit, "watch")
+
+        # Client-side effect check on tasks/cancel uses the task's own declared effect.
+        caller = App("com.example/caller", version="1", description="Caller")
+
+        @caller.fn.write(destructive=False)
+        async def cancel_additive(task_id: str) -> None:
+            """Non-destructive write cancelling a non-destructive write task."""
+            await export.task(task_id).cancel()
+
+        @caller.fn.read
+        async def cancel_read_task(task_id: str) -> None:
+            """Read cancelling a read task."""
+            await apps.reports.audit.task(task_id).cancel()
+
+        @caller.fn.read
+        async def cancel_write_from_read(task_id: str) -> None:
+            """Read attempting to cancel a write task."""
+            await export.task(task_id).cancel()
+
+        run_w = await export.start(store="w1")
+        await cancel_additive(run_w.id)
+        assert await run_w.status() == Cancelled()
+
+        run_r = await apps.reports.audit.start(store="r1")
+        await cancel_read_task(run_r.id)
+        assert await run_r.status() == Cancelled()
+
+        run_w2 = await export.start(store="w2")
+        with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
+            await cancel_write_from_read(run_w2.id)
     assert holon.seen == []
 
 
@@ -127,13 +174,13 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
     app = reports()
     async with behind_holon(monkeypatch, reports=app) as (apps, _):
         export, pack = apps.reports.export_orders, apps.reports.pack
-        with pytest.raises(hc.ToolCallError, match="No such store"):
-            await start(export, store="none")
-        run = await start(export, store="sf")
-        app.jobs["sf"] = ht.Failed("The store closed.")
-        for ask in (run.status, run.result):
-            with pytest.raises(hc.ToolCallError, match="The store closed"):
-                await ask()
+        with pytest.raises(ToolCallError, match="No such store"):
+            await export.start(store="none")
+        run = await export.start(store="sf")
+        app.jobs["sf"] = Failed("The store closed.")
+        assert await run.status() == Failed("The store closed.")
+        with pytest.raises(ToolCallError, match="The store closed"):
+            await run.result()
 
         # A crash is logged by the app, and its caller hears where to look.
         app.jobs["sf"] = "done"
@@ -142,43 +189,38 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
         assert crash.value.error.code == INTERNAL_ERROR
 
         began = run.id.removesuffix("sf")
-        for bad in (f"{began}la", began, run.id.replace("export_orders", "pack"), "sf"):
-            for ask in (Task(export, bad).result, Task(export, bad).cancel):
+        future = (time.time_ns() // 1_000_000) + 120_000
+        bad_ids = (
+            f"{began}la",
+            began,
+            run.id.replace("export_orders", "pack"),
+            "sf",
+            "export_orders:0:sf",
+            f"export_orders:{future}:sf",
+        )
+        for bad in bad_ids:
+            for ask in (export.task(bad).result, export.task(bad).cancel):
                 with pytest.raises(MCPError, match="Task not found") as gone:
                     await ask()
                 assert gone.value.error.code == INVALID_PARAMS
 
-        with pytest.raises(TypeError, match="not declared with task"):
-            await start(pack, store="sf")
+        assert not hasattr(pack, "start")
 
-        module = generated(tool_def("export_orders"))
-        own = type("Client", (hc.Own, module), {})("reports", module)
-        with pytest.raises(TypeError, match=r"reports.export_orders is this app's own"):
-            Task(own.export_orders, ID)
-        with pytest.raises(TypeError, match="is not a method of a client"):
-            Task(told, ID)
-
-        # Contract is older than the app, which has since dropped the mark.
-        marks = apps.reports._peer.annotations["pack"]
-        marks["sh.holon/fn"] = {"effect": "write", "task": True}
+        # Contract is older than the app, which has since dropped the task mark.
+        pack_tool = apps.reports._peer.annotations["pack"]
+        pack_tool["sh.holon/fn"] = {"effect": "write", "output": "object", "task": True}
         assert await pack(store="sf") == {"url": "sf"}
-        with pytest.raises(RuntimeError, match="pack ran, but not as a task"):
-            await start(pack, store="sf")
 
 
 @asynchronous
-async def test_a_task_is_answered_as_the_mcp_extension_says():
+async def test_task_fn_local_and_testing_calls_and_server_cancel_effect():
     app = reports()
+
+    # Local direct calls on TaskFn: await fn(...) polls status; await fn.start(...) returns raw id.
+    assert await app.export_orders(store="quick") == {"url": "quick"}
+    assert await app.export_orders.start(store="local") == "local"
+
     async with connect(app, principal={"subject": "ada"}) as ada:
-        async with ada.client() as plain:
-            assert plain.server_capabilities.extensions == {TASKS: {}}
-            for name in ("export_orders", "print_orders"):
-                with pytest.raises(MCPError, match=f"{name} answers with a task") as no:
-                    await plain.call_tool(name, {"store": "sf"})
-                assert no.value.error.code == MISSING_REQUIRED_CLIENT_CAPABILITY
-                required = {"requiredCapabilities": {"extensions": {TASKS: {}}}}
-                assert no.value.error.data == required
-        assert app.jobs == {}
         _, exporting, auditing, *_ = await ada.tools.list()
         for listed, effect in ((exporting, "write"), (auditing, "read")):
             told = {"effect": effect, "output": "object", "confirm": False}
@@ -186,11 +228,14 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
             assert listed.annotations.read_only_hint is (effect == "read")
             assert listed.output_schema["required"] == ["url"]
 
-        held = await ada.call(app.export_orders, store="sf")
+        # Connected.call awaits task completion and returns Out; Connected.start returns task_id.
+        assert await ada.call(app.export_orders, store="quick") == {"url": "quick"}
+
+        held = await ada.start(app.export_orders, store="sf")
         for state, status, more in [
             (Working(), "working", {}),
             (Working("Half way"), "working", {"statusMessage": "Half way"}),
-            (ht.Cancelled(), "cancelled", {}),
+            (Cancelled(), "cancelled", {}),
         ]:
             app.jobs["sf"] = state
             told = await ada.tasks.get(held)
@@ -199,25 +244,92 @@ async def test_a_task_is_answered_as_the_mcp_extension_says():
             assert created <= updated
             wire.pop("_meta")
             assert wire == {"taskId": held, "status": status, "ttlMs": None, **more}
+
         with pytest.raises(MCPError, match="ada may not see it") as refused:
             await ada.tasks.get(held.replace(":sf", ":locked"))
         assert refused.value.error.code == INVALID_PARAMS
 
+        # Server-side tasks/cancel enforces the task's own effect (read cannot run destructive).
+        bad_id = await ada.start(app.bad_read_cancel, store="protect")
+        with pytest.raises(MCPError, match="bad_read_cancel's task failed"):
+            await ada.tasks.cancel(bad_id)
+        assert "protect" in app.jobs
+
         asked = ada.confirm("Print it?")
         with pytest.raises(MCPError, match="print_orders failed"):
-            await asked.call(app.print_orders, id="")
-        printing = await asked.call(app.print_orders, id="sf")
-        # Nothing stops it, and MCP asks only for this answer.
-        await ada.tasks.cancel(printing)
-        _, embedded = (await ada.tasks.get(printing)).result.content
-        assert embedded.resource.uri == "file:///sf.csv"
+            await asked.start(app.print_orders, id="")
+        printed = await asked.call(app.print_orders, id="sf")
+        assert isinstance(printed, File) and await printed.read() == b"a,b"
         with pytest.raises(MCPError, match="print_orders's task failed"):
             await ada.tasks.get("print_orders:1:dropping")
-        assert "dropping" not in app.jobs  # get only reads, also in the file it returns
+        assert "dropping" not in app.jobs
 
     without = App("com.example/a", version="1", description="A")
     async with connect(without) as client, client.client() as plain:
         assert not plain.server_capabilities.extensions
+
+
+@asynchronous
+async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_or_shutdown(
+    monkeypatch,
+):
+    monkeypatch.setattr(_app_mod, "_HOLD", 0.3)
+    monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
+    app = App("com.example/hold", version="1", description="Hold")
+    jobs: dict[str, TaskState[Export] | None] = {}
+
+    async def status(task_id: str) -> TaskState[Export] | None:
+        return jobs.get(task_id)
+
+    @app.task.write(status=status, destructive=False)
+    async def run(mode: str) -> str:
+        """Run work."""
+        jobs[mode] = Working("Half way")
+        return mode
+
+    async def finish(mode: str, state: TaskState[Export]) -> None:
+        await asyncio.sleep(0.06)
+        jobs[mode] = state
+
+    progress_seen: list[tuple[float, str | None]] = []
+
+    async def on_progress(progress: float, total: float | None, message: str | None):
+        progress_seen.append((progress, message))
+
+    async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as plain:
+        # 1. Completes within hold + emits progress.
+        t = asyncio.create_task(finish("ok", Completed({"url": "done"})))
+        res = await plain.call_tool("run", {"mode": "ok"}, progress_callback=on_progress)
+        await t
+        assert not res.is_error
+        assert res.structured_content == {"url": "done"}
+        assert progress_seen and progress_seen[0][1] == "Half way"
+
+        # 2. Fails within hold.
+        t = asyncio.create_task(finish("fail", Failed("Out of paper.")))
+        res = await plain.call_tool("run", {"mode": "fail"})
+        await t
+        assert res.is_error and res.content[0].text == "Out of paper."
+
+        # 3. Cancelled within hold.
+        t = asyncio.create_task(finish("cancel", Cancelled()))
+        res = await plain.call_tool("run", {"mode": "cancel"})
+        await t
+        assert res.is_error and res.content[0].text == "run was cancelled."
+
+        # 4. Outlives hold window -> clean still-running error.
+        res = await plain.call_tool("run", {"mode": "slow"})
+        assert res.is_error
+        assert res.content[0].text == "Still running. It goes on; do not start it again."
+
+        # 5. Shutdown / draining triggers immediate early release.
+        monkeypatch.setattr(_app_mod, "_HOLD", 45.0)
+        calling = asyncio.create_task(plain.call_tool("run", {"mode": "drain"}))
+        await asyncio.sleep(0.05)
+        app._draining.begin()
+        res = await asyncio.wait_for(calling, timeout=0.5)
+        assert res.is_error
+        assert res.content[0].text == "Still running. It goes on; do not start it again."
 
 
 ID = "signed.task.id"
@@ -234,7 +346,11 @@ def told(status, **more):
 async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypatch):
     monkeypatch.setattr(random, "uniform", lambda *_: 0)
     url = {"type": "object", "properties": {"url": {"type": "string"}}}
-    export = tool_def("export_orders", outputSchema=url)
+    export = tool_def(
+        "export_orders",
+        outputSchema=url,
+        annotations={"sh.holon/fn": {"effect": "write", "output": "object", "task": True}},
+    )
     form = {"message": "Sure?", "requestedSchema": {"type": "object"}}
     asked = {"q": {"method": "elicitation/create", "params": form}}
     done, wrong = ({"content": [], "structuredContent": {"url": it}} for it in ("u", 1))
@@ -242,7 +358,7 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
     working = [told("working", pollIntervalMs=each) for each in (0, 250)]
     endings = [
         (told("failed", error={"code": -32002, "message": "Broke"}), MCPError, "Broke"),
-        (told("input_required", inputRequests=asked), hc.ToolCallError, "Sure?"),
+        (told("input_required", inputRequests=asked), ToolCallError, "Sure?"),
         (told("completed", result=wrong), ValueError, "Invalid structured output"),
         (MCPError(INTERNAL_ERROR, "Down"), MCPError, "Down"),
     ]
@@ -259,7 +375,7 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
         sleeps.append(seconds)
 
     async with peer_apps("reports", reply, [export]) as apps:
-        run = Task(apps.reports.export_orders, ID)
+        run = apps.reports.export_orders.task(ID)
         with monkeypatch.context() as env:
             env.setattr(asyncio, "sleep", record_sleep)
             assert await run.result() == {"url": "u"}

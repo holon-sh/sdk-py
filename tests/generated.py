@@ -4,8 +4,12 @@ import sys
 from itertools import count
 from types import ModuleType
 
+from mcp import Client
+from mcp.types import LATEST_PROTOCOL_VERSION, PaginatedRequestParams
+
+from holon._client import App, Apps
+from holon._events import EventsListRequest, EventsPage
 from holon._generated import RESERVED
-from holon.client import App, Apps
 from holon.testing import connect
 
 numbers = count()
@@ -19,7 +23,7 @@ def generate(name, tools):
         "tools": tools,
         "reserved": RESERVED,
         "structured": True,
-        "fileModule": "holon.files",
+        "fileModule": "holon",
     }
     answered = subprocess.run(
         ["flong", "run"],
@@ -32,18 +36,27 @@ def generate(name, tools):
 
 
 async def contract(app):
-    """The app's tools as the CLI writes them, with what ``app.fn`` says of each beside its annotations."""
+    """The app's tools and events as the CLI reads them from ``tools/list`` and ``events/list``."""
     async with connect(app) as client:
         listed = await client.tools.list()
     tools = []
     for each in listed:
         tool = each.model_dump(by_alias=True, exclude_none=True)
         told = tool.pop("_meta")["sh.holon/fn"]
-        if told["effect"] == "read" or "task" in told:
-            marks = {key: told[key] for key in ("effect", "task", "now") if key in told}
-            tool["annotations"]["sh.holon/fn"] = marks
+        marks = {key: told[key] for key in ("effect", "output", "task") if key in told}
+        tool.setdefault("annotations", {})["sh.holon/fn"] = marks
         tools.append(tool)
-    return tools
+    events = []
+    if app._events:
+        async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
+            page = await client.session.send_request(
+                EventsListRequest(params=PaginatedRequestParams()), EventsPage
+            )
+            events = [
+                event.model_dump(by_alias=True, exclude_none=True)
+                for event in page.events
+            ]
+    return {"tools": tools, "events": events}
 
 
 def generated(*tools):
@@ -55,19 +68,23 @@ def generated(*tools):
 
 
 def index(link, servers):
-    """The apps that holon.apps declares for the tools of ``servers``, by name."""
+    """The apps that ``holon_apps`` declares for the tools and events of ``servers``, by name."""
     made = {}
-    for name, tools in servers.items():
-        listed = generated(*tools)
-        client = type("Client", (App, listed), {})
+    for name, spec in servers.items():
+        if isinstance(spec, dict):
+            tools, events = list(spec.get("tools", ())), list(spec.get("events", ()))
+        else:
+            tools, events = list(spec), []
+        listed = generated(*tools) if tools else None
+        client = type("Client", (App, listed), {}) if listed else App
         annotations = {tool["name"]: tool.get("annotations", {}) for tool in tools}
-        made[name] = client, listed, annotations
+        made[name] = client, listed, annotations, events or None
 
     class Index(Apps):
         def __init__(self, link):
             super().__init__(link)
-            for name, (client, listed, annotations) in made.items():
-                held = client(link, name, listed, annotations)
+            for name, (client, listed, annotations, events) in made.items():
+                held = client(link, name, listed, annotations, events)
                 setattr(self, name.replace("-", "_"), held)
 
         def act_as(self, subject, *, actor=None):

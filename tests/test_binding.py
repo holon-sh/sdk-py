@@ -7,8 +7,16 @@ from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 
-from holon.binding import Binding, EgressDestination, current_caller
-from holon.context import Caller, get_context
+from holon import (
+    Binding,
+    Caller,
+    EgressDestination,
+    Principal,
+    RequestContext,
+    ToolError,
+    context,
+    get_context,
+)
 from holon.testing import connect
 
 RESERVED_APPS = (
@@ -47,6 +55,16 @@ def test_caller_identifier() -> None:
         (longest_app, longest_session, f"dev_{'b' * 24}_{'a' * 16}_596c9750"),
     ]:
         assert Caller(app, session).identifier == identifier
+
+
+def test_request_context_owner() -> None:
+    user = Principal("https://id.example", "ada", "web", [], {})
+    caller = Caller("shop", "production")
+    assert RequestContext(user, caller).owner == "user:https://id.example:ada"
+    assert RequestContext(user, None).owner == "user:https://id.example:ada"
+    assert RequestContext(None, caller).owner == "app_shop"
+    with pytest.raises(ToolError, match="Sign in first."):
+        _ = RequestContext(None, None).owner
 
 
 @pytest.mark.parametrize(
@@ -97,7 +115,9 @@ async def test_a_bind_tool_answers_the_calling_app() -> None:
 
     @server.tool()
     def bind() -> Binding:
-        caller = current_caller()
+        caller = context().caller
+        if caller is None:
+            raise ToolError("Binding tools require a Holon caller context.")
         return Binding(
             env={"DATABASE_NAME": caller.identifier},
             egress=[EgressDestination(host="postgres.internal", ports=[5432])],

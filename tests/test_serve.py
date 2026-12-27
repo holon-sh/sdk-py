@@ -11,7 +11,7 @@ from typing import Annotated, ClassVar
 
 import httpx2
 import pytest
-from generated import index
+from generated import contract, index
 from helpers import IDENTITY, asynchronous, served, tool_def, txn_token
 from mcp import Client
 from mcp.server import MCPServer
@@ -32,9 +32,10 @@ from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.responses import RedirectResponse
 
-from holon.client import App as Dependency
-from holon.client import Link
-from holon.context import Caller, Principal, RequestContext, get_context
+from holon import App as HolonApp
+from holon import Caller, Principal, RequestContext, context, get_context
+from holon._client import App as Dependency
+from holon._client import Link
 from holon.serve import App, _asgi, load
 from holon.testing import connect
 
@@ -84,7 +85,12 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
     nobody = txn_token(sub="spiffe://holon/gateway", scope="read", tctx={})
     ann = ("https://id.example", "ann", "web")
     reporter = Caller("reporter", "session")
-    forged = {"x-holon-other": "forged", "authorization": "Bearer forged"}
+    forged = {
+        "x-holon-other": "forged",
+        "x-holon-subject": "forged-user",
+        "x-holon-actor": "forged-actor",
+        "authorization": "Bearer forged",
+    }
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
         for path, headers, expected in [
@@ -101,12 +107,14 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
                 RequestContext(Principal(*ann, [], {}), reporter),
             ),
             ("/mcp", {TOKEN: nobody, CALLER: REPORTER}, RequestContext(None, reporter)),
+            ("/mcp", {}, RequestContext(None, None)),
         ]:
             headers = {**headers, **forged, "traceparent": TRACEPARENT}
             await call(origin + path, "inspect", headers)
             admitted, access, names, trace = seen.pop()
             assert admitted == expected
-            assert not access.token and (access.subject or not access.scopes)
+            if access is not None:
+                assert not access.token and (access.subject or not access.scopes)
             assert not {n for n in names if n.startswith("x-holon-")}
             assert not {"authorization", TOKEN} & {*names}
             assert trace["traceparent"] == TRACEPARENT
@@ -135,15 +143,47 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
 
 
 @asynchronous
-async def test_outside_holon_the_same_headers_make_an_anonymous_request(monkeypatch):
+async def test_outside_holon_local_dev_honors_act_as_and_as_app_headers_and_ignores_txn_token(
+    monkeypatch,
+):
     monkeypatch.delenv("HOLON_PLATFORM", raising=False)
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
-        headers = {TOKEN: txn_token(**PERSON), CALLER: REPORTER}
-        await call(origin + "/mcp", "inspect", headers)
-    [(admitted, token, _, _)] = seen
-    assert admitted == RequestContext(None, None)
-    assert token is None
+        # Unverified txn-token is ignored outside platform, while x-holon-caller is honored.
+        await call(origin + "/mcp", "inspect", {TOKEN: txn_token(**PERSON)})
+        admitted, token, _, _ = seen.pop()
+        assert admitted == RequestContext(None, None)
+        assert token is None
+
+        # Direct x-holon-subject / x-holon-actor / x-holon-caller headers work locally.
+        await call(
+            origin + "/mcp",
+            "inspect",
+            {"x-holon-subject": "ada", "x-holon-actor": "shop", CALLER: REPORTER},
+        )
+        admitted, _, names, _ = seen.pop()
+        assert admitted == RequestContext(
+            Principal("https://holon.local", "ada", REPORTER, [], {}, {"sub": "shop"}),
+            Caller("reporter", "session"),
+        )
+        assert not {n for n in names if n.startswith("x-holon-")}
+
+    # Multi-app local dev: apps.act_as(customer) and apps.as_app() populate context().owner.
+    reports = HolonApp("com.example/reports", version="1", description="Reports")
+
+    @reports.fn.read
+    def whoami() -> str:
+        """Return caller owner."""
+        return context().owner
+
+    async with served(_asgi(App(reports.server))) as origin:
+        monkeypatch.setenv("REPORTS_MCP_URL", f"{origin}/mcp")
+        apps = index(
+            Link({"name": "com.example/shop", "version": "1"}),
+            {"reports": await contract(reports)},
+        )
+        assert await apps.act_as("ada").reports.whoami() == "user:https://holon.local:ada"
+        assert await apps.as_app().reports.whoami() == Caller("shop", "local").identifier
 
 
 @asynchronous
@@ -236,8 +276,8 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             assert not received
 
             bob = apps.act_as("bob")
-            for context, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
-                await after(context, view.peer.ping)
+            for ctx_token, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
+                await after(ctx_token, view.peer.ping)
 
         received.clear()
         ended.set()
@@ -401,7 +441,7 @@ def test_load_serves_an_app_and_the_page_it_names(tmp_path):
     source = (
         "from __future__ import annotations\n"
         "from dataclasses import dataclass\n"
-        "from holon.app import App\n"
+        "from holon import App\n"
         "from pathlib import Path\n"
         "@dataclass\n"
         "class Config:\n"
@@ -471,7 +511,7 @@ class _Collector(BaseHTTPRequestHandler):
         pass
 
 
-def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_spans_and_finishes_its_calls_on_sigterm(
+def test_python_m_holon_serve_runs_an_entry_exports_spans_and_releases_task_holds_on_sigterm(
     tmp_path,
 ):
     (tmp_path / "src").mkdir()
@@ -481,15 +521,25 @@ def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_sp
         """import asyncio
 from pathlib import Path
 
-from mcp.server import MCPServer
+from holon import App, Completed, TaskState, Working
 
-server = MCPServer("large")
+app = App("large", version="1", description="Large")
 
-@server.tool()
+@app.fn.read
 async def ping() -> str:
+    \"\"\"Ping slowly.\"\"\"
     Path("started").touch()
     await asyncio.sleep(1.5)
     return "pong"
+
+async def slow_status(task_id: str) -> TaskState[str] | None:
+    return Working("Still going")
+
+@app.task.write(status=slow_status, destructive=False)
+async def slow_job() -> str:
+    \"\"\"Long running job.\"\"\"
+    Path("job_started").touch()
+    return "job-1"
 
 frontend = "web"
 """
@@ -533,11 +583,20 @@ frontend = "web"
         ):
             await client.list_tools()
             calling = asyncio.create_task(client.call_tool("ping", {}))
-            while not (tmp_path / "started").exists():
+            holding = asyncio.create_task(client.call_tool("slow_job", {}))
+            while not (
+                (tmp_path / "started").exists() and (tmp_path / "job_started").exists()
+            ):
                 await asyncio.sleep(0.05)
             process.send_signal(signal.SIGTERM)
             async for _ in subscription:
                 pass
+            held = await holding
+            assert held.is_error
+            assert (
+                held.content[0].text
+                == "Still running. It goes on; do not start it again."
+            )
             assert (await calling).structured_content == {"result": "pong"}
 
     try:

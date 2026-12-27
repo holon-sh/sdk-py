@@ -35,8 +35,8 @@ from starlette.datastructures import Headers
 from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-import holon.context as _holon_context
-from holon.context import _Request, _request, _valid_caller
+import holon._context as _holon_context
+from holon._context import _Request, _request, _valid_caller
 
 __all__ = ["App", "load", "serve"]
 
@@ -47,6 +47,7 @@ _QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
 _NOSNIFF = {"x-content-type-options": "nosniff"}
 _MARKDOWN_TYPE = "text/markdown"
 _INDEX_MD = "index.md"
+_LOCAL_ISSUER = "https://holon.local"
 _DRAIN = 50
 """Seconds that calls in flight get to finish once the server is told to stop. Holon kills it after 60, and
 waits 5 of them before it says so."""
@@ -68,7 +69,7 @@ class App:
 def load(entry: str) -> App:
     """Import an app's module, such as ``server.py``, ``src/server.py``, or an absolute path.
 
-    The module defines ``server``, an ``MCPServer``, or ``app``, a ``holon.app.App``, and may define
+    The module defines ``server``, an ``MCPServer``, or ``app``, a ``holon.App``, and may define
     ``frontend``, the directory of its page. Without one, an ``App`` serves its ``page``.
     """
     path = Path(entry)
@@ -105,7 +106,8 @@ async def serve(app: App) -> None:
     ``OTEL_EXPORTER_OTLP_ENDPOINT`` set (and ``OTEL_SDK_DISABLED`` not ``true``), the MCP SDK's spans for
     each request and each call to a dependency are exported there, the last of them as the server stops.
 
-    On SIGTERM it takes no new calls and finishes those in flight, for up to 50 seconds.
+    On SIGTERM it takes no new calls, releases non-task task holds immediately, and finishes calls in
+    flight for up to 50 seconds.
     """
     provider: TracerProvider | None = None
     disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
@@ -132,6 +134,8 @@ async def serve(app: App) -> None:
             )
             if listen is not None and isinstance(listen.handler, ListenHandler):
                 listen.handler.close()
+            if (draining := getattr(app.server, "_draining", None)) is not None:
+                draining.begin()
             await super().shutdown(sockets)
             if provider is not None:
                 provider.shutdown()
@@ -172,9 +176,7 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
             await _page(app.frontend, scope)(scope, receive, send)
             return
         try:
-            token, admitted, expires_at = (
-                _admit(headers) if platform else ("", None, None)
-            )
+            token, admitted, expires_at = _admit(headers, platform=platform)
         except ValueError:
             await _MALFORMED(scope, receive, send)
             return
@@ -230,48 +232,58 @@ class _Claims(BaseModel, strict=True):
     exp: float | None = None
 
 
+def _single(headers: list[tuple[bytes, bytes]], key: bytes) -> str | None:
+    values = [value for name, value in headers if name == key]
+    if len(values) > 1:
+        raise ValueError("repeated header")
+    return values[0].decode("latin-1") if values else None
+
+
 def _admit(
-    headers: list[tuple[bytes, bytes]],
+    headers: list[tuple[bytes, bytes]], *, platform: bool
 ) -> tuple[str, AccessToken | None, float | None]:
     """The request's Transaction Token, who it comes from, and when the token expires.
 
     Raises:
         ValueError: The waypoint's headers are malformed.
     """
-    tokens = [value for name, value in headers if name == b"txn-token"]
-    callers = [value for name, value in headers if name == b"x-holon-caller"]
-    if len(tokens) > 1 or len(callers) > 1:
-        raise ValueError("repeated header")
-    token, claims, extra = "", _Claims(), dict[str, Any]()
-    if tokens:
-        token = tokens[0].decode("latin-1")
-        _, body, _ = token.split(".")
-        claims = _Claims.model_validate_json(base64.urlsafe_b64decode(body + "=="))
-    client_id = ""
-    if callers:
-        raw = callers[0].decode("latin-1")
-        session, _, app = raw.partition("/")
+    token, scopes, exp = "", list[str](), None
+    client_id, subject, extra = "", None, dict[str, Any]()
+    if raw_caller := _single(headers, b"x-holon-caller"):
+        session, _, app = raw_caller.partition("/")
         if not _valid_caller(app, session):
             raise ValueError("malformed caller")
-        client_id = raw
+        client_id = raw_caller
         extra["caller"] = {"app": app, "session": session}
-    if (person := claims.sub_id) is not None:
-        client_id = claims.client_id or ""
-        extra |= {"iss": person.iss, "sub": person.sub}
-        if (profile := claims.tctx.get("claims")) is not None:
-            extra["claims"] = profile
-        if claims.act is not None:
-            extra["act"] = claims.act
+    if platform:
+        if raw_token := _single(headers, b"txn-token"):
+            token = raw_token
+            _, body, _ = token.split(".")
+            claims = _Claims.model_validate_json(base64.urlsafe_b64decode(body + "=="))
+            exp = claims.exp
+            if (person := claims.sub_id) is not None:
+                client_id, subject = claims.client_id or "", person.sub
+                scopes = (claims.scope or "").split()
+                extra |= {"iss": person.iss, "sub": person.sub}
+                if (profile := claims.tctx.get("claims")) is not None:
+                    extra["claims"] = profile
+                if claims.act is not None:
+                    extra["act"] = claims.act
+    elif raw_subject := (_single(headers, b"x-holon-subject") or "").strip():
+        client_id, subject = client_id or "local", raw_subject
+        extra |= {"iss": _LOCAL_ISSUER, "sub": raw_subject}
+        if raw_actor := (_single(headers, b"x-holon-actor") or "").strip():
+            extra["act"] = {"sub": raw_actor}
     if not extra:
-        return token, None, claims.exp
+        return token, None, exp
     admitted = AccessToken(
         token="",
         client_id=client_id,
-        scopes=(claims.scope or "").split() if person else [],
-        subject=person.sub if person else None,
+        scopes=scopes,
+        subject=subject,
         claims=extra,
     )
-    return token, admitted, claims.exp
+    return token, admitted, exp
 
 
 def _prefers_markdown(accept: str) -> bool:

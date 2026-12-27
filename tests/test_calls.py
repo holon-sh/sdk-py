@@ -13,8 +13,8 @@ from mcp import RequestTimeoutError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from holon.client import App, Link, Own, ToolCall, ToolCallError, Unread, prepare
-from holon.files import File
+from holon import File, ToolCall, ToolCallError
+from holon._client import App, Link, Own, Unread
 from holon.testing import decline
 
 FILES = {"io.modelcontextprotocol/files": {"maxInlineBytes": 1024}}
@@ -42,7 +42,7 @@ async def test_prepared_calls_travel_as_data_and_reject_misuse():
     args = dict.fromkeys(("listed", "method", "name", "self", "tool"), 12)
 
     async with app.router.lifespan_context(app):
-        prepared = prepare(own.plan_week, **args)
+        prepared = own.plan_week.prepare(**args)
         await apps.approvals.request(calls=[prepared])
         [carried] = received[0][1]["calls"]
         assert carried == {"app": "planner", "name": "plan.week", "arguments": args}
@@ -55,15 +55,7 @@ async def test_prepared_calls_travel_as_data_and_reject_misuse():
         with pytest.raises(TypeError, match="call the function itself"):
             await own.plan_week(week=12)
 
-    p = apps.approvals
-
-    async def ping(): ...
-
-    bad = (ping, p.tools.call, p.__getattr__, p.__repr__, type(p).request, "ping")
-    for other in bad:
-        with pytest.raises(TypeError, match="not a method of a client"):
-            prepare(other)
-    assert isinstance(prepare(Unread().ping, week=12), ToolCall) and len(received) == 2
+    assert isinstance(Unread().ping.prepare(week=12), ToolCall) and len(received) == 2
 
 
 @asynchronous

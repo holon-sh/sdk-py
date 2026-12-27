@@ -8,11 +8,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, NoReturn, TypeAlias, cast
+from typing import Any, Literal, NoReturn, TypeAlias, cast
 
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.mcpserver import Resolve
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 _logger = logging.getLogger(__name__)
@@ -122,13 +123,36 @@ class Caller:
         return f"dev_{slug[:24]}_{sess[:16]}_{digest}"
 
 
+class EgressDestination(BaseModel):
+    """A host and port list that a bound app needs egress access to."""
+
+    host: str
+    ports: list[int]
+
+
+class Binding(BaseModel):
+    """Environment variables and egress rules returned by a service binding tool."""
+
+    env: dict[str, str] = Field(default_factory=dict)
+    egress: list[EgressDestination] = Field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class RequestContext:
     principal: Principal | None
     caller: Caller | None
 
+    @property
+    def owner(self) -> str:
+        """Stable key for data owned by the caller. Raises ``ToolError`` when signed out."""
+        if self.principal is not None:
+            return f"user:{self.principal.issuer}:{self.principal.subject}"
+        if self.caller is not None:
+            return self.caller.identifier
+        raise ToolError("Sign in first.")
 
-def get_context() -> RequestContext:
+
+def context() -> RequestContext:
     """Who the current MCP request comes from: the person and the calling app."""
     admitted = get_access_token()
     extra = (admitted.claims or {}) if admitted else {}
@@ -162,8 +186,7 @@ def get_context() -> RequestContext:
     )
 
 
-Context: TypeAlias = Annotated[RequestContext, Resolve(get_context)]
-"""Annotates a first parameter that receives who the call comes from. Callers do not see or fill it."""
+get_context = context
 
 
 @dataclass

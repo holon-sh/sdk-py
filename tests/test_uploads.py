@@ -2,6 +2,7 @@
 
 import json
 import logging
+import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -694,6 +695,35 @@ async def test_a_watched_file_keeps_its_first_contents_and_is_read_in_parts(
         assert len(parts) > 1
         assert b"".join(parts) == BIG
         path.unlink(missing_ok=True)
+
+
+@asynchronous
+async def test_a_watched_file_that_fails_partway_leaves_no_copy(monkeypatch):
+    opened = []
+    spooled = tempfile.SpooledTemporaryFile
+
+    def opening(**settings):
+        opened.append(spooled(**settings))
+        return opened[-1]
+
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", opening)
+
+    class Source:
+        failing = True
+
+        async def __aiter__(self):
+            yield BIG
+            if self.failing:
+                self.failing = False
+                raise TimeoutError
+            yield b"end"
+
+    kept = repeatable({"f": File(Source(), size=len(BIG) + 3)})["f"]
+    with pytest.raises(TimeoutError):
+        await kept.read()
+    assert [copy.closed for copy in opened] == [True]
+    assert await kept.read() == BIG + b"end"
+    assert [copy.closed for copy in opened] == [True, False]
 
 
 @asynchronous

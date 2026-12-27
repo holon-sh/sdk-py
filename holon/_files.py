@@ -352,9 +352,13 @@ class _Kept(File):
         kept = self._copy
         if kept is None:
             kept = tempfile.SpooledTemporaryFile(max_size=_MOST_INLINE)  # noqa: SIM115
+            try:
+                async for chunk in self._file.stream():
+                    await anyio.to_thread.run_sync(kept.write, chunk)
+            except BaseException:
+                kept.close()
+                raise
             weakref.finalize(self, kept.close)
-            async for chunk in self._file.stream():
-                await anyio.to_thread.run_sync(kept.write, chunk)
             self._copy = kept
         at = 0
         while chunk := await anyio.to_thread.run_sync(_part, kept, at):

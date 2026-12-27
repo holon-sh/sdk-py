@@ -61,7 +61,7 @@ class Storage(Protocol):
     """Where the files of a call wait that are too large to send in it.
 
     Every instance of the app reaches the same storage. It keeps a file for at least 30 minutes, and
-    then deletes it.
+    then deletes it. A call that waits for its files is lost if the instance that asked for them stops.
 
     https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#staging
     """

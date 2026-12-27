@@ -521,7 +521,7 @@ async def test_a_file_goes_only_to_public_addresses_and_allowed_origins():
     async def refused(transfers, **target):
         raw = {"fileId": "f", "credentials": "omit", **target}
         with pytest.raises(ToolError, match="did not run") as told:
-            await transfers.send([raw], {"f": File(b"hi")})
+            await transfers.send([raw], {"f": (File(b"hi"), None)})
         return str(told.value)
 
     for host in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "[::1]"):
@@ -672,7 +672,7 @@ async def test_a_success_before_the_whole_file_is_sent_does_not_count():
     transfers = Transfers(
         "shop.load", url, None, lambda: httpx2.AsyncClient(transport=Early()), None
     )
-    await transfers.send([target], {"f": File(b"hi")})
+    await transfers.send([target], {"f": (File(b"hi"), None)})
     assert b"".join(sent) == b"hi"
 
 
@@ -685,3 +685,29 @@ async def test_a_watched_file_is_read_in_parts(tmp_path):
         chunks = [chunk async for chunk in kept.stream()]
         assert len(chunks) > 1
         assert b"".join(chunks) == BIG
+
+
+@asynchronous
+async def test_a_file_that_changes_before_it_is_sent_fails_the_call(tmp_path):
+    path = tmp_path / "a.csv"
+    path.write_bytes(b"old")
+
+    def changing(_):
+        path.write_bytes(b"new")
+        return request_for(target)
+
+    async with Bucket().open() as bucket:
+        target = {
+            "fileId": "file-1",
+            "url": f"{bucket.origin}/k",
+            "credentials": "omit",
+        }
+        async with asking(changing, file_origins=[bucket.origin]) as (
+            load,
+            calls,
+            _,
+            _,
+        ):
+            with pytest.raises(ToolError, match="did not run: .*changed while"):
+                await load(table=File(path))
+    assert len(calls) == 1

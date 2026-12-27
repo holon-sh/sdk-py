@@ -367,7 +367,7 @@ def repeatable(arguments: Mapping[str, Any]) -> dict[str, Any]:
 @dataclass(frozen=True)
 class Prepared:
     arguments: dict[str, Any]
-    owed: dict[str, File]
+    owed: dict[str, tuple[File, str | None]]
     ready: bool
 
 
@@ -416,7 +416,7 @@ class Written:
                 )
         inline = self._fitting(settings, label) if settings is not None else set()
         sent: dict[str, dict[str, Any]] = {}
-        owed: dict[str, File] = {}
+        owed: dict[str, tuple[File, str | None]] = {}
         for i, (key, file) in enumerate(self._files.items(), 1):
             sent[key] = entry = described(file, f"file-{i}")
             if settings is None:
@@ -427,7 +427,7 @@ class Written:
                 if raw:
                     entry["data"] = base64.b64encode(raw).decode()
             else:
-                owed[entry["id"]] = file
+                owed[entry["id"]] = file, None
                 if not file.rereadable:
                     continue
                 digest = hashlib.sha256()
@@ -435,6 +435,8 @@ class Written:
                     digest.update(chunk)
             value = b64url(digest.digest())
             entry["digest"] = {"algorithm": "sha-256", "value": value}
+            if key not in inline:
+                owed[entry["id"]] = file, value
         arguments: dict[str, Any] = json.loads(
             self._json, object_hook=lambda v: sent.get(str(v.get("id")), v)
         )

@@ -6,6 +6,7 @@ https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import ipaddress
 import logging
 import re
@@ -22,7 +23,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import InputRequiredResult, Result
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from holon._files import EXTENSION, File
+from holon._files import EXTENSION, File, b64url
 
 _ATTEMPTS = 3
 _TIMEOUT = httpx2.Timeout(60.0, connect=10.0)
@@ -252,7 +253,7 @@ class Transfers:
                 return str(dialed)
         raise Rejected("its address is not one that is reachable by everyone")
 
-    async def send(self, raw: Any, owed: Mapping[str, File]) -> None:
+    async def send(self, raw: Any, owed: Mapping[str, tuple[File, str | None]]) -> None:
         """Send each file to its target, and return once every one of them has arrived.
 
         https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#transfer
@@ -272,10 +273,10 @@ class Transfers:
             raise self._refused(
                 "the app did not ask for each file sent without its bytes exactly once"
             )
-        for key, file in owed.items():
-            await self._transfer(targets[key], file)
+        for key, (file, digest) in owed.items():
+            await self._transfer(targets[key], file, digest)
 
-    async def _transfer(self, target: Target, file: File) -> None:
+    async def _transfer(self, target: Target, file: File, digest: str | None) -> None:
         reason = ""
         for _ in range(_ATTEMPTS if target.method == "PUT" and file.rereadable else 1):
             if target.expiresAt is not None and datetime.now(
@@ -284,7 +285,7 @@ class Transfers:
                 reason = "its target has expired"
                 break
             try:
-                status, whole = await self._attempt(target, file)
+                status, whole = await self._attempt(target, file, digest)
             except (httpx2.HTTPError, OSError) as error:
                 reason = f"the transfer failed ({type(error).__name__})"
                 continue
@@ -301,7 +302,9 @@ class Transfers:
                 break
         raise self._refused(f"{file.name or 'a file'} was not uploaded: {reason}")
 
-    async def _attempt(self, target: Target, file: File) -> tuple[int, bool]:
+    async def _attempt(
+        self, target: Target, file: File, digest: str | None
+    ) -> tuple[int, bool]:
         include = target.credentials == "include"
         head, tail, content_type = b"", b"", None
         if target.form is not None:
@@ -333,8 +336,12 @@ class Transfers:
         async def content() -> AsyncIterator[bytes]:
             nonlocal whole
             yield head
+            sent = hashlib.sha256()
             async for chunk in file.stream():
+                sent.update(chunk)
                 yield chunk
+            if digest is not None and b64url(sent.digest()) != digest:
+                raise ToolError("it changed while it was being sent")
             yield tail
             whole = True
 

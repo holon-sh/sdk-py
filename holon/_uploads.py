@@ -47,7 +47,7 @@ _FORM_SETS = frozenset(
     {"content-type", "content-encoding", "content-range", "content-digest"}
     | {"repr-digest"}
 )
-_CREDENTIALS = ("authorization", "cookie", "txn-token")
+_WITHHELD = ("authorization", "content-type", "cookie", "txn-token")
 
 _FormName = Annotated[str, Field(pattern=r'\A[^\x00-\x1f\x7f-\x9f"\\]+\Z')]
 
@@ -191,6 +191,7 @@ class Transfers:
 
     label: str
     endpoint: httpx2.URL
+    authorization: str | None
     http_client: Callable[[], httpx2.AsyncClient]
     file_origins: Sequence[str] | None
 
@@ -305,6 +306,8 @@ class Transfers:
             headers.append((b"Content-Type", content_type))
         length = len(head) + file.size + len(tail)
         headers.append((b"Content-Length", str(length).encode()))
+        if include and self.authorization is not None:
+            headers.append((b"Authorization", self.authorization.encode("latin-1")))
         own = {name.lower().decode() for name, _ in headers}
         extensions: dict[str, Any] = {}
         if target.url is None:
@@ -340,16 +343,10 @@ class Transfers:
                     timeout=_TIMEOUT,
                 )
                 for name in {*request.headers} - own:
-                    if name == "content-type" or (
-                        not include
-                        and (name in _CREDENTIALS or name.startswith("x-holon-"))
-                    ):
+                    if name in _WITHHELD or name.startswith("x-holon-"):
                         del request.headers[name]
                 response = await client.send(
-                    request,
-                    stream=True,
-                    auth=httpx2.USE_CLIENT_DEFAULT if include else None,
-                    follow_redirects=False,
+                    request, stream=True, auth=None, follow_redirects=False
                 )
                 await response.aclose()
                 return response.status_code

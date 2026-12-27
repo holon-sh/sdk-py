@@ -5,16 +5,19 @@ https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import time
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Literal, NotRequired, Protocol, TypedDict
 from uuid import uuid4
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools import Tool
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -95,13 +98,21 @@ def _integral(value: Any) -> Any:
     return [*map(_integral, value)] if isinstance(value, list) else value
 
 
+_spelled: ContextVar[Any] = ContextVar("holon_storage_spelled")
+
+
 async def equal_numbers(
     ctx: ServerRequestContext[Any, Any], call_next: CallNext
 ) -> HandlerResult:
     """https://json-schema.org/draft/2020-12/json-schema-core.html#section-4.2.2"""
     if ctx.method == "tools/call" and ctx.params and "arguments" in ctx.params:
         arguments = _integral(ctx.params["arguments"])
-        ctx = replace(ctx, params={**ctx.params, "arguments": arguments})
+        token = _spelled.set(ctx.params["arguments"])
+        try:
+            params = {**ctx.params, "arguments": arguments}
+            return await call_next(replace(ctx, params=params))
+        finally:
+            _spelled.reset(token)
     return await call_next(ctx)
 
 
@@ -129,14 +140,15 @@ class Uploads:
     async def __call__(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
     ) -> HandlerResult:
-        params = ctx.params or {}
+        if ctx.method != "tools/call" or not ctx.params:
+            return await call_next(ctx)
+        params = {**ctx.params}
+        if "arguments" in params:
+            params["arguments"] = _spelled.get()
+        ctx = replace(ctx, params=params)
         tool = self._tools.get(str(params.get("name")))
         arguments = params.get("arguments")
-        if (
-            ctx.method != "tools/call"
-            or tool is None
-            or not isinstance(arguments, dict)
-        ):
+        if tool is None or not isinstance(arguments, dict):
             return await call_next(ctx)
         state = params.get("requestState")
         if isinstance(state, str) and state.startswith(_STATE):
@@ -151,19 +163,23 @@ class Uploads:
                 return await call_next(ctx)
             files = held(given)
             owed = [file for file in files if isinstance(file._source, Owed)]
-            inline = sum(file.size for file in files) - sum(each.size for each in owed)
+            inline = sum(file.size for file in files if file._inline)
             if inline > self._max_inline:
                 return _refused(
                     f"The files sent in the call are over {self._max_inline} bytes: upload them."
                 )
             if not owed:
                 return await call_next(ctx)
-            return await self._requested(ctx, owed)
+            return await self._requested(ctx, tool, given, owed)
         finally:
             arrived.reset(token)
 
     async def _requested(
-        self, ctx: ServerRequestContext[Any, Any], owed: list[File]
+        self,
+        ctx: ServerRequestContext[Any, Any],
+        tool: Tool,
+        given: Mapping[str, Any],
+        owed: list[File],
     ) -> HandlerResult:
         """https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#upload-request"""
         ids = [file._source.file_id for file in owed if isinstance(file._source, Owed)]
@@ -176,6 +192,12 @@ class Uploads:
                 "A file of this call has to be uploaded, which the client did not say it can do.",
                 {"requiredCapabilities": needed},
             )
+        if (prompt := getattr(tool.fn_metadata, "prompt", None)) is not None:
+            asked = inspect.signature(prompt).parameters
+            try:
+                await prompt(**{name: given[name] for name in asked})
+            except ToolError as error:
+                return _refused(str(error))
         until = time.time() + TTL
         expires_at = _at(until - TTL / 2)
         uploads, files = [], dict[str, tuple[str, int]]()

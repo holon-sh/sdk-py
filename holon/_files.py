@@ -75,6 +75,8 @@ class File:
     Its ``name`` has no folder in it, so that it is safe to save under.
     """
 
+    _inline = False
+
     def __init__(
         self,
         source: str | os.PathLike[str] | bytes | AsyncIterable[bytes],
@@ -253,7 +255,9 @@ def _received(value: Any, info: core_schema.ValidationInfo) -> File:
         raise ValueError(f"the file needs its {sent.size} bytes in data, as base64")
     if isinstance(info.context, Counter) and info.context[sent.id] > 1:
         raise ValueError("two files share an id")
-    return File(raw, name=sent.name, mime_type=sent.mimeType)
+    file = File(raw, name=sent.name, mime_type=sent.mimeType)
+    file._inline = True
+    return file
 
 
 def file_ids(arguments: object) -> Counter[str]:

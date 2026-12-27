@@ -478,7 +478,7 @@ class _Unfilled(BaseModel, extra="forbid"):
 
 def _confirmation(
     name: str, confirm: Callable[..., Any], wire: Sequence[str]
-) -> Resolve:
+) -> tuple[Callable[..., Awaitable[Any]], Resolve]:
     read = list(inspect.signature(confirm).parameters.values())
     if not all(each.name in wire and each.kind in _BY_NAME for each in read):
         raise TypeError(
@@ -533,7 +533,7 @@ def _confirmation(
         if asked.typed is not None and answer.data.confirmation != asked.typed:
             raise ToolError(f"{refusal} Type {asked.typed} to confirm.")
 
-    return Resolve(confirmed)
+    return prompt, Resolve(confirmed)
 
 
 async def _accept_without_content(
@@ -697,6 +697,7 @@ class _Function(FuncMetadata):
     returns: TypeAdapter[Any] | None = None
     status: _Status[Any] | None = None
     cancel: _Cancel | None = None
+    prompt: Callable[..., Awaitable[Any]] | None = None
 
     def gives(self, name: str, shape: Any) -> str:
         """Set that callers get ``shape``, and return how it is sent."""
@@ -857,13 +858,15 @@ def _build(
             "inside a type alias or another type, callers would send the value."
         )
     arguments, schema = _build_arg_schema(function, parameters, wire)
+    prompt: Callable[..., Awaitable[Any]] | None = None
     if confirm is not None:
         if resolved_params:
             raise TypeError(
                 "a function with confirm takes no Resolve(...), which would run "
                 "before its caller accepts; context() says who called."
             )
-        resolved_params[_CONFIRMED] = (_confirmation(name, confirm, wire), False)
+        prompt, asked = _confirmation(name, confirm, wire)
+        resolved_params[_CONFIRMED] = (asked, False)
         unconfirmed = function
 
         @functools.wraps(unconfirmed)
@@ -876,7 +879,9 @@ def _build(
             raise TypeError("write async def, because reading a File is awaited.")
         inline_bytes(schema)
 
-    declared = _Function(arg_model=arguments, names=wire, effect=effect)
+    declared = _Function(
+        arg_model=arguments, names=wire, effect=effect, prompt=prompt
+    )
     if task is not None:
         declared.status, declared.cancel, completed_shape = task
         output = declared.gives(name, completed_shape)
@@ -1423,11 +1428,14 @@ class App:
             extensions.append(apps)
         lifespan, tools = self._lifespan, list(self._tools.values())
         storage = self._storage
+        uploads: Uploads | None = None
         if any(marks_file(tool.parameters) for tool in tools):
             extensions.append(files := Files(tools, uploads=storage is not None))
             middleware.append(files.list_tools)
             if storage is not None:
-                middleware.append(Uploads(storage, tools, files.max_inline))
+                middleware.append(
+                    uploads := Uploads(storage, tools, files.max_inline)
+                )
         if self._events:
             extensions.append(_Events(self._events))
         if starting := {
@@ -1446,10 +1454,10 @@ class App:
             request_state_security=RequestStateSecurity(
                 keys=[os.urandom(32)],
                 bind_principal=_who,
-                ttl=600.0 if storage is None else TTL,
+                ttl=600.0 if uploads is None else TTL,
             ),
         )
-        if storage is not None:
+        if uploads is not None:
             server.middleware.insert(0, equal_numbers)
         server.page = page
         server._draining = self._draining

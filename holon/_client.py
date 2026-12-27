@@ -419,6 +419,7 @@ class _Peer:
         decode: TypeAdapter[Reply],
         responses: types.InputResponses | None,
         state: str | None,
+        answered_by: list[httpx2.Request],
     ) -> Reply:
         options, label = self.link._options, f"{self.name}.{name}"
         answered, refreshed, uploaded = 0, False, False
@@ -459,7 +460,9 @@ class _Peer:
                     raise ToolError(
                         f"{label} did not run: the app asked for its files in a way that MCP does not allow"
                     )
-                await self._transfers(label).send(targets, prepared.owed)
+                await self._transfers(label, answered_by[-1]).send(
+                    targets, prepared.owed
+                )
                 uploaded, responses, state = True, None, result.request_state
                 continue
             if (
@@ -480,11 +483,13 @@ class _Peer:
             }
             state = result.request_state
 
-    def _transfers(self, label: str) -> Transfers:
+    def _transfers(self, label: str, answered: httpx2.Request) -> Transfers:
+        """https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#resolving-path"""
         binding = self._binding()
         return Transfers(
             label,
-            httpx2.URL(binding["endpoint"]),
+            answered.url,
+            answered.headers.get("authorization"),
             binding["http_client"],
             binding.get("file_origins"),
         )
@@ -520,14 +525,21 @@ class _Peer:
         if (effect := self.effect_of(name)) not in (None, "read"):
             _check_call(effect, label)
         written = Written(sent)
-        async with self._session(extensions) as client:
+        answered_by: list[httpx2.Request] = []
+        async with self._session(extensions, answered_by=answered_by) as client:
             if self.tools and (listed := definition(self.tools, name)):
                 client.session._absorb_tool_listing(
                     types.ListToolsResult(tools=[types.Tool.model_validate(listed)]),
                     complete=True,
                 )
             result = await self._send(
-                client, name, written, decode, input_responses, request_state
+                client,
+                name,
+                written,
+                decode,
+                input_responses,
+                request_state,
+                answered_by,
             )
         if isinstance(result, types.CallToolResult) and not result.is_error:
             self.check(name, result)
@@ -740,7 +752,11 @@ class _Peer:
 
     @asynccontextmanager
     async def _reach(
-        self, *, stream: bool = False, through_holon: bool = False
+        self,
+        *,
+        stream: bool = False,
+        through_holon: bool = False,
+        answered_by: list[httpx2.Request] | None = None,
     ) -> AsyncIterator[Transport]:
         binding = self._binding(through_holon=through_holon)
         link = self.link
@@ -751,6 +767,8 @@ class _Peer:
         async def note(response: httpx2.Response) -> None:
             if response.status_code >= 400:
                 refused.append(response.status_code)
+            elif answered_by is not None and response.is_success:
+                answered_by[:] = [response.request]
 
         with req.carrying(stream=stream) if req else nullcontext():
             try:
@@ -771,9 +789,12 @@ class _Peer:
         *,
         stream: bool = False,
         through_holon: bool = False,
+        answered_by: list[httpx2.Request] | None = None,
     ) -> AsyncIterator[Client]:
         identity = self.link.identity
-        async with self._reach(stream=stream, through_holon=through_holon) as transport:
+        async with self._reach(
+            stream=stream, through_holon=through_holon, answered_by=answered_by
+        ) as transport:
             client = Client(
                 transport,
                 client_info=types.Implementation(

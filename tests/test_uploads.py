@@ -32,6 +32,7 @@ from holon.testing import accept, connect
 EXTENSION = "io.modelcontextprotocol/files"
 BIG = b"x" * (3 << 20)
 Table = Annotated[File, Accept(".csv"), MaxSize(8 << 20)]
+BASE = File(BIG, name="base.csv")
 
 
 class Bucket:
@@ -279,7 +280,7 @@ async def test_a_function_safe_to_repeat_runs_again():
 
 
 @asynccontextmanager
-async def asking(respond, *, file_origins=None, headers=None):
+async def asking(respond, *, file_origins=None, headers=None, at="/mcp", **client):
     calls = []
 
     async def answer(ctx, call_next):
@@ -297,10 +298,15 @@ async def asking(respond, *, file_origins=None, headers=None):
         return Response(status_code=204)
 
     app.router.routes.append(Route("/mcp/{key:path}", under, methods=["PUT"]))
+
+    async def moved(request):
+        return RedirectResponse(f"/mcp?{request.url.query}", 307)
+
+    app.router.routes.append(Route("/old", moved, methods=["POST"]))
     async with served(app) as origin:
         binding = {
-            "endpoint": f"{origin}/mcp?tenant=a%2Fb",
-            "http_client": lambda: httpx2.AsyncClient(headers=headers),
+            "endpoint": f"{origin}{at}?tenant=a%2Fb",
+            "http_client": lambda: httpx2.AsyncClient(headers=headers, **client),
         }
         if file_origins is not None:
             binding["file_origins"] = file_origins
@@ -447,7 +453,8 @@ async def test_a_path_is_under_the_apps_address_and_gets_credentials_only_if_ask
         assert body == b"hi"
         assert request.url.path == "/mcp/up/1"
         assert request.scope["query_string"] == b"tenant=a%2Fb"
-        assert [name.lower() in request.headers for name in secret] == [seen] * 3
+        sent = [name for name in secret if name.lower() in request.headers]
+        assert sent == (["Authorization"] if seen else [])
 
 
 @pytest.mark.parametrize(
@@ -507,7 +514,7 @@ def test_a_target_that_breaks_a_rule_is_rejected(changed):
 async def test_a_file_goes_only_to_public_addresses_and_allowed_origins():
     def sender(origins=None, endpoint="https://app.example/mcp"):
         url = httpx2.URL(endpoint)
-        return Transfers("shop.load", url, httpx2.AsyncClient, origins)
+        return Transfers("shop.load", url, None, httpx2.AsyncClient, origins)
 
     async def refused(transfers, **target):
         raw = {"fileId": "f", "credentials": "omit", **target}
@@ -565,3 +572,55 @@ async def test_a_question_that_comes_before_the_upload_is_still_answered():
             await peer.call_tool("load", {"table": File(b"hi")})
     assert ["inputResponses" in call for call in calls] == [False, True, False]
     assert [call.get("requestState") for call in calls] == [None, "q", "s"]
+
+
+@asynchronous
+async def test_a_path_is_under_the_address_that_answered():
+    target = {"fileId": "file-1", "path": "/up/1", "credentials": "omit"}
+    replies = [request_for(target), DONE]
+    async with asking(replies.__getitem__, at="/old", max_redirects=1) as (
+        load,
+        _,
+        paths,
+        _,
+    ):
+        await load(table=File(b"hi"))
+    assert [request.url.path for request, _ in paths] == ["/mcp/up/1"]
+
+
+@asynchronous
+async def test_a_caller_whom_the_question_refuses_gets_no_url():
+    def confirm(table):
+        raise ToolError(f"You cannot import {table.name}.")
+
+    async with Bucket().open() as bucket:
+        app, _, ran = importing(bucket, confirm=confirm)
+        async with connect(app) as connected:
+            refused = (await Raw(connected)({"table": described()}))["result"]
+    assert refused["isError"]
+    assert refused["content"][0]["text"] == "You cannot import q3.csv."
+    assert bucket.issued == ran == []
+
+
+@asynchronous
+async def test_storage_changes_neither_defaults_nor_numbers():
+    async with Bucket().open() as bucket:
+        app, seen = App("shop", version="1", description="d", storage=bucket), []
+
+        @app.fn.write
+        async def load(table: Table, scale: float, base: Table = BASE) -> int:
+            """Import a table onto another."""
+            seen.append(str(scale))
+            return table.size + base.size
+
+        @app.fn.read
+        def scaled(by: float) -> str:
+            """Say a number."""
+            return str(by)
+
+        async with connect(app, file_origins=[bucket.origin]) as client:
+            for size in (3, len(BIG)):
+                small = File(b"x" * size, name="q3.csv")
+                assert await client.call(load, small, -0.0) == size + len(BIG)
+            assert await client.call(scaled, -0.0) == "-0.0"
+    assert seen == ["-0.0", "-0.0"]

@@ -29,6 +29,13 @@ def error_text(
     return text if text.strip() else f"{app}.{tool}: tool failed"
 
 
+def tool_error(text: str) -> types.CallToolResult:
+    """The result of a tool that failed, and says ``text`` of it."""
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=text)], is_error=True
+    )
+
+
 class ToolCallError(ToolError, RuntimeError):
     """Raised when a tool call or task fails, is cancelled, or needs input.
 

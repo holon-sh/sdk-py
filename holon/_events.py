@@ -131,7 +131,7 @@ def _to_event(seen: _Occurrence) -> Event[Any]:
 Frames = AsyncIterator[JSONRPCNotification]
 Opening = Callable[[str | None], AbstractAsyncContextManager[Frames]]
 Polling = Callable[[str | None], Awaitable[PolledEvents]]
-_Next = tuple[str | None, Event[Any] | None]
+_Next = Event[Any] | None
 
 
 async def initial_cursor(name: str, opening: Opening, timeout: float | None) -> str:
@@ -168,7 +168,7 @@ async def _drive(
     async def hand_over(at: str | None, event: Event[Any] | None) -> None:
         nonlocal cursor
         cursor = at or cursor
-        await send.send((cursor, event))
+        await send.send(event)
 
     async def relay(frames: Frames) -> MCPError | None:
         nonlocal active
@@ -330,7 +330,7 @@ class Subscription(Generic[Row]):
         while True:
             try:
                 async with asyncio.timeout(None if self._active else self._timeout):
-                    cursor, event = await ahead.receive()
+                    event = await ahead.receive()
                 self._active = True
             except TimeoutError:
                 await self.aclose()
@@ -339,10 +339,9 @@ class Subscription(Generic[Row]):
                 ) from None
             except (anyio.EndOfStream, anyio.ClosedResourceError):
                 raise await self._ended() or StopAsyncIteration from None
-            if event is not None and self._check is not None:
-                self._check(event.data)
-            self._cursor = cursor
             if event is not None:
+                if self._check is not None:
+                    self._check(event.data)
                 return event
 
     async def aclose(self) -> None:

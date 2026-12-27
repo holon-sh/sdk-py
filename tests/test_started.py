@@ -155,6 +155,11 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
             """Read attempting to cancel a write task."""
             await export.task(task_id).cancel()
 
+        @caller.fn.read
+        async def cancel_write_via_read_handle(task_id: str) -> None:
+            """Read attempting to bypass effect check via a read task handle."""
+            await apps.reports.audit.task(task_id).cancel()
+
         run_w = await export.start(store="w1")
         await cancel_additive(run_w.id)
         assert await run_w.status() == Cancelled()
@@ -164,8 +169,9 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
         assert await run_r.status() == Cancelled()
 
         run_w2 = await export.start(store="w2")
-        with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
-            await cancel_write_from_read(run_w2.id)
+        for attempt in (cancel_write_from_read, cancel_write_via_read_handle):
+            with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
+                await attempt(run_w2.id)
     assert holon.seen == []
 
 
@@ -277,8 +283,13 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
     monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
     app = App("com.example/hold", version="1", description="Hold")
     jobs: dict[str, TaskState[Export] | None] = {}
+    stuck = asyncio.Event()
+    blocked_entered = asyncio.Event()
 
     async def status(task_id: str) -> TaskState[Export] | None:
+        if task_id.startswith("blocked"):
+            blocked_entered.set()
+            await stuck.wait()
         return jobs.get(task_id)
 
     @app.task.write(status=status, destructive=False)
@@ -317,15 +328,22 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
         await t
         assert res.is_error and res.content[0].text == "run was cancelled."
 
-        # 4. Outlives hold window -> clean still-running error.
-        res = await plain.call_tool("run", {"mode": "slow"})
-        assert res.is_error
-        assert res.content[0].text == "Still running. It goes on; do not start it again."
+        # 4. Outlives hold window (including slow in-flight status) -> clean still-running error.
+        for mode in ("slow", "blocked-timeout"):
+            res = await asyncio.wait_for(
+                plain.call_tool("run", {"mode": mode}), timeout=1.0
+            )
+            assert res.is_error
+            assert (
+                res.content[0].text
+                == "Still running. It goes on; do not start it again."
+            )
 
-        # 5. Shutdown / draining triggers immediate early release.
+        # 5. Shutdown / draining triggers immediate release even while status is blocked in-flight.
         monkeypatch.setattr(_app_mod, "_HOLD", 45.0)
-        calling = asyncio.create_task(plain.call_tool("run", {"mode": "drain"}))
-        await asyncio.sleep(0.05)
+        blocked_entered.clear()
+        calling = asyncio.create_task(plain.call_tool("run", {"mode": "blocked-drain"}))
+        await asyncio.wait_for(blocked_entered.wait(), timeout=1.0)
         app._draining.begin()
         res = await asyncio.wait_for(calling, timeout=0.5)
         assert res.is_error
@@ -356,13 +374,14 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
     done, wrong = ({"content": [], "structuredContent": {"url": it}} for it in ("u", 1))
     away = [MCPError(INTERNAL_ERROR, "Away")] * 3
     working = [told("working", pollIntervalMs=each) for each in (0, 250)]
+    failed_task = told("failed", error={"code": -32002, "message": "Broke"})
     endings = [
-        (told("failed", error={"code": -32002, "message": "Broke"}), MCPError, "Broke"),
+        (failed_task, ToolCallError, "Broke"),
         (told("input_required", inputRequests=asked), ToolCallError, "Sure?"),
         (told("completed", result=wrong), ValueError, "Invalid structured output"),
         (MCPError(INTERNAL_ERROR, "Down"), MCPError, "Down"),
     ]
-    replies = [*away, *working, *away, told("completed", result=done)]
+    replies = [*away, *working, *away, told("completed", result=done), failed_task]
     replies += [ending for ending, *_ in endings] + [endings[-1][0]] * 10
     sleeps = []
 
@@ -380,6 +399,7 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
             env.setattr(asyncio, "sleep", record_sleep)
             assert await run.result() == {"url": "u"}
             assert sleeps == [0, 0, 0, 1.0, 0.25, 0, 0, 0]
+            assert await run.status() == Failed("Broke")
             for _, raised, said in endings:
                 with pytest.raises(raised, match=said):
                     await run.result()

@@ -42,7 +42,7 @@ from mcp.types import (
     InputResponses,
 )
 from mcp.types import Tool as ListedTool
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from holon import _context
 from holon._app import App, TaskFn, _Function
@@ -54,7 +54,15 @@ from holon._tasks import CreateTaskResult
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
-__all__ = ["Connected", "ToolCallError", "Who", "accept", "connect", "decline"]
+__all__ = [
+    "Connected",
+    "ToolCallError",
+    "Who",
+    "accept",
+    "connect",
+    "decline",
+    "waypoint",
+]
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -341,6 +349,36 @@ class Connected:
     def tasks(self) -> _Tasks:
         """The app's tasks by id: ``tasks.get`` returns how one is, with its result or error."""
         return self.tools._peer(self._elicit).tasks
+
+
+def waypoint(app: App | MCPServer[Any], *, caller: Caller | None = None) -> ASGIApp:
+    """Serve ``app`` behind a test ASGI layer that simulates Holon's waypoint."""
+    server = app.server if isinstance(app, App) else app
+    inner = _asgi(ServeApp(server), platform=True)
+    caller_header = (
+        _headers(None, caller)["x-holon-caller"].encode("latin-1")
+        if caller is not None
+        else None
+    )
+
+    async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await inner(scope, receive, send)
+            return
+        headers = list(scope["headers"])
+        by_name = {k.lower(): v.decode("latin-1").strip() for k, v in headers}
+        if b"txn-token" not in by_name and (subject := by_name.get(b"x-holon-subject")):
+            who: Who = {"subject": subject}
+            if actor := by_name.get(b"x-holon-actor"):
+                who["actor"] = {"sub": actor}
+            headers.append(
+                (b"txn-token", _headers(who, None)["txn-token"].encode("latin-1"))
+            )
+        if caller_header is not None and b"x-holon-caller" not in by_name:
+            headers.append((b"x-holon-caller", caller_header))
+        await inner({**scope, "headers": headers}, receive, send)
+
+    return dispatch
 
 
 @asynccontextmanager

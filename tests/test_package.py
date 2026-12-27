@@ -243,7 +243,9 @@ def create_apps(bindings: _Mapping[str, _Binding]) -> _Apps:
     return _Apps(_Link(_LINK.identity, bindings))
 """
 
-CHECK = """from mcp.types import CallToolResult, ElicitRequestParams, ElicitResult, InputRequiredResult, Tool
+CHECK = """from typing import Any
+
+from mcp.types import CallToolResult, ElicitRequestParams, ElicitResult, InputRequiredResult, Tool
 
 from holon import (
     Binding,
@@ -323,8 +325,13 @@ async def run_tasks(saved: str) -> str:
         async for event in pos:
             saved = event.cursor
     call: ToolCall[shop.ExportOutput] = apps.shop.export.prepare(store="sf")
+    typed_open: ToolCall[list[shop.OrderRow]] = open_call
+    wrapped = await apps.shop.tools.call(typed_open)
+    if wrapped.result_type == "complete" and not wrapped.is_error:
+        wire: dict[str, Any] | None = wrapped.structured_content
     return (await started.result())["url"]
 
+open_call = apps.shop.open.prepare(store="sf")
 prepared: ToolCall[CallToolResult] = apps.planner.plan_week.prepare(week=1)
 carried: list[ToolCall[CallToolResult]] = [prepared, apps.orders.find.prepare(email="user@example.com")]
 dynamic = App(Link({"name": "example.com/scheduler", "version": "1"}), "planner")
@@ -359,10 +366,12 @@ REFUSED = {
     "apps.shop.open.subscribe(store='sf', since='1')": "attr-defined",
     "apps.shop.placed.subscribe(store='sf', since=1)": "call-overload",
     "apps.shop.placed.subscribe(store='sf')": "call-overload",
+    "_bad_rows: ToolResult[list[shop.OrderRow]] = await apps.shop.tools.call(open_call)": "assignment",
 }
 
-MISUSE = """from check import prepared
-from holon_apps import apps, create_apps
+MISUSE = """from check import open_call, prepared
+from holon._client import ToolResult
+from holon_apps import apps, create_apps, shop
 async def refused() -> None:
 """
 
@@ -854,12 +863,14 @@ def test_canonical_reports_and_shop_example_typechecks_lints_and_runs(tmp_path):
         import os
         import socket
         import uvicorn
-        from holon.serve import App as ServeApp, _asgi
+        from holon import Caller
+        from holon.testing import waypoint
         import server
         import client
+        from holon_apps import apps
 
         async def main() -> None:
-            owner = "user:https://holon.local:ada"
+            owner = "user:https://issuer.test:ada"
             server.db.execute(
                 "INSERT INTO orders (id, store, owner, item) VALUES (1, 'sf', ?, 'tea')",
                 (owner,),
@@ -872,7 +883,7 @@ def test_canonical_reports_and_shop_example_typechecks_lints_and_runs(tmp_path):
             port = sock.getsockname()[1]
             srv = uvicorn.Server(
                 uvicorn.Config(
-                    _asgi(ServeApp(server.app.server), platform=False),
+                    waypoint(server.app, caller=Caller("shop", "production")),
                     log_level="warning",
                     timeout_graceful_shutdown=0,
                 )
@@ -883,6 +894,11 @@ def test_canonical_reports_and_shop_example_typechecks_lints_and_runs(tmp_path):
             os.environ["REPORTS_MCP_URL"] = f"http://127.0.0.1:{port}/mcp"
             try:
                 await client.visit("ada", "sf")
+                prepared = apps.reports.orders.prepare(store="sf")
+                raw = await apps.act_as("ada").reports.tools.call(prepared)
+                assert not raw.is_error and raw.structured_content == {
+                    "result": [{"id": 1, "item": "tea"}]
+                }
                 # Also exercise reserve_stock via direct poll fallback with a new order arriving.
                 reserving = asyncio.create_task(client.reserve_stock("sf"))
                 await asyncio.sleep(0.15)

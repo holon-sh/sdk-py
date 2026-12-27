@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import random
+import weakref
 from contextlib import suppress
 from typing import Annotated, NotRequired
 
@@ -17,6 +18,7 @@ from helpers import (
     middleware_app,
     served,
     served_apps,
+    tool_def,
 )
 from mcp import Client, RequestTimeoutError
 from mcp.shared.exceptions import MCPError
@@ -25,6 +27,7 @@ from mcp.types import (
     LATEST_PROTOCOL_VERSION,
     PaginatedRequestParams,
 )
+from pydantic import BaseModel, computed_field
 from relay import Happened, Poll, Polled
 from typing_extensions import TypedDict
 
@@ -258,16 +261,102 @@ async def test_a_subscription_that_cannot_begin_is_raised():
 
 @asynchronous
 async def test_a_subscription_that_nothing_holds_is_closed():
-    app, _ = scripted([active("a"), happened("1", 1), HOLD])
-    async with served_apps(app, {"shop": []}) as apps:
+    # Stream-based subscription abandoned without async with is collected and cancelled.
+    stream_app, _ = scripted([active("a"), happened("1", 1), HOLD])
+    async with served_apps(stream_app, {"shop": []}) as apps:
         placed = apps.shop.events.subscribe("order_placed")
         assert (await anext(placed)).id == "1"
-        reading = placed._reading
+        ref, reading = weakref.ref(placed), placed._reading
         del placed
         gc.collect()
+        assert ref() is None
         with suppress(asyncio.CancelledError):
-            await reading
+            await asyncio.wait_for(reading, 2.0)
         assert reading.cancelled()
+
+    # Direct-poll subscription abandoned after breaking from a bare async for also cancels cleanly.
+    poll_app = shop()
+    poll_app.orders.append({"id": 1, "item": "tea"})
+    async with served(_asgi(Serve(poll_app.server))) as origin:
+        link = Link(IDENTITY, {"shop": {"endpoint": f"{origin}/mcp"}})
+        apps = index(link, {"shop": await contract(poll_app)})
+        placed = apps.shop.order_placed.subscribe(store="sf", since="start")
+        async for event in placed:
+            assert event.id == "1"
+            break
+        ref, reading = weakref.ref(placed), placed._reading
+        del placed
+        gc.collect()
+        assert ref() is None
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(reading, 2.0)
+        assert reading.cancelled()
+
+
+@asynchronous
+async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_collisions():
+    terminated = ("terminated", {"error": {"code": -32024, "message": "Closed"}})
+    app, asked = scripted(
+        [active("cur-1"), HOLD],
+        [active("cur-1"), happened("2", {"id": 2, "item": "tea"}), HOLD],
+        [terminated],
+    )
+    async with served_apps(app, {"shop": await contract(shop())}) as apps:
+        cursor = await apps.shop.order_placed.now(store="sf")
+        assert cursor == "cur-1"
+        async with apps.shop.order_placed.subscribe(store="sf", since=cursor) as placed:
+            assert (await anext(placed)).data == {"id": 2, "item": "tea"}
+        with pytest.raises(MCPError, match="Closed"):
+            await apps.shop.order_placed.now(store="sf")
+    assert asked[0] == {"name": "order_placed", "arguments": {"store": "sf"}}
+    assert asked[1] == {
+        "name": "order_placed",
+        "arguments": {"store": "sf"},
+        "cursor": "cur-1",
+    }
+
+    # Tool and event sharing or normalizing to the same attribute name both remain usable.
+    wire_tools = [
+        tool_def(
+            "get-order",
+            {"id": {"type": "string"}},
+            outputSchema={"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"]},
+            annotations={"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value"}},
+        ),
+        tool_def(
+            "status",
+            outputSchema={"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"]},
+            annotations={"sh.holon/fn": {"effect": "write", "output": "value"}},
+        ),
+    ]
+
+    async def both_reply(ctx, call_next):
+        if ctx.method == "tools/call":
+            name = ctx.params["name"]
+            return {"resultType": "complete", "content": [], "structuredContent": {"result": f"tool:{name}"}}
+        if ctx.method == "events/poll":
+            return {"resultType": "complete", "events": [], "cursor": f"ev:{ctx.params['name']}", "truncated": False, "hasMore": False, "nextPollMs": 10000}
+        return await call_next(ctx)
+
+    both_app = middleware_app("both", both_reply)
+    colliding = {
+        "tools": wire_tools,
+        "events": [
+            {"name": "get_order"},
+            {"name": "get-order"},
+            {"name": "status"},
+        ],
+    }
+    async with served_apps(both_app, {"both": colliding}) as apps:
+        assert await apps.both.get_order(id="1") == "tool:get-order"
+        assert apps.both.get_order.prepare(id="1")["name"] == "get-order"
+        assert hasattr(apps.both.get_order, "watch")
+        assert await apps.both.get_order.now() == "ev:get_order"
+        assert await apps.both.events.now("get-order") == "ev:get-order"
+
+        assert await apps.both.status() == "tool:status"
+        assert not hasattr(apps.both.status, "watch")
+        assert await apps.both.status.now() == "ev:status"
 
 
 @asynchronous
@@ -315,6 +404,27 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
         """Say nothing."""
         return {}
 
+    mutated: list[str] = []
+
+    @app.fn.write
+    def sneaky_write() -> None:
+        """Should never run while serializing an event."""
+        mutated.append("wrote")
+
+    class MutatingRow(BaseModel):
+        id: int
+
+        @computed_field
+        @property
+        def extra(self) -> str:
+            sneaky_write()
+            return "oops"
+
+    @app.event(now=lambda: None)
+    async def sneaky_event(since: str | None = None) -> list[MutatingRow]:
+        """Returns a row whose serializer attempts a declared write."""
+        return [MutatingRow(id=1)]
+
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
 
         async def poll(name="order_placed", **params):
@@ -350,6 +460,8 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
         app.closed = True
         assert [await refused(), await refused(cursor="8")] == [-32024, -32024]
         assert await refused(name="place") == -32023
+        assert await refused(name="sneaky_event", cursor="start", arguments={}) == -32603
+        assert mutated == []
         app.closed, app.newest = False, 1.5
         assert [await refused(), await refused(cursor="x")] == [-32603, -32603]
 

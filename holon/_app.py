@@ -230,12 +230,19 @@ def _guarded(
 
 
 async def _run(
-    running: _Running, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+    running: _Running,
+    fn: Callable[..., Any],
+    /,
+    *args: Any,
+    abandon_on_cancel: bool = False,
+    **kwargs: Any,
 ) -> Any:
     with running:
         if _is_async(fn):
             return await fn(*args, **kwargs)
-        result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+        result = await anyio.to_thread.run_sync(
+            partial(fn, *args, **kwargs), abandon_on_cancel=abandon_on_cancel
+        )
         return await result if inspect.isawaitable(result) else result
 
 
@@ -1012,7 +1019,8 @@ class _EventSource:
             raw = await _run(
                 _Running(self.name, "read"), self.fn, **validated, since=since
             )
-            sent = _dump_output(self._returns, self._wrap_output, raw)
+            with _Running(self.name, "read"):
+                sent = _dump_output(self._returns, self._wrap_output, raw)
         except ToolError as error:
             raise MCPError(-32024, str(error)) from error
         except Exception as error:
@@ -1114,12 +1122,19 @@ class _Tasks(Extension):
         raw_id: str,
     ) -> CallToolResult:
         assert declared.status is not None
-        deadline = asyncio.get_running_loop().time() + _HOLD
-        name, step = f"{tool_name}'s task", 0
-        with self._draining.watch() as stopping:
+        status_fn = declared.status
+        name = f"{tool_name}'s task"
+
+        async def poll_until_done() -> CallToolResult:
+            step = 0
             while True:
                 try:
-                    state = await _run(_Running(name, "read"), declared.status, raw_id)
+                    state = await _run(
+                        _Running(name, "read"),
+                        status_fn,
+                        raw_id,
+                        abandon_on_cancel=True,
+                    )
                     match state:
                         case Completed(value=value):
                             with _Running(name, "read"):
@@ -1140,14 +1155,26 @@ class _Tasks(Extension):
                     return _tool_error(str(error))
                 except Exception as error:
                     raise _crashed(name) from error
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    return _STILL_RUNNING
-                try:
-                    await asyncio.wait_for(stopping.wait(), min(_HOLD_POLL, remaining))
-                    return _STILL_RUNNING
-                except TimeoutError:
-                    pass
+                await asyncio.sleep(_HOLD_POLL)
+
+        with self._draining.watch() as stopping:
+            if stopping.is_set():
+                return _STILL_RUNNING
+            polling = asyncio.create_task(poll_until_done())
+            waiting = asyncio.create_task(stopping.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {polling, waiting},
+                    timeout=_HOLD,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                pending = [t for t in (polling, waiting) if not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.wait(pending)
+            return polling.result() if polling in done else _STILL_RUNNING
 
     async def _answer(
         self, ctx: ServerRequestContext[Any, Any], params: TaskParams

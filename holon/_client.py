@@ -61,7 +61,6 @@ from holon._context import (
     _Effect,
     _refuse,
     _request,
-    _valid_caller,
 )
 from holon._errors import ToolCallError, error_text
 from holon._events import Event, ListedEvent, Subscription
@@ -115,6 +114,7 @@ __all__ = [
 
 Output = TypeVar("Output")
 Output_co = TypeVar("Output_co", covariant=True, default=object)
+_Structured = TypeVar("_Structured", bound=Mapping[str, object])
 Reply = TypeVar("Reply", bound=types.Result)
 Opened = TypeVar("Opened")
 Page = TypeVar("Page", bound=types.PaginatedResult)
@@ -139,27 +139,37 @@ class Binding(TypedDict):
     http_client: NotRequired[Callable[[], httpx2.AsyncClient]]
 
 
-class CompleteResult(Protocol, Generic[Output]):
+class CompleteResult(Protocol[Output_co]):
     """Successful tool result with contract-typed structured content."""
 
-    result_type: Literal["complete"]
-    is_error: Literal[False]
-    structured_content: Output
-    content: list[types.ContentBlock]
-    meta: dict[str, object] | None
+    @property
+    def result_type(self) -> Literal["complete"]: ...
+    @property
+    def is_error(self) -> Literal[False]: ...
+    @property
+    def structured_content(self) -> Output_co: ...
+    @property
+    def content(self) -> list[types.ContentBlock]: ...
+    @property
+    def meta(self) -> dict[str, object] | None: ...
 
 
 class ErrorResult(Protocol):
     """Completed tool result reporting an application error."""
 
-    result_type: Literal["complete"]
-    is_error: Literal[True]
-    structured_content: object
-    content: list[types.ContentBlock]
-    meta: dict[str, object] | None
+    @property
+    def result_type(self) -> Literal["complete"]: ...
+    @property
+    def is_error(self) -> Literal[True]: ...
+    @property
+    def structured_content(self) -> object: ...
+    @property
+    def content(self) -> list[types.ContentBlock]: ...
+    @property
+    def meta(self) -> dict[str, object] | None: ...
 
 
-ToolResult: TypeAlias = CompleteResult[Output] | ErrorResult | types.InputRequiredResult
+ToolResult: TypeAlias = CompleteResult[Output_co] | ErrorResult | types.InputRequiredResult
 
 
 class ToolCall(dict[str, object], Generic[Output_co]):
@@ -200,17 +210,9 @@ class Link:
         return replace(self, _options=replace(self._options, override=override))
 
 
-def _local_app_slug(name: str) -> str:
-    raw = name.rsplit("/", 1)[-1].lower()
-    slug = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")[:49].rstrip("-")
-    return slug if _valid_caller(slug, "local") else "local-app"
-
-
 class _HolonAuth(httpx2.Auth):
-    def __init__(
-        self, override: _Identity | None, token: str | None, app_name: str = ""
-    ) -> None:
-        self._override, self._token, self._app_name = override, token, app_name
+    def __init__(self, override: _Identity | None, token: str | None) -> None:
+        self._override, self._token = override, token
         self._request = None if override is not None else _request.get()
 
     def _context_token(self) -> str | None:
@@ -243,15 +245,7 @@ class _HolonAuth(httpx2.Auth):
             request.headers["X-Holon-Subject"] = self._override[0]
             if self._override[1] is not None:
                 request.headers["X-Holon-Actor"] = self._override[1]
-        elif self._override == "app":
-            if (
-                os.environ.get("HOLON_PLATFORM") != "1"
-                and _holon_context._serving_on_platform == 0
-            ):
-                request.headers["X-Holon-Caller"] = (
-                    f"local/{_local_app_slug(self._app_name)}"
-                )
-        elif context_token := self._context_token():
+        elif self._override is None and (context_token := self._context_token()):
             request.headers["Txn-Token"] = context_token
         yield request
 
@@ -303,9 +297,9 @@ async def _paginate(
     raise RuntimeError(f"{method} pagination exceeded page limit")
 
 
-def _cancelled_result(label: str) -> types.CallToolResult:
+def _error_result(message: str) -> types.CallToolResult:
     return types.CallToolResult(
-        content=[types.TextContent(type="text", text=f"{label} was cancelled.")],
+        content=[types.TextContent(type="text", text=message)],
         is_error=True,
     )
 
@@ -344,14 +338,14 @@ class _Peer:
                     return Failed(error_text(self.name, name, result))
                 self.check(name, result)
                 return Completed(result)
+            case FailedTask(error=error):
+                return Failed(error.message)
             case CancelledTask():
                 return Cancelled()
             case InputRequiredTask(input_requests=asked):
                 raise ToolCallError(
                     self.name, name, types.InputRequiredResult(input_requests=asked)
                 )
-            case FailedTask(error=error):
-                raise MCPError.from_error_data(error)
 
     async def finished(self, name: str, task_id: str) -> types.CallToolResult:
         """Wait for a task to end, and return its result. Cancelling this ends only the wait."""
@@ -367,12 +361,16 @@ class _Peer:
             match self.task_state(name, task):
                 case Completed(value=result):
                     return result
-                case Failed():
-                    assert isinstance(task, CompletedTask)
-                    raise ToolCallError(self.name, name, task.result)
+                case Failed(message=message):
+                    result = (
+                        task.result
+                        if isinstance(task, CompletedTask)
+                        else _error_result(message)
+                    )
+                    raise ToolCallError(self.name, name, result)
                 case Cancelled():
                     raise ToolCallError(
-                        self.name, name, _cancelled_result(f"{self.name}.{name}")
+                        self.name, name, _error_result(f"{self.name}.{name} was cancelled.")
                     )
             waits = _errors.Waits()
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
@@ -554,7 +552,8 @@ class _Peer:
         tool_name: str | None = None,
     ) -> Reply:
         if method == "tasks/cancel":
-            target = tool_name or params.task_id.partition(":")[0]
+            prefix, sep, _ = params.task_id.partition(":")
+            target = prefix if sep else tool_name
             _check_call(
                 (self.effect_of(target) if target else None) or "destructive",
                 f"{self.name}.{method}",
@@ -581,7 +580,18 @@ class _Peer:
             )
 
     async def event_now(self, name: str, arguments: Mapping[str, object]) -> str:
-        return (await self.event_poll(name, arguments, cursor=None)).cursor
+        try:
+            return (await self.event_poll(name, arguments, cursor=None)).cursor
+        except MCPError as error:
+            if error.error.code != types.METHOD_NOT_FOUND:
+                raise
+        label = f"{self.name}.{name}"
+        clean = Written(arguments).alone(label)
+        return await _events.initial_cursor(
+            label,
+            partial(self.events, name, clean),
+            self.link._options.timeout,
+        )
 
     def subscribe_event(
         self,
@@ -675,7 +685,7 @@ class _Peer:
         if through_holon and (holon := os.environ.get("HOLON_APPS_URL")):
             # The token is for the app's own endpoint.
             endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
-        auth = _HolonAuth(options.override, token, self.link.identity.get("name", ""))
+        auth = _HolonAuth(options.override, token)
         return {"endpoint": endpoint, "http_client": partial(http_client, auth=auth)}
 
     @asynccontextmanager
@@ -847,6 +857,20 @@ class _EventTool:
         )
 
 
+class _ToolAndEvent:
+    """Combines a tool descriptor and an event descriptor that share a Python attribute name."""
+
+    def __init__(self, tool: _Tool, event: _EventTool) -> None:
+        self._tool, self._event = tool, event
+        self.now, self.subscribe = event.now, event.subscribe
+
+    async def __call__(self, /, **arguments: Any) -> Any:
+        return await self._tool(**arguments)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tool, name)
+
+
 @dataclass(frozen=True)
 class _Invoke(Generic[Extra]):
     """Calls a tool by the server's own name, or a prepared :class:`ToolCall`, and returns the whole result."""
@@ -858,21 +882,21 @@ class _Invoke(Generic[Extra]):
     @overload
     async def __call__(
         self,
-        call: ToolCall[types.CallToolResult],
+        call: ToolCall[_Structured],
         /,
         *,
         input_responses: types.InputResponses | None = None,
         request_state: str | None = None,
-    ) -> ToolResult[object] | Extra: ...
+    ) -> ToolResult[_Structured] | Extra: ...
     @overload
     async def __call__(
         self,
-        call: ToolCall[Output],
+        call: ToolCall[Any],
         /,
         *,
         input_responses: types.InputResponses | None = None,
         request_state: str | None = None,
-    ) -> ToolResult[Output] | Extra: ...
+    ) -> ToolResult[dict[str, Any] | None] | Extra: ...
     @overload
     async def __call__(
         self,
@@ -1013,17 +1037,23 @@ class App:
             else ((str(item["name"]), item) for item in (events or ()))
         )
         for key, spec in event_pairs:
-            if (attr := _event_attr(key)) not in RESERVED:
-                payload = spec.get("payloadSchema")
-                setattr(
-                    self,
-                    attr,
-                    _EventTool(
-                        peer,
-                        str(spec.get("name") or key),
-                        payload if isinstance(payload, Mapping) else None,
-                    ),
-                )
+            if (attr := _event_attr(key)) in RESERVED:
+                continue
+            wire_name = str(spec.get("name") or key)
+            payload = spec.get("payloadSchema")
+            event_tool = _EventTool(
+                peer,
+                wire_name,
+                payload if isinstance(payload, Mapping) else None,
+            )
+            existing = self.__dict__.get(attr)
+            if isinstance(existing, _Tool):
+                setattr(self, attr, _ToolAndEvent(existing, event_tool))
+            elif isinstance(existing, _ToolAndEvent):
+                if existing._event._name != attr:
+                    setattr(self, attr, _ToolAndEvent(existing._tool, event_tool))
+            elif not (isinstance(existing, _EventTool) and existing._name == attr):
+                setattr(self, attr, event_tool)
         self._name, self._generated, self._peer = name, tools, peer
         self.tools = _Tools(peer)
         self.tasks = _Tasks(peer)

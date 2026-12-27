@@ -47,7 +47,6 @@ _QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
 _NOSNIFF = {"x-content-type-options": "nosniff"}
 _MARKDOWN_TYPE = "text/markdown"
 _INDEX_MD = "index.md"
-_LOCAL_ISSUER = "https://holon.local"
 _DRAIN = 50
 """Seconds that calls in flight get to finish once the server is told to stop. Holon kills it after 60, and
 waits 5 of them before it says so."""
@@ -176,7 +175,9 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
             await _page(app.frontend, scope)(scope, receive, send)
             return
         try:
-            token, admitted, expires_at = _admit(headers, platform=platform)
+            token, admitted, expires_at = (
+                _admit(headers) if platform else ("", None, None)
+            )
         except ValueError:
             await _MALFORMED(scope, receive, send)
             return
@@ -240,7 +241,7 @@ def _single(headers: list[tuple[bytes, bytes]], key: bytes) -> str | None:
 
 
 def _admit(
-    headers: list[tuple[bytes, bytes]], *, platform: bool
+    headers: list[tuple[bytes, bytes]],
 ) -> tuple[str, AccessToken | None, float | None]:
     """The request's Transaction Token, who it comes from, and when the token expires.
 
@@ -255,25 +256,19 @@ def _admit(
             raise ValueError("malformed caller")
         client_id = raw_caller
         extra["caller"] = {"app": app, "session": session}
-    if platform:
-        if raw_token := _single(headers, b"txn-token"):
-            token = raw_token
-            _, body, _ = token.split(".")
-            claims = _Claims.model_validate_json(base64.urlsafe_b64decode(body + "=="))
-            exp = claims.exp
-            if (person := claims.sub_id) is not None:
-                client_id, subject = claims.client_id or "", person.sub
-                scopes = (claims.scope or "").split()
-                extra |= {"iss": person.iss, "sub": person.sub}
-                if (profile := claims.tctx.get("claims")) is not None:
-                    extra["claims"] = profile
-                if claims.act is not None:
-                    extra["act"] = claims.act
-    elif raw_subject := (_single(headers, b"x-holon-subject") or "").strip():
-        client_id, subject = client_id or "local", raw_subject
-        extra |= {"iss": _LOCAL_ISSUER, "sub": raw_subject}
-        if raw_actor := (_single(headers, b"x-holon-actor") or "").strip():
-            extra["act"] = {"sub": raw_actor}
+    if raw_token := _single(headers, b"txn-token"):
+        token = raw_token
+        _, body, _ = token.split(".")
+        claims = _Claims.model_validate_json(base64.urlsafe_b64decode(body + "=="))
+        exp = claims.exp
+        if (person := claims.sub_id) is not None:
+            client_id, subject = claims.client_id or "", person.sub
+            scopes = (claims.scope or "").split()
+            extra |= {"iss": person.iss, "sub": person.sub}
+            if (profile := claims.tctx.get("claims")) is not None:
+                extra["claims"] = profile
+            if claims.act is not None:
+                extra["act"] = claims.act
     if not extra:
         return token, None, exp
     admitted = AccessToken(

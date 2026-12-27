@@ -134,6 +134,126 @@ Polling = Callable[[str | None], Awaitable[PolledEvents]]
 _Next = tuple[str | None, Event[Any] | None]
 
 
+async def initial_cursor(name: str, opening: Opening, timeout: float | None) -> str:
+    """Read the initial cursor from ``events/stream``'s ``active`` notification."""
+    try:
+        async with asyncio.timeout(timeout), opening(None) as frames:
+            async for frame in frames:
+                params = frame.params or {}
+                match frame.method.removeprefix("notifications/events/"):
+                    case "active":
+                        return _Active.model_validate(params).cursor or "start"
+                    case "terminated":
+                        raise MCPError.from_error_data(
+                            _Problem.model_validate(params).error
+                        )
+    except TimeoutError:
+        raise RequestTimeoutError(
+            REQUEST_TIMEOUT, f"The cursor request for {name} timed out."
+        ) from None
+    raise RuntimeError(f"{name}: event stream closed before becoming active.")
+
+
+async def _drive(
+    name: str,
+    opening: Opening,
+    polling: Polling,
+    open_notices: Callable[[], Notices],
+    cursor: str | None,
+    send: MemoryObjectSendStream[_Next],
+) -> Exception | None:
+    """Standalone reader coroutine holding no reference to ``Subscription``."""
+    active = False
+
+    async def hand_over(at: str | None, event: Event[Any] | None) -> None:
+        nonlocal cursor
+        cursor = at or cursor
+        await send.send((cursor, event))
+
+    async def relay(frames: Frames) -> MCPError | None:
+        nonlocal active
+        longest = 3 * _HEARTBEAT
+        while True:
+            async with asyncio.timeout(longest):
+                frame = await anext(frames, None)
+            if frame is None:
+                return None
+            params = frame.params or {}
+            match frame.method.removeprefix("notifications/events/"):
+                case "active":
+                    seen_active = _Active.model_validate(params)
+                    longest = 3 * (
+                        (seen_active.heartbeat_ms or 0) / 1000 or _HEARTBEAT
+                    )
+                    active = True
+                    if seen_active.truncated:
+                        _logger.warning(
+                            "%s: events after the cursor are gone, so some were missed.",
+                            name,
+                        )
+                    await hand_over(seen_active.cursor, None)
+                case "event":
+                    event = _to_event(_Occurrence.model_validate(params))
+                    await hand_over(event.cursor, event)
+                case "heartbeat":
+                    await hand_over(_Active.model_validate(params).cursor, None)
+                case "error":
+                    problem = _Problem.model_validate(params).error
+                    _logger.warning(
+                        "%s: the server could not read events: %s",
+                        name,
+                        problem.message,
+                    )
+                case "terminated":
+                    return MCPError.from_error_data(
+                        _Problem.model_validate(params).error
+                    )
+
+    async def poll_direct() -> Exception | None:
+        woken = asyncio.Event()
+        listening = asyncio.create_task(_listen(open_notices, woken))
+        waits = Waits()
+        try:
+            await _wait(woken, 1.0)
+            while True:
+                woken.clear()
+                try:
+                    polled = await polling(cursor)
+                except Exception as error:  # noqa: BLE001
+                    if not passing(error):
+                        return error
+                    await waits.next()
+                    continue
+                waits.count = 0
+                for seen in polled.events:
+                    event = _to_event(seen)
+                    await hand_over(event.cursor, event)
+                await hand_over(polled.cursor, None)
+                if not polled.has_more:
+                    await _wait(woken, (polled.next_poll_ms or 10_000) / 1000)
+        finally:
+            listening.cancel()
+            await asyncio.wait([listening])
+
+    waits = Waits()
+    async with send:
+        while True:
+            started, active = asyncio.get_running_loop().time(), False
+            try:
+                async with opening(cursor) as frames:
+                    if (ended := await relay(frames)) is not None:
+                        return ended
+            except Exception as error:  # noqa: BLE001
+                if (
+                    isinstance(error, MCPError)
+                    and error.error.code == METHOD_NOT_FOUND
+                ):
+                    return await poll_direct()
+                if not passing(error):
+                    return error
+            await waits.next(since=started if active else None)
+
+
 class Subscription(Generic[Row]):
     """The events of another app from one place on.
 
@@ -170,105 +290,22 @@ class Subscription(Generic[Row]):
         if self._ahead is not None:
             return self._ahead
         send, receive = anyio.create_memory_object_stream[_Next](_AHEAD)
-        reading = asyncio.create_task(self._run(send))
+        reading = asyncio.create_task(
+            _drive(
+                self._name,
+                self._opening,
+                self._polling,
+                self._open_notices,
+                self._cursor,
+                send,
+            )
+        )
         self._ahead, self._reading = receive, reading
         self._forgotten = weakref.finalize(
             self, _let_go, asyncio.get_running_loop(), reading, receive
         )
         self._forgotten.atexit = False
         return receive
-
-    async def _run(self, send: MemoryObjectSendStream[_Next]) -> Exception | None:
-        cursor = self._cursor
-        active = False
-
-        async def hand_over(at: str | None, event: Event[Any] | None) -> None:
-            nonlocal cursor
-            cursor = at or cursor
-            await send.send((cursor, event))
-
-        async def relay(frames: Frames) -> MCPError | None:
-            nonlocal active
-            longest = 3 * _HEARTBEAT
-            while True:
-                async with asyncio.timeout(longest):
-                    frame = await anext(frames, None)
-                if frame is None:
-                    return None
-                params = frame.params or {}
-                match frame.method.removeprefix("notifications/events/"):
-                    case "active":
-                        seen_active = _Active.model_validate(params)
-                        longest = 3 * (
-                            (seen_active.heartbeat_ms or 0) / 1000 or _HEARTBEAT
-                        )
-                        active = True
-                        if seen_active.truncated:
-                            _logger.warning(
-                                "%s: events after the cursor are gone, so some were missed.",
-                                self._name,
-                            )
-                        await hand_over(seen_active.cursor, None)
-                    case "event":
-                        event = _to_event(_Occurrence.model_validate(params))
-                        await hand_over(event.cursor, event)
-                    case "heartbeat":
-                        await hand_over(_Active.model_validate(params).cursor, None)
-                    case "error":
-                        problem = _Problem.model_validate(params).error
-                        _logger.warning(
-                            "%s: the server could not read events: %s",
-                            self._name,
-                            problem.message,
-                        )
-                    case "terminated":
-                        return MCPError.from_error_data(
-                            _Problem.model_validate(params).error
-                        )
-
-        async def poll_direct() -> Exception | None:
-            woken = asyncio.Event()
-            listening = asyncio.create_task(_listen(self._open_notices, woken))
-            waits = Waits()
-            try:
-                await _wait(woken, 1.0)
-                while True:
-                    woken.clear()
-                    try:
-                        polled = await self._polling(cursor)
-                    except Exception as error:  # noqa: BLE001
-                        if not passing(error):
-                            return error
-                        await waits.next()
-                        continue
-                    waits.count = 0
-                    for seen in polled.events:
-                        event = _to_event(seen)
-                        await hand_over(event.cursor, event)
-                    await hand_over(polled.cursor, None)
-                    if not polled.has_more:
-                        await _wait(woken, (polled.next_poll_ms or 10_000) / 1000)
-            finally:
-                listening.cancel()
-                await asyncio.wait([listening])
-
-        waits = Waits()
-        async with send:
-            while True:
-                started, active = asyncio.get_running_loop().time(), False
-                try:
-                    async with self._opening(cursor) as frames:
-                        if (ended := await relay(frames)) is not None:
-                            return ended
-                except Exception as error:  # noqa: BLE001
-                    if (
-                        isinstance(error, MCPError)
-                        and error.error.code == METHOD_NOT_FOUND
-                    ):
-                        return await poll_direct()
-                    if not passing(error):
-                        return error
-                await waits.next(since=started if active else None)
 
     async def _ended(self) -> Exception | None:
         assert self._reading is not None and self._ahead is not None

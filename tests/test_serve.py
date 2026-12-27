@@ -37,7 +37,7 @@ from holon import Caller, Principal, RequestContext, context, get_context
 from holon._client import App as Dependency
 from holon._client import Link
 from holon.serve import App, _asgi, load
-from holon.testing import connect
+from holon.testing import connect, waypoint
 
 ANN = {"format": "iss_sub", "iss": "https://id.example", "sub": "ann"}
 PERSON = {"sub_id": ANN, "client_id": "web"}
@@ -143,32 +143,28 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
 
 
 @asynchronous
-async def test_outside_holon_local_dev_honors_act_as_and_as_app_headers_and_ignores_txn_token(
+async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoint_translates_in_tests(
     monkeypatch,
 ):
     monkeypatch.delenv("HOLON_PLATFORM", raising=False)
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
-        # Unverified txn-token is ignored outside platform, while x-holon-caller is honored.
-        await call(origin + "/mcp", "inspect", {TOKEN: txn_token(**PERSON)})
-        admitted, token, _, _ = seen.pop()
-        assert admitted == RequestContext(None, None)
-        assert token is None
+        for headers in (
+            {TOKEN: txn_token(**PERSON)},
+            {
+                "x-holon-subject": "ada",
+                "x-holon-actor": "shop",
+                CALLER: REPORTER,
+                "authorization": "Bearer forged",
+            },
+        ):
+            await call(origin + "/mcp", "inspect", headers)
+            admitted, token, names, _ = seen.pop()
+            assert admitted == RequestContext(None, None)
+            assert token is None
+            assert not {n for n in names if n.startswith("x-holon-")}
+            assert not {"authorization", TOKEN} & {*names}
 
-        # Direct x-holon-subject / x-holon-actor / x-holon-caller headers work locally.
-        await call(
-            origin + "/mcp",
-            "inspect",
-            {"x-holon-subject": "ada", "x-holon-actor": "shop", CALLER: REPORTER},
-        )
-        admitted, _, names, _ = seen.pop()
-        assert admitted == RequestContext(
-            Principal("https://holon.local", "ada", REPORTER, [], {}, {"sub": "shop"}),
-            Caller("reporter", "session"),
-        )
-        assert not {n for n in names if n.startswith("x-holon-")}
-
-    # Multi-app local dev: apps.act_as(customer) and apps.as_app() populate context().owner.
     reports = HolonApp("com.example/reports", version="1", description="Reports")
 
     @reports.fn.read
@@ -176,14 +172,37 @@ async def test_outside_holon_local_dev_honors_act_as_and_as_app_headers_and_igno
         """Return caller owner."""
         return context().owner
 
+    # Standalone server never trusts unverified headers for context().owner.
     async with served(_asgi(App(reports.server))) as origin:
-        monkeypatch.setenv("REPORTS_MCP_URL", f"{origin}/mcp")
+        forged = {"x-holon-subject": "ada", CALLER: REPORTER}
+        refused = await call(origin + "/mcp", "whoami", forged)
+        assert refused.is_error and "Sign in first." in refused.content[0].text
+
+    # Simulated waypoint in holon.testing translates act_as/caller and carries inherited identity.
+    shop = HolonApp("com.example/shop", version="1", description="Shop")
+
+    @shop.fn.read
+    async def forward() -> str:
+        """Forward the admitted caller to reports."""
+        return await apps.reports.whoami()
+
+    shop_caller = Caller("shop", "production")
+    async with (
+        served(waypoint(reports, caller=shop_caller)) as reports_origin,
+        served(waypoint(shop, caller=Caller("gateway", "production"))) as shop_origin,
+    ):
+        monkeypatch.setenv("REPORTS_MCP_URL", f"{reports_origin}/mcp")
+        monkeypatch.setenv("SHOP_MCP_URL", f"{shop_origin}/mcp")
         apps = index(
             Link({"name": "com.example/shop", "version": "1"}),
-            {"reports": await contract(reports)},
+            {
+                "reports": await contract(reports),
+                "shop": await contract(shop),
+            },
         )
-        assert await apps.act_as("ada").reports.whoami() == "user:https://holon.local:ada"
-        assert await apps.as_app().reports.whoami() == Caller("shop", "local").identifier
+        assert await apps.act_as("ada").reports.whoami() == "user:https://issuer.test:ada"
+        assert await apps.as_app().reports.whoami() == shop_caller.identifier
+        assert await apps.act_as("ada").shop.forward() == "user:https://issuer.test:ada"
 
 
 @asynchronous

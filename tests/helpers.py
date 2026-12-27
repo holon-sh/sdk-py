@@ -25,7 +25,7 @@ from mcp.types import (
 )
 from relay import Relay
 
-from holon.client import Link
+from holon._client import Link
 from holon.serve import App, _asgi
 
 ENDPOINT = "http://127.0.0.1:8000/mcp"

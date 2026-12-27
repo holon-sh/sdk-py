@@ -26,12 +26,11 @@ from mcp.types import (
 from pydantic import BaseModel, Discriminator, Field, RootModel, Tag
 from pydantic.dataclasses import dataclass
 
-from holon.app import App, ToolError, ask
-from holon.client import prepare
-from holon.files import Accept, File, MaxSize, downloads
+from holon._files import extract_files
+from holon.app import Accept, App, File, MaxSize, ToolCallError, ToolError, ask
 from holon.serve import App as Served
 from holon.serve import _asgi
-from holon.testing import ToolCallError, accept, connect
+from holon.testing import accept, connect
 
 EXTENSION = "io.modelcontextprotocol/files"
 Csv = Annotated[File, Accept("text/csv", ".csv"), MaxSize(16)]
@@ -129,7 +128,7 @@ async def test_a_file_is_saved_whole_or_not_at_all(tmp_path):
 async def test_a_file_is_refused_before_its_caller_is_asked_anything():
     app = shop()
 
-    @app.fn(confirm=lambda ctx, table, more: ask(f"Import {table.name}?"))
+    @app.fn.write(confirm=lambda table, more: ask(f"Import {table.name}?"))
     async def load(
         table: Csv,
         more: Annotated[dict[str, Csv], Field(max_length=2)] | dict[str, Note],
@@ -187,12 +186,12 @@ async def test_a_question_can_name_a_file_and_only_the_function_can_read_it():
         def __post_init__(self, table: File) -> None:
             self.first, self.whole = table, self
 
-    async def peek(ctx, cover, batch, last):
+    async def peek(cover, batch, last):
         seen.append(batch.first.name)
         return ask(f"Import {await batch.first.read()}?")
 
-    @app.fn(
-        confirm=lambda ctx, cover, batch, last=LAST: ask(
+    @app.fn.write(
+        confirm=lambda cover, batch, last=LAST: ask(
             f"Merge {batch.first.name}, {batch.first.size} bytes?"
         )
     )
@@ -200,7 +199,7 @@ async def test_a_question_can_name_a_file_and_only_the_function_can_read_it():
         """Merge tables."""
         return b"".join([await p.read() for p in (cover, batch.first, last)]).decode()
 
-    @app.fn(confirm=peek)
+    @app.fn.write(confirm=peek)
     async def pry(cover: Csv, batch: Batch, last: Csv = LAST) -> None:
         """Merge tables."""
 
@@ -242,7 +241,7 @@ async def test_a_returned_file_is_embedded_whatever_its_size():
 async def test_a_read_function_changes_nothing_while_its_file_is_read():
     app, removed = shop(), []
 
-    @app.fn
+    @app.fn.write
     def remove() -> None:
         """Remove an order."""
         removed.append("order")
@@ -290,7 +289,7 @@ async def test_a_received_file_has_no_folder_in_its_name():
             uri = f"file:///{quote(sent, safe='')}"
             blob = BlobResourceContents(uri=uri, blob="")
             embedded = EmbeddedResource(type="resource", resource=blob)
-            assert downloads(CallToolResult(content=[embedded]))[0].name == name
+            assert extract_files(CallToolResult(content=[embedded]))[0].name == name
 
 
 @asynchronous
@@ -305,7 +304,7 @@ async def test_the_files_of_another_server_are_read_as_it_wrote_them():
         TextResourceContents(uri="note://hello", text=""),
     ]
     parts = [EmbeddedResource(type="resource", resource=each) for each in held]
-    found = downloads(CallToolResult(content=parts))
+    found = extract_files(CallToolResult(content=parts))
     assert [(each.name, each.mime_type, await each.read()) for each in found] == [
         ("q3 a.csv", "text/csv", b"a,b"),
         ("hello.md", "text/markdown", "é".encode()),
@@ -313,7 +312,7 @@ async def test_the_files_of_another_server_are_read_as_it_wrote_them():
     ]
     bad = BlobResourceContents(uri="file:///q3.csv", blob="YSxi!")
     with pytest.raises(ValueError, match="base64"):
-        downloads(
+        extract_files(
             CallToolResult(content=[EmbeddedResource(type="resource", resource=bad)])
         )
 
@@ -498,7 +497,7 @@ def taking(hint):
 )
 def test_a_function_that_cannot_carry_its_files_is_refused(function, message):
     with pytest.raises(TypeError, match=message):
-        shop().fn(function)
+        shop().fn.write(function)
 
 
 def peer(received, *, settings=None, approved=True):
@@ -566,7 +565,7 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
             ((each for each in [text]), [note]),
             (memo, {"scans": [note]}),
             (
-                prepare(save, table=memo),
+                save.prepare(table=memo),
                 {"app": "reports", "name": "save"}
                 | {"arguments": {"table": {"scans": [note]}}},
             ),
@@ -574,7 +573,7 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
         ]:
             await save(table=given)
             assert received.pop() == {"table": expected}
-        await apps.reports.tasks.start(prepare(save, table=text))
+        await apps.reports.tasks.start(save.prepare(table=text))
         assert received.pop() == {"table": note}
 
 

@@ -1,6 +1,7 @@
-"""The change notice of an app, and ``watch``, which reads again after it."""
+"""The change notice of an app, and ``.watch(...)``, which reads again after it."""
 
 import asyncio
+import gc
 import random
 import time
 from contextlib import asynccontextmanager
@@ -27,9 +28,7 @@ from mcp.types import LATEST_PROTOCOL_VERSION
 from typing_extensions import TypedDict
 
 import holon._watch
-from holon.app import App
-from holon.client import ToolCallError, watch
-from holon.files import File, MaxSize
+from holon.app import App, File, MaxSize, ToolCallError
 from holon.serve import App as Served
 from holon.serve import _asgi
 
@@ -77,35 +76,44 @@ async def test_a_watch_gives_the_answer_at_once_and_after_each_change_until_it_i
     monkeypatch.setattr(random, "uniform", lambda *_: 0)
     app = shop()
     async with behind_holon(monkeypatch, shop=app) as (apps, holon):
-        watching = watch(apps.shop.orders, store="sf")
-        assert await anext(watching) == {"result": []}
-        await apps.shop.place(id=1)
-        # The second read crashes, so it is tried again.
-        assert await anext(watching) == {"result": [{"id": 1}]}
-        with pytest.raises(MCPError):
-            await apps.shop.fail()
-        assert await anext(watching) == {"result": [{"id": 1}, {"id": -1}]}
-        app.placed.append(2)
-        await app.changed()
-        assert (await anext(watching))["result"][-1] == {"id": 2}
+        async with apps.shop.orders.watch(store="sf") as watching:
+            assert await anext(watching) == []
+            await apps.shop.place(id=1)
+            # The second read crashes, so it is tried again.
+            assert await anext(watching) == [{"id": 1}]
+            with pytest.raises(MCPError):
+                await apps.shop.fail()
+            assert await anext(watching) == [{"id": 1}, {"id": -1}]
+            app.placed.append(2)
+            await app.changed()
+            assert (await anext(watching))[-1] == {"id": 2}
 
-        # A change that leaves the answer as it was is read, and not given.
-        reads = len(app.reads)
-        following = asyncio.create_task(anext(watching))
-        await app.changed()
-        while len(app.reads) == reads:
-            await asyncio.sleep(0.01)
-        await asyncio.sleep(0.05)
-        assert not following.done()
+            # A change that leaves the answer as it was is read, and not given.
+            reads = len(app.reads)
+            following = asyncio.create_task(anext(watching))
+            await app.changed()
+            while len(app.reads) == reads:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            assert not following.done()
 
-        app.closed = True
-        await app.changed()
-        with pytest.raises(ToolCallError, match="The store is closed"):
-            await following
-        with pytest.raises(StopAsyncIteration):
-            await anext(watching)
-        with pytest.raises(TypeError, match=r"not declared with app\.fn\.read"):
-            watch(apps.shop.place, id=1)
+            app.closed = True
+            await app.changed()
+            with pytest.raises(ToolCallError, match="The store is closed"):
+                await following
+            with pytest.raises(StopAsyncIteration):
+                await anext(watching)
+
+        # Plain async for ...: break without async with closes cleanly.
+        app.closed = False
+        seen = []
+        async for current in apps.shop.orders.watch(store="sf"):
+            seen.append(current)
+            break
+        gc.collect()
+        await asyncio.sleep(0.02)
+        assert len(seen) == 1
+        assert not hasattr(apps.shop.place, "watch")
     # A watch goes to the app itself.
     assert holon.seen == []
 
@@ -139,15 +147,14 @@ async def test_a_watch_sends_the_same_arguments_each_time(monkeypatch):
         names = {"use": "u", "function": "f", "cls": "c"}
         for source in (once(), Once()):
             file = File(source, size=3)
-            watching = watch(apps.names.matching, file=file, **names)
-            await anext(watching)
-            await app.changed()
-            await anext(watching)
-            await watching.aclose()
+            async with apps.names.matching.watch(file=file, **names) as watching:
+                await anext(watching)
+                await app.changed()
+                await anext(watching)
         # A file over the app's limit is refused before it is opened.
         source = Once()
         with pytest.raises(ToolError, match="over 9 bytes"):
-            await anext(watch(apps.names.matching, file=File(source, size=10), **names))
+            await anext(apps.names.matching.watch(file=File(source, size=10), **names))
         assert not source.opened
     assert app.read == [(b"abc", "u", "f", "c")] * 4
 
@@ -179,10 +186,11 @@ async def test_a_watch_reads_again_when_its_stream_is_lost_and_works_without_one
         listens.clear()
         server.middleware.insert(0, answer)
         app = server.streamable_http_app(stateless_http=True)
-        async with served_apps(app, {"shop": [read]}) as apps:
-            watching = watch(apps.shop.clock)
+        async with (
+            served_apps(app, {"shop": [read]}) as apps,
+            apps.shop.clock.watch() as watching,
+        ):
             seen = [(await anext(watching))["at"] for _ in range(4)]
-            await watching.aclose()
         assert seen == sorted(set(seen))
         assert len(listens) >= least
     assert len(listens) == 1

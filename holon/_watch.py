@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, suppress
-from typing import TypeVar
+from typing import Generic, Self, TypeVar
 
 from mcp.types import CallToolResult
 
@@ -45,10 +45,10 @@ async def _wait(woken: asyncio.Event, longest: float) -> None:
             await woken.wait()
 
 
-async def watching(
+async def _watching(
     read: Callable[[], Awaitable[CallToolResult]],
     open_notices: Callable[[], Notices],
-    decode: Callable[[CallToolResult], Awaitable[Output]],
+    decode: Callable[[CallToolResult], Output],
 ) -> AsyncGenerator[Output, None]:
     """Yield what ``read`` returns, each time it differs from the last."""
     woken = asyncio.Event()
@@ -71,8 +71,38 @@ async def watching(
             answer = (result.content, result.structured_content)
             if answer != last:
                 last = answer
-                yield await decode(result)
+                yield decode(result)
             await _wait(woken, _LONGEST)
     finally:
         listening.cancel()
         await asyncio.wait([listening])
+
+
+class WatchStream(Generic[Output]):
+    """Yields what another app's read returns, at once and again each time the answer changes.
+
+    Iterate directly with ``async for`` or wrap in ``async with`` to close immediately on exit.
+    """
+
+    def __init__(
+        self,
+        read: Callable[[], Awaitable[CallToolResult]],
+        open_notices: Callable[[], Notices],
+        decode: Callable[[CallToolResult], Output],
+    ) -> None:
+        self._gen = _watching(read, open_notices, decode)
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> Output:
+        return await self._gen.__anext__()
+
+    async def aclose(self) -> None:
+        await self._gen.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()

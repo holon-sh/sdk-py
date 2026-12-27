@@ -57,10 +57,10 @@ from holon.apps import apps
 await apps.huggingface.hub_repo_search(query="llama")
 
 await apps.huggingface.hub_repo_search(limit="3")
-# error: Argument "limit" to "hub_repo_search" of "Huggingface" has incompatible type "str"; expected "float"  [arg-type]
+# error: Argument "limit" has incompatible type "str"; expected "float"  [arg-type]
 
 await apps.huggingface.hub_repo_details()
-# error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
+# error: Missing named argument "repo_ids"  [call-arg]
 
 await apps.huggingface.hub_search(query="llama")
 # error: "huggingface" has no attribute "hub_search"  [attr-defined]
@@ -68,7 +68,7 @@ await apps.huggingface.hub_search(query="llama")
 
 ### Calling a tool by name
 
-Beside a method per tool, the client of another app has `tools` and `tasks`:
+Beside a descriptor per tool, the client of another app has `tools`, `tasks`, and `events`:
 
 ```python
 # The whole result, also of a tool that failed:
@@ -88,27 +88,22 @@ await apps.using(meta={"example.com/person": "theo"}).slack.search(query="q")
 await apps.using(elicit=ask).slack.post_message(channel=channel, text=text)
 ```
 
-`prepare` returns a call as data, for another app to run with `tools.call`, or with `tasks.start` if the function has `task`:
+`.prepare(...)` returns a call as data, for another app to run with `tools.call` or `tasks.start`:
 
 ```python
-from holon.client import prepare
-
-call = prepare(apps.slack.post_message, channel=channel, text=text)
+call = apps.slack.post_message.prepare(channel=channel, text=text)
 ```
 
 ### Starting long work
 
-A call lasts as long as its caller waits. For work that should go on without the caller, write a function that starts the work and returns an id for it, and put `task` above `app.fn`, which says how to look it up:
+A call lasts as long as its caller waits. For work that should go on without the caller, declare `@app.task.read` or `@app.task.write` with a `status` callback (and optional `cancel`):
 
 ```python
 # reports/server.py
 from typing_extensions import TypedDict
 
-# reports' own table of exports, and the worker that does them
 from exports import add_export, find_export, stop_export
-from holon.app import App
-from holon.context import Context
-from holon.tasks import Completed, Failed, Working, task
+from holon.app import App, Cancelled, Completed, Failed, TaskState, Working, context
 
 app = App()
 
@@ -117,38 +112,35 @@ class Export(TypedDict):
     url: str
 
 
-async def export_state(
-    ctx: Context, id: str
-) -> Working | Completed[Export] | Failed | None:
-    row = await find_export(id, ctx.principal)
+async def export_status(task_id: str) -> TaskState[Export] | None:
+    row = await find_export(task_id, context().owner)
     if row is None:
-        return None  # this caller has no such export
+        return None
+    if row.cancelled:
+        return Cancelled()
     if row.error:
         return Failed(row.error)
     return Completed({"url": row.url}) if row.url else Working(f"{row.done} orders")
 
 
-async def cancel_export(ctx: Context, id: str) -> None:
-    await stop_export(id, ctx.principal)
+async def cancel_export(task_id: str) -> None:
+    await stop_export(task_id)
 
 
-@task(get=export_state, cancel=cancel_export)  # cancel is optional
-@app.fn.write(destructive=False)
-async def export_orders(ctx: Context, store: str) -> str:
+@app.task.write(status=export_status, cancel=cancel_export, destructive=False)
+async def export_orders(store: str) -> str:
     """Export a store's orders to a file."""
-    # Adds a row for the worker, and returns its random id.
-    return await add_export(store, ctx.principal)
+    return await add_export(store, context().owner)
 ```
 
-The task is the app's own: neither Holon nor this package keeps, retries or ends it. So the app decides who may ask about it, what a deploy does to the work, and when to forget it. MCP requires an id that nobody can guess, such as `str(uuid4())`. The request is over while the work goes on, so the work calls other apps with [`act_as(...)` or `as_app()`](#acting-on-behalf-of-a-user-or-the-app), and `await app.changed()` tells [watchers](#watching-a-read) that it has ended.
+The task is the app's own: neither Holon nor this package keeps, retries or ends it. So the app decides who may ask about it (via `context().owner`), what a deploy does to the work, and when to forget it. MCP requires an id that nobody can guess, such as `str(uuid4())`.
 
-Callers see a function that returns an `Export`. `await apps.reports.export_orders(store=store)` waits for it. They can also `start` it and come back with the task's id, as the app `admin` does here:
+Callers see a function that returns an `Export`. `await apps.reports.export_orders(store=store)` waits for it. They can also `.start(...)` it and come back with the task's id:
 
 ```python
 # admin/server.py
-from holon.app import App
-from holon.apps import apps  # typed clients of the apps that admin requires
-from holon.tasks import Completed, Task, start
+from holon.app import App, Completed
+from holon.apps import apps
 
 app = App()
 
@@ -156,50 +148,49 @@ app = App()
 @app.fn.write(destructive=False)
 async def start_export(store: str) -> str:
     """Start an export, and return at once the id to collect it with."""
-    run = await start(apps.reports.export_orders, store=store)
+    run = await apps.reports.export_orders.start(store=store)
     return run.id
 
 
 @app.fn.read
 async def get_export(export_id: str) -> str | None:
     """The file of an export, or null while it still runs."""
-    run = Task(apps.reports.export_orders, export_id)  # the id from start_export
-    state = await run.status()  # asks once; `await run.result()` waits for the end
+    run = apps.reports.export_orders.task(export_id)
+    state = await run.status()
     return state.value["url"] if isinstance(state, Completed) else None
 
 
-@app.fn.write
+@app.fn.write(destructive=False)
 async def stop_export(export_id: str) -> None:
     """Stop an export."""
-    await Task(apps.reports.export_orders, export_id).cancel()
+    await apps.reports.export_orders.task(export_id).cancel()
 ```
 
-A call, `result` and `status` raise `ToolCallError` for a task that failed, as for a function that refused, and `TaskCancelled` of `holon.tasks` for one that was cancelled. An MCP client that does not support tasks cannot call such a function.
+`status()` returns `TaskState[Export]` (`Working`, `Completed`, `Failed`, or `Cancelled`). A plain call or `result()` raises `ToolCallError` when the task fails or is cancelled. Callers without the MCP tasks extension hold up to 45 seconds (and release cleanly on server shutdown).
 
 ### Watching a read
 
-Every `app.fn.read` without `task` can be watched. `watch` gives its answer at once, and again each time the answer changes. Here `orders` is a read of the app `shop` that returns a list, which arrives under `"result"` as in a plain call:
+Every `@app.fn.read` can be watched with `.watch(...)`, yielding the unwrapped result immediately and again whenever it changes:
 
 ```python
 from holon.apps import apps
-from holon.client import watch
 
-async for orders in watch(apps.shop.orders, store="sf"):
-    print(orders["result"])
+async for orders in apps.shop.orders.watch(store="sf"):
+    print(orders)
 ```
 
-It reads again when a function that writes has run in that app, and at least once a minute. For a change that no function of the app made, such as a payment provider's webhook, the app calls `await app.changed()`.
+It reads again when a write has run in that app, after `await app.changed()`, and at least once a minute.
 
 ### Subscribing to events
 
-A read with `now` is an event source. It returns the rows after `since`, oldest first, and `now` returns the `id` of the newest one, where a new subscriber starts:
+Declare an event source with `@app.event(now=...)`. Events appear only on `events/list` and `events/poll`, never in `tools/list`:
 
 ```python
 # shop/server.py
 from typing_extensions import TypedDict
 
-from db import newest_order_id, orders_after  # shop's own database
-from holon.app import App, Cursor
+from db import newest_order_id, orders_after
+from holon.app import App
 
 app = App()
 
@@ -209,36 +200,33 @@ class Order(TypedDict):
     item: str
 
 
-@app.fn.read(now=lambda store: newest_order_id(store))
-async def order_placed(store: str, since: Cursor | None = None) -> list[Order]:
+@app.event(now=newest_order_id)
+async def order_placed(store: str, since: str | None = None) -> list[Order]:
     """Orders placed in a store, oldest first."""
-    return await orders_after(store, since, limit=100)  # with an id above `since`
+    return await orders_after(store, since, limit=100)
 ```
 
-Another app, `warehouse`, subscribes to the rows. Nobody else keeps its place, so it stores its own cursor and goes on from there after a restart:
+Subscribers fetch `now(...)` once when no cursor is saved, then iterate `subscribe(...)` and persist `event.cursor` after handling `event.data`:
 
 ```python
-# warehouse/reserve.py, which warehouse runs in the background from when it starts
-from db import load_cursor, reserve_stock, save_cursor  # warehouse's own database
+# warehouse/reserve.py
+from pathlib import Path
 from holon.apps import apps
-from holon.client import subscribe
 
 
-async def reserve_new_orders() -> None:
-    cursor = await load_cursor("order_placed")  # None the first time
-    shop = apps.as_app().shop
-    placed = await subscribe(shop.order_placed, store="sf", since=cursor)
-    await save_cursor("order_placed", placed.cursor)
-    async for event in placed:
-        await reserve_stock(event.data)  # an order comes again if warehouse stops here
-        await save_cursor("order_placed", placed.cursor)  # the place after this order
+async def reserve_new_orders(store: str) -> None:
+    order_placed = apps.as_app().shop.order_placed
+    saved = Path(f"{store}.cursor")
+    if not saved.exists():
+        saved.write_text(await order_placed.now(store=store))
+    async for event in order_placed.subscribe(store=store, since=saved.read_text()):
+        print(f"Reserve {event.data['item']}")
+        saved.write_text(event.cursor)
 ```
-
-A subscription waits for an app that is away and reconnects by itself. `apps.shop.events.subscribe("order_placed", {"store": "sf"}, cursor=cursor)` does the same by name.
 
 ## Acting on behalf of a user or the app
 
-Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks, after a request ends or to wait longer than that, say so on the set of apps:
+Environment-bound apps (`apps.<name>`) inherit the caller of the active MCP request automatically (valid for up to 5 minutes per request). To call another app on behalf of a specific user (RFC 8693) or as this application itself with no user principal, including from background tasks or after a request ends:
 
 ```python
 await apps.act_as(subject).agent.run(prompt=prompt)

@@ -11,7 +11,7 @@ from typing import Annotated, ClassVar
 
 import httpx2
 import pytest
-from generated import index
+from generated import contract, index
 from helpers import IDENTITY, asynchronous, served, tool_def, txn_token
 from mcp import Client
 from mcp.server import MCPServer
@@ -32,11 +32,12 @@ from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.responses import RedirectResponse
 
-from holon.client import App as Dependency
-from holon.client import Link
-from holon.context import Caller, Principal, RequestContext, get_context
+from holon._client import App as Dependency
+from holon._client import Link
+from holon.app import App as HolonApp
+from holon.app import Caller, Principal, RequestContext, context, get_context
 from holon.serve import App, _asgi, load
-from holon.testing import connect
+from holon.testing import connect, waypoint
 
 ANN = {"format": "iss_sub", "iss": "https://id.example", "sub": "ann"}
 PERSON = {"sub_id": ANN, "client_id": "web"}
@@ -84,7 +85,12 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
     nobody = txn_token(sub="spiffe://holon/gateway", scope="read", tctx={})
     ann = ("https://id.example", "ann", "web")
     reporter = Caller("reporter", "session")
-    forged = {"x-holon-other": "forged", "authorization": "Bearer forged"}
+    forged = {
+        "x-holon-other": "forged",
+        "x-holon-subject": "forged-user",
+        "x-holon-actor": "forged-actor",
+        "authorization": "Bearer forged",
+    }
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
         for path, headers, expected in [
@@ -101,12 +107,14 @@ async def test_inside_holon_a_tool_sees_whom_the_waypoint_admitted_and_not_the_h
                 RequestContext(Principal(*ann, [], {}), reporter),
             ),
             ("/mcp", {TOKEN: nobody, CALLER: REPORTER}, RequestContext(None, reporter)),
+            ("/mcp", {}, RequestContext(None, None)),
         ]:
             headers = {**headers, **forged, "traceparent": TRACEPARENT}
             await call(origin + path, "inspect", headers)
             admitted, access, names, trace = seen.pop()
             assert admitted == expected
-            assert not access.token and (access.subject or not access.scopes)
+            if access is not None:
+                assert not access.token and (access.subject or not access.scopes)
             assert not {n for n in names if n.startswith("x-holon-")}
             assert not {"authorization", TOKEN} & {*names}
             assert trace["traceparent"] == TRACEPARENT
@@ -135,15 +143,66 @@ async def test_a_malformed_context_is_a_bad_request(monkeypatch):
 
 
 @asynchronous
-async def test_outside_holon_the_same_headers_make_an_anonymous_request(monkeypatch):
+async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoint_translates_in_tests(
+    monkeypatch,
+):
     monkeypatch.delenv("HOLON_PLATFORM", raising=False)
     seen = []
     async with served(_asgi(App(inspector(seen)))) as origin:
-        headers = {TOKEN: txn_token(**PERSON), CALLER: REPORTER}
-        await call(origin + "/mcp", "inspect", headers)
-    [(admitted, token, _, _)] = seen
-    assert admitted == RequestContext(None, None)
-    assert token is None
+        for headers in (
+            {TOKEN: txn_token(**PERSON)},
+            {
+                "x-holon-subject": "ada",
+                "x-holon-actor": "shop",
+                CALLER: REPORTER,
+                "authorization": "Bearer forged",
+            },
+        ):
+            await call(origin + "/mcp", "inspect", headers)
+            admitted, token, names, _ = seen.pop()
+            assert admitted == RequestContext(None, None)
+            assert token is None
+            assert not {n for n in names if n.startswith("x-holon-")}
+            assert not {"authorization", TOKEN} & {*names}
+
+    reports = HolonApp("com.example/reports", version="1", description="Reports")
+
+    @reports.fn.read
+    def whoami() -> str:
+        """Return caller owner."""
+        return context().owner
+
+    # Standalone server never trusts unverified headers for context().owner.
+    async with served(_asgi(App(reports.server))) as origin:
+        forged = {"x-holon-subject": "ada", CALLER: REPORTER}
+        refused = await call(origin + "/mcp", "whoami", forged)
+        assert refused.is_error and "Sign in first." in refused.content[0].text
+
+    # Simulated waypoint in holon.testing translates act_as/caller and carries inherited identity.
+    shop = HolonApp("com.example/shop", version="1", description="Shop")
+
+    @shop.fn.read
+    async def forward() -> str:
+        """Forward the admitted caller to reports."""
+        return await apps.reports.whoami()
+
+    shop_caller = Caller("shop", "production")
+    async with (
+        served(waypoint(reports, caller=shop_caller)) as reports_origin,
+        served(waypoint(shop, caller=Caller("gateway", "production"))) as shop_origin,
+    ):
+        monkeypatch.setenv("REPORTS_MCP_URL", f"{reports_origin}/mcp")
+        monkeypatch.setenv("SHOP_MCP_URL", f"{shop_origin}/mcp")
+        apps = index(
+            Link({"name": "com.example/shop", "version": "1"}),
+            {
+                "reports": await contract(reports),
+                "shop": await contract(shop),
+            },
+        )
+        assert await apps.act_as("ada").reports.whoami() == "user:https://issuer.test:ada"
+        assert await apps.as_app().reports.whoami() == shop_caller.identifier
+        assert await apps.act_as("ada").shop.forward() == "user:https://issuer.test:ada"
 
 
 @asynchronous
@@ -236,8 +295,8 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             assert not received
 
             bob = apps.act_as("bob")
-            for context, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
-                await after(context, view.peer.ping)
+            for ctx_token, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
+                await after(ctx_token, view.peer.ping)
 
         received.clear()
         ended.set()
@@ -471,7 +530,7 @@ class _Collector(BaseHTTPRequestHandler):
         pass
 
 
-def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_spans_and_finishes_its_calls_on_sigterm(
+def test_python_m_holon_serve_runs_an_entry_exports_spans_and_releases_task_holds_on_sigterm(
     tmp_path,
 ):
     (tmp_path / "src").mkdir()
@@ -481,15 +540,25 @@ def test_python_m_holon_serve_runs_an_entry_with_a_16_kib_context_exports_its_sp
         """import asyncio
 from pathlib import Path
 
-from mcp.server import MCPServer
+from holon.app import App, Completed, TaskState, Working
 
-server = MCPServer("large")
+app = App("large", version="1", description="Large")
 
-@server.tool()
+@app.fn.read
 async def ping() -> str:
+    \"\"\"Ping slowly.\"\"\"
     Path("started").touch()
     await asyncio.sleep(1.5)
     return "pong"
+
+async def slow_status(task_id: str) -> TaskState[str] | None:
+    return Working("Still going")
+
+@app.task.write(status=slow_status, destructive=False)
+async def slow_job() -> str:
+    \"\"\"Long running job.\"\"\"
+    Path("job_started").touch()
+    return "job-1"
 
 frontend = "web"
 """
@@ -533,11 +602,20 @@ frontend = "web"
         ):
             await client.list_tools()
             calling = asyncio.create_task(client.call_tool("ping", {}))
-            while not (tmp_path / "started").exists():
+            holding = asyncio.create_task(client.call_tool("slow_job", {}))
+            while not (
+                (tmp_path / "started").exists() and (tmp_path / "job_started").exists()
+            ):
                 await asyncio.sleep(0.05)
             process.send_signal(signal.SIGTERM)
             async for _ in subscription:
                 pass
+            held = await holding
+            assert held.is_error
+            assert (
+                held.content[0].text
+                == "Still running. It goes on; do not start it again."
+            )
             assert (await calling).structured_content == {"result": "pong"}
 
     try:

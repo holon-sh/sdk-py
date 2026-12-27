@@ -1,13 +1,16 @@
 """Stands in for Holon: serves events for the apps behind it, as the shared contract says."""
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
+import httpx2
 from mcp import Client, types
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 
+from holon._events import EventsListRequest, EventsPage
 from holon._watch import CHANGES
 
 
@@ -41,15 +44,35 @@ class Relay:
             scope = {**scope, "path": path, "raw_path": path.encode(), "app_name": app}
         await self._app(scope, receive, send)
 
-    def _client(self, app):
-        return Client(self.urls[app], mode=types.LATEST_PROTOCOL_VERSION)
+    @asynccontextmanager
+    async def _client(self, app, headers=None):
+        forwarded = {
+            k: v
+            for k, v in (headers or {}).items()
+            if k.lower().startswith("x-holon-") or k.lower() == "txn-token"
+        }
+        async with (
+            httpx2.AsyncClient(headers=forwarded) as http,
+            Client(
+                streamable_http_client(self.urls[app], http_client=http),
+                mode=types.LATEST_PROTOCOL_VERSION,
+            ) as client,
+        ):
+            yield client
 
     async def _relay(self, ctx, call_next):
         app, params = ctx.request.scope["app_name"], ctx.params
         self.seen.append((ctx.method, app, dict(ctx.request.headers)))
+        if ctx.method == "events/list":
+            async with self._client(app, ctx.request.headers) as client:
+                page = await client.session.send_request(
+                    EventsListRequest(params=types.PaginatedRequestParams()),
+                    EventsPage,
+                )
+                return page.model_dump(by_alias=True, exclude_none=True)
         if ctx.method == "events/stream":
             try:
-                return await self._stream(app, params, ctx)
+                return await self._stream(app, dict(params), ctx)
             except ExceptionGroup as error:
                 while isinstance(error, ExceptionGroup):
                     [error] = error.exceptions
@@ -62,7 +85,7 @@ class Relay:
             await ctx.session.send_notification(sent, related_request_id=ctx.request_id)
 
         async with (
-            self._client(app) as client,
+            self._client(app, ctx.request.headers) as client,
             client.listen(resource_subscriptions=[CHANGES]) as notices,
         ):
 

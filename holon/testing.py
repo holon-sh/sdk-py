@@ -42,24 +42,30 @@ from mcp.types import (
     InputResponses,
 )
 from mcp.types import Tool as ListedTool
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from holon import context as _context
+from holon import _context
+from holon._app import App, TaskFn, _Function
+from holon._client import App as Peer
+from holon._client import Binding, Elicit, Link, ToolCallError, _Options, _Tasks
+from holon._context import Caller
+from holon._files import File, b64url, extract_files
 from holon._tasks import CreateTaskResult
-from holon.app import App, _Function
-from holon.client import App as Peer
-from holon.client import Binding, Elicit, Link, ToolCallError, _Options, _Tasks
-from holon.context import Caller, RequestContext
-from holon.files._client import downloads
-from holon.files._file import File, b64url
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
-__all__ = ["Connected", "ToolCallError", "Who", "accept", "connect", "decline"]
+__all__ = [
+    "Connected",
+    "ToolCallError",
+    "Who",
+    "accept",
+    "connect",
+    "decline",
+    "waypoint",
+]
 
 P = ParamSpec("P")
 R = TypeVar("R")
-_Ctx = TypeVar("_Ctx", RequestContext, McpContext[Any, Any])
 _ENDPOINT = "http://app.test/mcp"
 _IDENTITY = {"name": "holon-testing", "version": "0"}
 
@@ -203,46 +209,12 @@ class Connected:
         """Return a client view answering elicitations with ``elicit``."""
         return dataclasses.replace(self, _elicit=elicit, _confirm=None)
 
-    @overload
-    async def call(
-        self,
-        fn: Callable[Concatenate[_Ctx, P], Awaitable[R]],
-        /,
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> R: ...
-    @overload
-    async def call(
-        self,
-        fn: Callable[Concatenate[_Ctx, P], R],
-        /,
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> R: ...
-    @overload
-    async def call(
-        self,
-        fn: Callable[P, Awaitable[R]],
-        /,
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> R: ...
-    @overload
-    async def call(
-        self,
-        fn: Callable[P, R],
-        /,
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> R: ...
-    async def call(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        """Call a declared function over MCP HTTP and hydrate its typed return value.
-
-        For a function with ``task`` that is the id its callers get, which ``tasks.get`` takes.
-        """
+    def _prepare_args(
+        self, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[Tool, _Function, dict[str, Any]]:
         tool: Tool | None = getattr(fn, "__holon__", None)
-        if tool is None or self._offered.get(tool.name) is not tool:
-            raise TypeError(f"{fn!r} is not a function that this app's fn returned.")
+        if tool is None or not isinstance(tool, Tool) or self._offered.get(tool.name) is not tool:
+            raise TypeError(f"{fn!r} is not a function that this app declared.")
         declared: _Function = tool.fn_metadata  # type: ignore[assignment]
         names, model = declared.names, declared.arg_model
         params = inspect.signature(tool.fn).parameters
@@ -268,6 +240,17 @@ class Connected:
             explicit = _holding(files, send(exclude_unset=True))
             model.model_validate(explicit)
             arguments = explicit
+        return tool, declared, arguments
+
+    async def start(
+        self,
+        fn: TaskFn[P, Any],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> str:
+        """Start a declared task over MCP HTTP and return its wire task id."""
+        tool, _, arguments = self._prepare_args(fn, args, kwargs)
         result = await self.tools._answering(
             tool.name, lambda app: app.tasks.start(tool.name, arguments)
         )
@@ -275,8 +258,53 @@ class Connected:
             return result.task_id
         if isinstance(result, InputRequiredResult) or result.is_error:
             raise ToolCallError("app", tool.name, result)
+        raise RuntimeError(f"{tool.name} ran, but not as a task.")
+
+    @overload
+    async def call(
+        self,
+        fn: Callable[Concatenate[McpContext[Any, Any], P], Awaitable[R]],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R: ...
+    @overload
+    async def call(
+        self,
+        fn: Callable[Concatenate[McpContext[Any, Any], P], R],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R: ...
+    @overload
+    async def call(
+        self,
+        fn: Callable[P, Awaitable[R]],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R: ...
+    @overload
+    async def call(
+        self,
+        fn: Callable[P, R],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R: ...
+    async def call(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        """Call a declared function or task over MCP HTTP and hydrate its typed return value."""
+        tool, declared, arguments = self._prepare_args(fn, args, kwargs)
+        result = await self.tools._answering(
+            tool.name, lambda app: app.tasks.start(tool.name, arguments)
+        )
+        if isinstance(result, CreateTaskResult):
+            peer = self.tools._peer(self._elicit)._peer
+            result = await peer.finished(tool.name, result.task_id)
+        if isinstance(result, InputRequiredResult) or result.is_error:
+            raise ToolCallError("app", tool.name, result)
         if (returns := declared.returns) is None:
-            [file] = downloads(result)
+            [file] = extract_files(result)
             return file
         dump = partial(returns.dump_json, by_alias=True, round_trip=True)
         try:
@@ -321,6 +349,36 @@ class Connected:
     def tasks(self) -> _Tasks:
         """The app's tasks by id: ``tasks.get`` returns how one is, with its result or error."""
         return self.tools._peer(self._elicit).tasks
+
+
+def waypoint(app: App | MCPServer[Any], *, caller: Caller | None = None) -> ASGIApp:
+    """Serve ``app`` behind a test ASGI layer that simulates Holon's waypoint."""
+    server = app.server if isinstance(app, App) else app
+    inner = _asgi(ServeApp(server), platform=True)
+    caller_header = (
+        _headers(None, caller)["x-holon-caller"].encode("latin-1")
+        if caller is not None
+        else None
+    )
+
+    async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await inner(scope, receive, send)
+            return
+        headers = list(scope["headers"])
+        by_name = {k.lower(): v.decode("latin-1").strip() for k, v in headers}
+        if b"txn-token" not in by_name and (subject := by_name.get(b"x-holon-subject")):
+            who: Who = {"subject": subject}
+            if actor := by_name.get(b"x-holon-actor"):
+                who["actor"] = {"sub": actor}
+            headers.append(
+                (b"txn-token", _headers(who, None)["txn-token"].encode("latin-1"))
+            )
+        if caller_header is not None and b"x-holon-caller" not in by_name:
+            headers.append((b"x-holon-caller", caller_header))
+        await inner({**scope, "headers": headers}, receive, send)
+
+    return dispatch
 
 
 @asynccontextmanager

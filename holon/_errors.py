@@ -12,8 +12,25 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 
 
+def error_text(
+    app: str,
+    tool: str,
+    result: types.CallToolResult | types.InputRequiredResult,
+) -> str:
+    if isinstance(result, types.InputRequiredResult):
+        return f"{app}.{tool}: additional input required:" + "".join(
+            f" {asked.params.message} {getattr(asked.params, 'url', '')}".rstrip()
+            for asked in (result.input_requests or {}).values()
+            if isinstance(asked, types.ElicitRequest)
+        )
+    text = "\n".join(
+        part.text for part in result.content if isinstance(part, types.TextContent)
+    )
+    return text if text.strip() else f"{app}.{tool}: tool failed"
+
+
 class ToolCallError(ToolError, RuntimeError):
-    """Raised by ``apps.<app>.<tool>`` when a tool fails or needs input.
+    """Raised when a tool call or task fails, is cancelled, or needs input.
 
     Subclasses ``mcp.server.mcpserver.exceptions.ToolError`` so uncaught peer errors inside
     an ``MCPServer`` tool surface their detail to callers instead of a generic failure.
@@ -29,22 +46,7 @@ class ToolCallError(ToolError, RuntimeError):
         result: types.CallToolResult | types.InputRequiredResult,
     ) -> None:
         self.result = result
-        if isinstance(result, types.InputRequiredResult):
-            message = f"{app}.{tool}: additional input required:" + "".join(
-                f" {asked.params.message} {getattr(asked.params, 'url', '')}".rstrip()
-                for asked in (result.input_requests or {}).values()
-                if isinstance(asked, types.ElicitRequest)
-            )
-        else:
-            text = "\n".join(
-                p.text for p in result.content if isinstance(p, types.TextContent)
-            )
-            message = text if text.strip() else f"{app}.{tool}: tool failed"
-        super().__init__(message)
-
-
-class TaskCancelled(ToolError, RuntimeError):
-    """The task was cancelled."""
+        super().__init__(error_text(app, tool, result))
 
 
 class Rejected(MCPError):

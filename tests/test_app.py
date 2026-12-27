@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from functools import cache, partial
+from functools import partial
 from operator import attrgetter, methodcaller
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,14 +45,23 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType, TypedDict
 
-from holon.app import App, Cursor, ToolError, ask
-from holon.client import App as Dependency
-from holon.client import Link, prepare
-from holon.context import Caller, Context, Principal, RequestContext, get_context
+from holon._client import App as Dependency
+from holon._client import Link
+from holon.app import (
+    App,
+    Caller,
+    Completed,
+    Principal,
+    RequestContext,
+    ToolCallError,
+    ToolError,
+    ask,
+    context,
+    get_context,
+)
 from holon.serve import App as Served
 from holon.serve import _asgi, load
-from holon.tasks import Completed, task
-from holon.testing import ToolCallError, accept, connect, decline
+from holon.testing import accept, connect, decline
 
 ACTOR = {"sub": "bot"}
 ADA = {"subject": "ada", "actor": ACTOR}
@@ -179,7 +188,7 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         meta={"x-team": "sales", "ui": {"visibility": ["app"]}},
     )
     def look_up(
-        ctx: Context, name: Annotated[str, Field(description="Whose.")], item: Item
+        name: Annotated[str, Field(description="Whose.")], item: Item
     ) -> Item:
         """Look an item up."""
         return item
@@ -189,7 +198,7 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         """Rename."""
         return name
 
-    @app.fn(confirm=lambda ctx: ask("Clear?"))
+    @app.fn.write(confirm=lambda: ask("Clear?"))
     def clear() -> None:
         """Clear."""
 
@@ -212,7 +221,7 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
             },
         ),
         "clear": (
-            {"effect": "destructive", "output": "value", "confirm": True},
+            {"effect": "destructive", "output": "void", "confirm": True},
             {"read_only_hint": False, "destructive_hint": True},
         ),
     }
@@ -347,15 +356,14 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         """Read the header sent for an argument."""
         return ctx.headers["mcp-param-tenant"]
 
-    def calling(ctx: Context) -> str | None:
-        return ctx.caller.app if ctx.caller else None
+    def calling() -> str | None:
+        caller = context().caller
+        return caller.app if caller else None
 
     @app.fn.read
-    def who(
-        ctx: Context, caller: Annotated[str | None, Resolve(calling)] = None
-    ) -> Text:
+    def who(caller: Annotated[str | None, Resolve(calling)] = None) -> Text:
         """Say who calls."""
-        person = ctx.principal.subject if ctx.principal else None
+        person = context().principal.subject if context().principal else None
         return {"value": f"{person} {caller}"}
 
     stock = Stock(
@@ -381,7 +389,7 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         assert await ada.call(nothing) is None
         with pytest.raises(ToolCallError, match="valid string"):
             await ada.call(find, 1)
-        with pytest.raises(TypeError, match="this app's fn"):
+        with pytest.raises(TypeError, match="this app declared"):
             await ada.call(returning(None)[1])
         for client, seen in [
             (ada, "ada mail"),
@@ -452,26 +460,13 @@ def größe() -> str:
     return ""
 
 
-def exported(ctx: Context, id: str) -> Completed[int] | Completed[str]:
+def exported(id: str) -> Completed[int] | Completed[str]:
     return Completed(id)
 
 
 def spread(*it: str) -> str:
     """Spread."""
     return ""
-
-
-def guarded(within):
-    app = offering()
-
-    @cache
-    @within
-    @app.fn.read
-    def find() -> str:
-        """Find."""
-        return ""
-
-    return app.server
 
 
 User = TypeAliasType("User", Annotated[str, Resolve(lambda: "ada")])
@@ -482,7 +477,7 @@ def colliding(schema: str, field_schema: str) -> str:
     return schema
 
 
-def kept(ctx: Context, it: str) -> str:
+def kept(it: str) -> str:
     """Keep something."""
     return it
 
@@ -512,23 +507,23 @@ def bad_header(
 @pytest.mark.parametrize(
     ("declare", "message"),
     [
-        (lambda fn: fn.write(fn.read(giving())), "already declared"),
-        (lambda fn: (fn.read(giving()), fn.read(giving())), "another function"),
+        (lambda app: app.fn.write(app.fn.read(giving())), "already declared"),
+        (lambda app: (app.fn.read(giving()), app.fn.read(giving())), "another function"),
         (lambda _: late(), "before using app.server"),
-        (lambda fn: fn.read(undocumented), "needs a docstring"),
-        (lambda fn: fn.read(untyped), "write the type of it, return"),
-        (lambda fn: fn.read(größe), "invalid characters"),
+        (lambda app: app.fn.read(undocumented), "needs a docstring"),
+        (lambda app: app.fn.read(untyped), "write the type of it, return"),
+        (lambda app: app.fn.read(größe), "invalid characters"),
         *(
-            (lambda fn, name=name: declared(fn.read, name, list), f"{name}: every")
+            (lambda app, name=name: declared(app.fn.read, name, list), f"{name}: every")
             for name in ("tools", "tasks", "resources", "events")
         ),
-        (lambda fn: fn.read(spread), "arguments by name"),
-        (lambda fn: fn.read(defaulted), "Annotated"),
-        (lambda fn: fn.read(colliding), "no two share"),
+        (lambda app: app.fn.read(spread), "arguments by name"),
+        (lambda app: app.fn.read(defaulted), "Annotated"),
+        (lambda app: app.fn.read(colliding), "no two share"),
         (lambda _: taking(Annotated[str, Field(validation_alias="x")]), "no two share"),
         (lambda _: taking(User | None), "callers would send the value"),
-        (lambda fn: fn.read(bad_header), "x-mcp-header"),
-        (lambda fn: fn.read(feeding), "an ordinary function"),
+        (lambda app: app.fn.read(bad_header), "x-mcp-header"),
+        (lambda app: app.fn.read(feeding), "an ordinary function"),
         (lambda _: taking(dict), r"arguments.it\[key\]: says nothing"),
         (lambda _: taking(Item | Untyped), "Untyped.anything: says nothing"),
         (lambda _: taking(tuple[int, Any]), "arguments.it: says nothing"),
@@ -543,40 +538,45 @@ def bad_header(
         (lambda _: returning(Untyped), "returns.anything: says nothing"),
         (lambda _: returning(dict[str, datetime]), "AwareDatetime"),
         (
-            lambda fn: fn.write(confirm=lambda ctx: ask("?"))(loading),
+            lambda app: app.fn.write(confirm=lambda: ask("?"))(loading),
             "takes no Resolve",
         ),
-        (lambda fn: fn.write(confirm=lambda it: ask("?"))(kept), "first positional"),
         (
-            lambda fn: fn.write(confirm=lambda *, ctx: ask("?"))(kept),
-            "first positional",
+            lambda app: app.fn.write(confirm=lambda other: ask("?"))(kept),
+            "the function's own arguments",
         ),
         (
-            lambda fn: fn.write(confirm=lambda ctx, *it: ask("?"))(kept),
-            "the function's",
+            lambda app: app.fn.write(confirm=lambda *it: ask("?"))(kept),
+            "the function's own arguments",
         ),
-        (lambda fn: fn.write(confirm=True)(giving()), "confirm must be"),
-        (lambda _: guarded(lambda fn: fn), "find: only task goes above app.fn"),
-        (lambda _: guarded(task(get=exported)), "find: only task goes above app.fn"),
-        (lambda fn: fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
-        (lambda fn: fn.read(page=True)(giving()), "has no page="),
-        (lambda _: task(get=exported)(giving()), "task right above app.fn"),
-        (lambda fn: task(get=exported)(cache(fn.read(giving()))), "right above app.fn"),
-        (lambda fn: task(get=lambda ctx, id: None)(fn.read(giving())), "Completed"),
-        (lambda fn: task(get=exported)(fn.read(giving(int))), "return the id"),
-        (lambda fn: fn.write(now=lambda: 1)(giving()), "now is for app.fn.read"),
-        (lambda _: taking(Cursor | None), "is the parameter since"),
+        (lambda app: app.fn.write(confirm=True)(giving()), "confirm must be"),
+        (lambda app: app.fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
+        (lambda app: app.fn.read(page=True)(giving()), "has no page="),
+        (
+            lambda app: app.task.read(status=lambda id: None)(giving()),
+            "Completed",
+        ),
+        (
+            lambda app: app.task.read(status=lambda a, b: Completed(1))(giving()),
+            "one positional argument",
+        ),
+        (
+            lambda app: app.task.read(status=exported)(giving(int)),
+            "return the id",
+        ),
+        (lambda app: app.fn(giving()), "not callable"),
+        (lambda app: app.task(giving()), "not callable"),
     ],
 )
 def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
     declare, message
 ):
     with pytest.raises(TypeError, match=message):
-        declare(offering().fn)
+        declare(offering())
 
 
-def test_callers_of_a_task_get_any_of_the_types_that_its_get_names():
-    started = task(get=exported)(offering().fn.read(giving()))
+def test_callers_of_a_task_get_any_of_the_types_that_its_status_names():
+    started = offering().task.read(status=exported)(giving())
     result = started.__holon__.output_schema["properties"]["result"]
     assert [each["type"] for each in result["anyOf"]] == ["integer", "string"]
 
@@ -680,7 +680,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
     changed, left_behind, released = [], [], asyncio.Event()
     app = offering()
     reprice = declared(app.fn.write, "reprice", lambda: changed.append("price"))
-    wipe = declared(app.fn, "wipe", lambda: changed.append("everything"))
+    wipe = declared(app.fn.write, "wipe", lambda: changed.append("everything"))
     price_of = declared(app.fn.read, "price_of", list)
     peek = declared(
         app.fn.read, "peek", lambda: [each() for each in (price_of, reprice)]
@@ -748,14 +748,14 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
         released.set()
         await left_behind.pop()
 
-    async def confirm(ctx):
+    async def confirm():
         reprice()
 
     @app.fn.write(confirm=confirm)
     def remove() -> None:
         """Remove."""
 
-    @app.fn.write(destructive=False, confirm=lambda ctx: ask("Tidy?"))
+    @app.fn.write(destructive=False, confirm=lambda: ask("Tidy?"))
     def tidy() -> None:
         """Tidy."""
         wipe()
@@ -783,7 +783,7 @@ async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplo
             shown = pytest.raises(MCPError, match=f"^{function.__name__} failed")
             with contextlib.nullcontext() if function is hide else shown:
                 await client.using(elicit=accept).call(function)
-            logged = [r.message for r in caplog.records if r.name == "holon.context"]
+            logged = [r.message for r in caplog.records if r.name == "holon._context"]
             assert (logged, changed) == ([refusal], [])
         await client.call(visit)
         await left_behind.pop()
@@ -803,7 +803,7 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
         """Reserve lamps."""
         stock["lamp"] -= quantity
 
-    @app.fn
+    @app.fn.write
     def clear() -> None:
         """Clear the stock."""
         stock.clear()
@@ -858,7 +858,7 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
             for call in [
                 catalog.clear,
                 partial(catalog.tools.call, "clear"),
-                partial(catalog.tools.call, prepare(catalog.clear)),
+                partial(catalog.tools.call, catalog.clear.prepare()),
                 partial(catalog.tasks.start, "clear"),
                 partial(catalog.tasks.cancel, "clear:1:a"),
             ]:
@@ -890,17 +890,18 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
     ran = []
     asking = {"verb": "Delete"}
 
-    async def confirm(ctx: RequestContext, names: list[str], id: str = "r1"):
-        if ctx.principal is None:
+    async def confirm(names: list[str], id: str = "r1"):
+        current = context()
+        if current.principal is None:
             raise ToolError("Sign in.")
         question = f"{asking['verb']} {names} on {id}?"
         names.append("changed")
-        ctx.principal.actor["changed"] = True
+        current.principal.actor["changed"] = True
         return question
 
-    def delete(ctx: Context, names: list[str], id: str = "r1") -> Text:
+    def delete(names: list[str], id: str = "r1") -> Text:
         """Delete."""
-        assert ctx.principal.actor == ACTOR
+        assert context().principal.actor == ACTOR
         ran.append("delete")
         return {"value": f"{names} {id}"}
 
@@ -963,10 +964,10 @@ async def test_a_confirmation_asks_for_typed_text_or_nothing():
     slugs = {"p1": "tea-shop"}
     app = offering()
 
-    def confirm(ctx: RequestContext, id: str):
+    def confirm(id: str):
         return ask(f"Delete {id}?", typed=slugs[id]) if id in slugs else None
 
-    @app.fn(confirm=confirm)
+    @app.fn.write(confirm=confirm)
     def delete(id: str) -> str:
         """Delete."""
         return slugs.pop(id, "nothing")
@@ -1010,7 +1011,7 @@ async def test_a_refusal_counts_once_there_is_nothing_left_to_ask():
     ran, asking = [], [True]
     app = offering()
 
-    @app.fn(confirm=lambda ctx: "Delete?" if asking else None)
+    @app.fn.write(confirm=lambda: "Delete?" if asking else None)
     def delete() -> None:
         """Delete."""
         ran.append("delete")
@@ -1046,9 +1047,9 @@ async def test_a_client_is_asked_once_or_told_that_it_cannot_be():
         return YES if asked.message == "a?" else ElicitResult(action="decline")
 
     app = offering()
-    app.fn.write(confirm=lambda ctx, it: ask(f"{it}?"))(kept)
+    app.fn.write(confirm=lambda it: ask(f"{it}?"))(kept)
 
-    @app.fn(confirm=lambda ctx: None)
+    @app.fn.write(confirm=lambda: None)
     def relayed() -> None:
         """Call an app that needs more of its caller."""
         needs = {"requiredCapabilities": {"elicitation": {"form": {}}}}
@@ -1104,7 +1105,7 @@ async def test_a_test_answers_a_confirmation():
     app = offering()
     give = app.fn.read(giving(None))
 
-    @app.fn.write(confirm=lambda ctx, from_: f"Remove {from_}?")
+    @app.fn.write(confirm=lambda from_: f"Remove {from_}?")
     def remove(
         *,
         to: Annotated[str, Field(alias="from_")] = "bin",

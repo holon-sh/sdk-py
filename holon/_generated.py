@@ -1,65 +1,32 @@
-"""The classes the generated modules hold: one per tool list, with a method per tool."""
+"""Generated contract lookup and JSON Schema validation."""
 
 from __future__ import annotations
 
+import json
 import math
 import sys
-from collections.abc import Callable, Coroutine, Generator, Iterator
+from collections.abc import Iterator, Mapping
 from fractions import Fraction
 from functools import cache
-from types import coroutine
-from typing import Any, Protocol
+from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 from jsonschema.exceptions import best_match
 from jsonschema.protocols import Validator
 from jsonschema.validators import extend, validator_for
-from mcp.types import CallToolResult
 from referencing import Registry
 
 RESERVED = ("tools", "tasks", "resources", "events")
 
 
-class Caller(Protocol):
-    async def call_tool(
-        self, name: str, arguments: dict[str, Any] | None = None
-    ) -> CallToolResult: ...
+def methods(listed: type[Any]) -> Mapping[str, str]:
+    """Wire tool name to Python attribute name on a flong-generated class."""
+    found: Mapping[str, str] = getattr(sys.modules[listed.__module__], "_METHODS", {})
+    return found
 
 
-class Generated(Protocol):
-    def __init__(self: object, caller: Caller) -> None: ...
-
-
-@coroutine
-def _hand_over(
-    name: str, arguments: dict[str, Any]
-) -> Generator[tuple[str, dict[str, Any]], CallToolResult, CallToolResult]:
-    return (yield name, arguments)
-
-
-class _Naming:
-    async def call_tool(
-        self, name: str, arguments: dict[str, Any] | None = None
-    ) -> CallToolResult:
-        return await _hand_over(name, arguments or {})
-
-
-def named(
-    listed: type[Generated],
-    method: Callable[..., Coroutine[Any, Any, object]],
-    /,
-    *args: Any,
-    **kwargs: Any,
-) -> tuple[str, dict[str, Any]]:
-    """The name and arguments that calling ``method`` sends."""
-    call = method(listed(_Naming()), *args, **kwargs)
-    name, arguments = call.send(None)
-    call.close()
-    return name, arguments
-
-
-def definition(listed: type[Generated], name: str) -> dict[str, Any] | None:
-    tools = sys.modules[listed.__module__].TOOLS
+def definition(listed: type[Any], name: str) -> dict[str, Any] | None:
+    tools: list[dict[str, Any]] = sys.modules[listed.__module__].TOOLS
     return next((tool for tool in tools if tool["name"] == name), None)
 
 
@@ -98,15 +65,8 @@ def rows(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 @cache
-def _validator(
-    listed: type[Generated], name: str, *, row: bool = False
-) -> Validator | None:
-    schema = (definition(listed, name) or {}).get("outputSchema")
-    if schema is None:
-        return None
-    if row:
-        [items] = rows(schema).values()
-        schema = {**items, "$defs": schema.get("$defs", {})}
+def _compile_validator(serialized: str) -> Validator:
+    schema: dict[str, Any] = json.loads(serialized)
     stock = validator_for(schema)
     stock.check_schema(schema)
     inexact = Draft202012Validator.VALIDATORS["multipleOf"]
@@ -126,10 +86,15 @@ def _validator(
     )
 
 
-def validate(
-    listed: type[Generated], name: str, value: Any, label: str, *, row: bool = False
-) -> None:
-    """Check ``value`` against the tool's output schema, or as one ``row`` of the list in it."""
-    validator = _validator(listed, name, row=row)
-    if validator is not None and (error := best_match(validator.iter_errors(value))):
+def validate_schema(schema: Mapping[str, Any] | None, value: Any, label: str) -> None:
+    """Check ``value`` against a JSON ``schema``."""
+    if schema is None:
+        return
+    validator = _compile_validator(json.dumps(schema, sort_keys=True))
+    if (error := best_match(validator.iter_errors(value))) is not None:
         raise ValueError(f"Invalid {label}: {error.message}") from error
+
+
+def validate(listed: type[Any], name: str, value: Any, label: str) -> None:
+    """Check ``value`` against the tool's output schema."""
+    validate_schema((definition(listed, name) or {}).get("outputSchema"), value, label)

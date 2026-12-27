@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, suppress
 from typing import Any
 
 import anyio
@@ -21,8 +21,8 @@ from mcp.server.subscriptions import (
 from mcp.types import RequestParams, Result
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
+from holon._context import _request
 from holon._watch import CHANGES
-from holon.context import _request
 
 _APART = 0.25
 
@@ -55,6 +55,30 @@ async def until_the_caller_expires(
         return await call_next(ctx)
     meta = {SUBSCRIPTION_ID_META_KEY: ctx.request_id}
     return {"resultType": "complete", "_meta": meta}
+
+
+class Draining:
+    """Signals in-flight task holds to release cleanly when server shutdown begins."""
+
+    def __init__(self) -> None:
+        self._stopping = False
+        self._waiters: set[asyncio.Event] = set()
+
+    def begin(self) -> None:
+        self._stopping = True
+        for event in list(self._waiters):
+            event.set()
+
+    @contextmanager
+    def watch(self) -> Iterator[asyncio.Event]:
+        event = asyncio.Event()
+        if self._stopping:
+            event.set()
+        self._waiters.add(event)
+        try:
+            yield event
+        finally:
+            self._waiters.discard(event)
 
 
 class Changes(InMemorySubscriptionBus):

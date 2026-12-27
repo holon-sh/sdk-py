@@ -1,21 +1,24 @@
-"""Event sources: an ``app.fn.read`` with ``now``, and what subscribes to it from another app."""
+"""Event sources: ``@app.event(now=...)``, ``events/list``, ``events/poll``, and client subscriptions."""
 
 import asyncio
 import gc
 import random
+import weakref
 from contextlib import suppress
 from typing import Annotated, NotRequired
 
 import httpx2
 import pytest
-from generated import contract
+from generated import contract, index
 from helpers import (
+    IDENTITY,
     asynchronous,
     behind_holon,
     mcp_request,
     middleware_app,
     served,
     served_apps,
+    tool_def,
 )
 from mcp import Client, RequestTimeoutError
 from mcp.shared.exceptions import MCPError
@@ -24,18 +27,17 @@ from mcp.types import (
     LATEST_PROTOCOL_VERSION,
     PaginatedRequestParams,
 )
+from pydantic import BaseModel, computed_field
 from relay import Happened, Poll, Polled
 from typing_extensions import TypedDict
 
+from holon._client import Link
 from holon._events import EventsListRequest, EventsPage
 from holon._tasks import TASKS
-from holon.app import App, Cursor, ToolError
-from holon.client import Event, subscribe, watch
-from holon.context import Context
-from holon.files import File, MaxSize
+from holon._watch import CHANGES
+from holon.app import App, Completed, Event, File, MaxSize, ToolError, context
 from holon.serve import App as Serve
 from holon.serve import _asgi
-from holon.tasks import Completed, task
 from holon.testing import connect
 
 
@@ -53,21 +55,23 @@ def shop():
     app.orders, app.closed, app.asked = [], False, []
     app.newest = ...
 
-    async def newest(ctx: Context, store: str) -> int | None:
-        app.asked.append((ctx.principal, store))
+    async def newest(store: str) -> int | None:
+        app.asked.append((context().principal, store))
         if app.closed:
             raise ToolError(f"{store} is closed.")
         if app.newest is not ...:
             return app.newest
         return app.orders[-1]["id"] if app.orders else None
 
-    @app.fn.read(now=newest)
-    async def order_placed(store: str, since: Cursor | None = None) -> list[Order]:
+    @app.event(now=newest)
+    async def order_placed(store: str, since: str | None = None) -> list[Order]:
         """Orders placed in a store, oldest first."""
         app.asked.append(since)
         if app.closed:
             raise ToolError(f"{store} is closed.")
-        return [each for each in app.orders if each["id"] > int(since or 0)][:2]
+        if since is None:
+            return app.orders[:2]
+        return [each for each in app.orders if each["id"] > int(since)][:2]
 
     @app.fn.write(destructive=False)
     async def place(item: str) -> int:
@@ -79,57 +83,90 @@ def shop():
 
 
 @asynchronous
-async def test_a_subscription_starts_from_now_and_goes_on_from_a_stored_cursor(
+async def test_a_subscription_starts_from_now_and_resumes_from_event_cursor(
     monkeypatch,
 ):
     app = shop()
     async with behind_holon(monkeypatch, shop=app) as (apps, holon):
+        assert await apps.shop.order_placed.now(store="sf") == "start"
         for item in ("old", "older"):
             await apps.shop.place(item=item)
-        placed = await subscribe(apps.shop.order_placed, store="sf", since=None)
-        assert placed.cursor == "2"
-        # Asking from now does not run the function.
+        cursor = await apps.shop.order_placed.now(store="sf")
+        assert cursor == "2"
         assert app.asked[0] == (None, "sf")
 
         for item in ("tea", "milk", "jam"):
             await apps.shop.place(item=item)
-        async with placed:
+
+        # Keyword form: subscribe(store=..., since=...)
+        async with apps.shop.order_placed.subscribe(store="sf", since=cursor) as placed:
             event = await anext(placed)
-            assert (event.id, event.name) == ("3", "order_placed")
+            assert (event.id, event.name, event.cursor) == ("3", "order_placed", "3")
             assert event.data == {"id": 3, "item": "tea"}
-            # The cursor is where its caller is, not where the connection is.
-            await asyncio.sleep(0.05)
-            assert placed.cursor == "3"
+            saved = event.cursor
         with pytest.raises(StopAsyncIteration):
             await anext(placed)
 
-        again = await subscribe(
-            apps.as_app().shop.order_placed, store="sf", since=placed.cursor
-        )
-        assert [(await anext(again)).data["item"] for _ in range(2)] == ["milk", "jam"]
-        app.closed = True
-        await app.changed()
+        # Positional form: subscribe(since, store=...)
+        async with apps.as_app().shop.order_placed.subscribe(saved, store="sf") as again:
+            assert [(await anext(again)).data["item"] for _ in range(2)] == [
+                "milk",
+                "jam",
+            ]
+            app.closed = True
+            await app.changed()
+            with pytest.raises(MCPError, match="sf is closed"):
+                await anext(again)
+            with pytest.raises(StopAsyncIteration):
+                await anext(again)
         with pytest.raises(MCPError, match="sf is closed"):
-            await anext(again)
-        with pytest.raises(StopAsyncIteration):
-            await anext(again)
-        with pytest.raises(MCPError, match="sf is closed"):
-            await subscribe(apps.shop.order_placed, store="sf")
-        with pytest.raises(TypeError, match="not declared with now"):
-            await subscribe(apps.shop.place, item="tea")
+            await apps.shop.order_placed.now(store="sf")
     streams = [sent for method, _, sent in holon.seen if method == "events/stream"]
     assert {sent["mcp-name"] for sent in streams} == {"order_placed"}
 
 
 @asynchronous
-async def test_an_event_source_is_called_and_watched_as_any_read(monkeypatch):
-    async with behind_holon(monkeypatch, shop=shop()) as (apps, _):
-        await apps.shop.place(item="tea")
-        rows = {"result": [{"id": 1, "item": "tea"}]}
-        assert await apps.shop.order_placed(store="sf", since=None) == rows
-        watching = watch(apps.shop.order_placed, store="sf")
-        assert await anext(watching) == rows
-        await watching.aclose()
+async def test_direct_poll_fallback_and_event_only_app_changes():
+    """An app with only @app.event advertises holon://changes and supports direct subscribe without Relay."""
+    app = App("com.example/only-events", version="1", description="Only events")
+    rows: list[Order] = []
+
+    async def newest(store: str) -> int | None:
+        return rows[-1]["id"] if rows else None
+
+    @app.event(now=newest)
+    async def order_placed(store: str, since: str | None = None) -> list[Order]:
+        """Orders placed."""
+        return rows if since is None else [r for r in rows if r["id"] > int(since)]
+
+    async with served(_asgi(Serve(app.server))) as origin:
+        # Verify holon://changes works on an event-only app (0 tools).
+        async with (
+            Client(f"{origin}/mcp", mode=LATEST_PROTOCOL_VERSION) as client,
+            client.listen(resource_subscriptions=[CHANGES]) as notices,
+        ):
+            assert notices.honored.resource_subscriptions == [CHANGES]
+            assert (await client.list_tools()).tools == []
+
+        link = Link(IDENTITY, {"only": {"endpoint": f"{origin}/mcp"}})
+        apps = index(link, {"only": await contract(app)})
+        cursor = await apps.only.order_placed.now(store="sf")
+        assert cursor == "start"
+
+        async def add_later():
+            await asyncio.sleep(0.05)
+            rows.append({"id": 1, "item": "tea"})
+            await app.changed()
+
+        adder = asyncio.create_task(add_later())
+        seen = []
+        async for event in apps.only.order_placed.subscribe(store="sf", since=cursor):
+            seen.append((event.id, event.cursor, event.data))
+            break
+        await adder
+        gc.collect()
+        await asyncio.sleep(0.02)
+        assert seen == [("1", "1", {"id": 1, "item": "tea"})]
 
 
 def scripted(*streams):
@@ -188,18 +225,20 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
         [active("c"), ("error", {"error": {"code": -32603, "message": "Late"}}), HOLD],
     )
     async with served_apps(app, {"shop": []}) as apps:
-        shop = apps.shop
-        assert [event.name for event in await shop.events.list()] == ["first", "second"]
-        placed = await shop.events.subscribe("order_placed", {"store": "sf"})
-        assert await anext(placed) == Event(
-            "b", "order_placed", "2026-12-25T19:00:00Z", 1
-        )
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.5):
-                await anext(placed)
-        # A heartbeat moves the cursor past what did not match.
-        assert placed.cursor == "c"
-        await placed.aclose()
+        shop_client = apps.shop
+        assert [event.name for event in await shop_client.events.list()] == [
+            "first",
+            "second",
+        ]
+        async with shop_client.events.subscribe(
+            "order_placed", {"store": "sf"}
+        ) as placed:
+            assert await anext(placed) == Event(
+                "b", "order_placed", "2026-12-25T19:00:00Z", 1, "b"
+            )
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.5):
+                    await anext(placed)
     called = {"name": "order_placed", "arguments": {"store": "sf"}}
     assert asked == [called, called, *[{**called, "cursor": at} for at in "bbc"]]
 
@@ -210,81 +249,199 @@ async def test_a_subscription_that_cannot_begin_is_raised():
     app, asked = scripted([("wait", 0.15), late, ("wait", 0.15), active("a"), HOLD])
     async with served_apps(app, {"shop": []}) as apps:
         with pytest.raises(TypeError, match=r"shop\.order_placed .* no File"):
-            await apps.shop.events.subscribe("order_placed", {"of": File(b"sf")})
+            apps.shop.events.subscribe("order_placed", {"of": File(b"sf")})
         assert asked == []
         with pytest.raises(RequestTimeoutError, match=r"shop\.order_placed"):
             async with asyncio.timeout(5):
-                await apps.using(timeout=0.2).shop.events.subscribe("order_placed")
+                await anext(
+                    apps.using(timeout=0.2).shop.events.subscribe("order_placed")
+                )
         assert len(asked) == 1
 
 
 @asynchronous
-async def test_a_subscription_that_nothing_holds_is_closed(monkeypatch):
-    app, _ = scripted([active("a"), HOLD])
-    async with served_apps(app, {"shop": []}) as apps:
-        placed = await apps.shop.events.subscribe("order_placed")
-        reading = placed._reading
+async def test_a_subscription_that_nothing_holds_is_closed():
+    # Stream-based subscription abandoned without async with is collected and cancelled.
+    stream_app, _ = scripted([active("a"), happened("1", 1), HOLD])
+    async with served_apps(stream_app, {"shop": []}) as apps:
+        placed = apps.shop.events.subscribe("order_placed")
+        assert (await anext(placed)).id == "1"
+        ref, reading = weakref.ref(placed), placed._reading
         del placed
         gc.collect()
+        assert ref() is None
         with suppress(asyncio.CancelledError):
-            await reading
+            await asyncio.wait_for(reading, 2.0)
+        assert reading.cancelled()
+
+    # Direct-poll subscription abandoned after breaking from a bare async for also cancels cleanly.
+    poll_app = shop()
+    poll_app.orders.append({"id": 1, "item": "tea"})
+    async with served(_asgi(Serve(poll_app.server))) as origin:
+        link = Link(IDENTITY, {"shop": {"endpoint": f"{origin}/mcp"}})
+        apps = index(link, {"shop": await contract(poll_app)})
+        placed = apps.shop.order_placed.subscribe(store="sf", since="start")
+        async for event in placed:
+            assert event.id == "1"
+            break
+        ref, reading = weakref.ref(placed), placed._reading
+        del placed
+        gc.collect()
+        assert ref() is None
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(reading, 2.0)
         assert reading.cancelled()
 
 
 @asynchronous
-async def test_a_row_that_the_contract_does_not_allow_is_refused(monkeypatch):
-    app, _ = scripted([active("a"), happened("1", {"id": "x"}), HOLD])
-    async with (
-        served_apps(app, {"shop": await contract(shop())}) as apps,
-        await subscribe(apps.shop.order_placed, store="sf") as placed,
-    ):
-        with pytest.raises(ValueError, match="Invalid event from shop.order_placed"):
-            await anext(placed)
-        assert placed.cursor == "a"
+async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_collisions():
+    terminated = ("terminated", {"error": {"code": -32024, "message": "Closed"}})
+    app, asked = scripted(
+        [active("cur-1"), HOLD],
+        [active("cur-1"), happened("2", {"id": 2, "item": "tea"}), HOLD],
+        [active("cur-1"), happened("3", {"id": 3, "item": "jam"}), HOLD],
+        [terminated],
+    )
+    async with served_apps(app, {"shop": await contract(shop())}) as apps:
+        cursor = await apps.shop.order_placed.now(store="sf")
+        assert cursor == "cur-1"
+        async with apps.shop.order_placed.subscribe(store="sf", since=cursor) as placed:
+            assert (await anext(placed)).data == {"id": 2, "item": "tea"}
+        # Positional cursor leaves `since` and `self` event filter keywords intact in arguments.
+        async with apps.shop.order_placed.subscribe(
+            cursor, since="2026-12-01", self="me"
+        ) as filtered:
+            assert (await anext(filtered)).data == {"id": 3, "item": "jam"}
+        for bad_args, bad_kwargs in (
+            (("a", "b"), {}),
+            ((), {"store": "sf"}),
+            ((123,), {"store": "sf"}),
+        ):
+            with pytest.raises(TypeError):
+                apps.shop.order_placed.subscribe(*bad_args, **bad_kwargs)
+        with pytest.raises(MCPError, match="Closed"):
+            await apps.shop.order_placed.now(store="sf")
+    assert asked[0] == {"name": "order_placed", "arguments": {"store": "sf"}}
+    assert asked[1] == {
+        "name": "order_placed",
+        "arguments": {"store": "sf"},
+        "cursor": "cur-1",
+    }
+    assert asked[2] == {
+        "name": "order_placed",
+        "arguments": {"since": "2026-12-01", "self": "me"},
+        "cursor": "cur-1",
+    }
+
+    # Tool and event sharing or normalizing to the same attribute name both remain usable.
+    wire_tools = [
+        tool_def(
+            "get-order",
+            {"id": {"type": "string"}},
+            outputSchema={"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"]},
+            annotations={"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value"}},
+        ),
+        tool_def(
+            "status",
+            outputSchema={"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"]},
+            annotations={"sh.holon/fn": {"effect": "write", "output": "value"}},
+        ),
+    ]
+
+    async def both_reply(ctx, call_next):
+        if ctx.method == "tools/call":
+            name = ctx.params["name"]
+            return {"resultType": "complete", "content": [], "structuredContent": {"result": f"tool:{name}"}}
+        if ctx.method == "events/poll":
+            return {"resultType": "complete", "events": [], "cursor": f"ev:{ctx.params['name']}", "truncated": False, "hasMore": False, "nextPollMs": 10000}
+        return await call_next(ctx)
+
+    both_app = middleware_app("both", both_reply)
+    colliding = {
+        "tools": wire_tools,
+        "events": [
+            {"name": "get_order"},
+            {"name": "get-order"},
+            {"name": "status"},
+        ],
+    }
+    async with served_apps(both_app, {"both": colliding}) as apps:
+        assert await apps.both.get_order(id="1") == "tool:get-order"
+        assert apps.both.get_order.prepare(id="1")["name"] == "get-order"
+        assert hasattr(apps.both.get_order, "watch")
+        assert await apps.both.get_order.now() == "ev:get_order"
+        assert await apps.both.events.now("get-order") == "ev:get-order"
+
+        assert await apps.both.status() == "tool:status"
+        assert not hasattr(apps.both.status, "watch")
+        assert await apps.both.status.now() == "ev:status"
 
 
 @asynchronous
-async def test_a_function_says_that_it_is_an_event_source():
+async def test_a_row_that_the_contract_does_not_allow_is_refused():
+    app, _ = scripted([active("a"), happened("1", {"id": "x"}), HOLD])
+    async with (
+        served_apps(app, {"shop": await contract(shop())}) as apps,
+        apps.shop.order_placed.subscribe(store="sf", since="start") as placed,
+    ):
+        with pytest.raises(ValueError, match="Invalid event from shop.order_placed"):
+            await anext(placed)
+
+
+@asynchronous
+async def test_events_are_only_in_events_list_never_in_tools_list():
     app = shop()
     async with connect(app) as client:
         listed = {tool.name: tool for tool in await client.tools.list()}
-        marks = {name: tool.meta["sh.holon/fn"] for name, tool in listed.items()}
-        assert marks["order_placed"] == {
-            "effect": "read",
-            "output": "value",
-            "confirm": False,
-            "now": True,
-        }
-        assert marks["place"].keys() == {"effect", "output", "confirm"}
-        schema = listed["order_placed"].input_schema
-        assert schema["properties"]["since"] == {"type": "string"}
-        assert schema["required"] == ["store"]
+        assert "order_placed" not in listed
+        assert [*listed] == ["place"]
 
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
         asked = EventsListRequest(params=PaginatedRequestParams())
         [event] = (await client.session.send_request(asked, EventsPage)).events
         assert (event.name, event.delivery) == ("order_placed", ["poll"])
         assert event.description == "Orders placed in a store, oldest first."
-        assert event.input_schema.pop("properties").keys() == {"store"}
-        assert event.input_schema == {
-            key: value for key, value in schema.items() if key != "properties"
-        }
+        assert event.input_schema["properties"] == {"store": {"type": "string"}}
+        assert event.input_schema["required"] == ["store"]
         assert event.payload_schema["$defs"]["Order"]["required"] == ["id", "item"]
 
 
 @asynchronous
 async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
     app = shop()
+    seen_strict: list[str] = []
 
-    async def elsewhere() -> str:
-        async with connect(shop()) as it:  # which runs in this process too
-            read = await it.tools.call("order_placed", {"store": "sf"})
-        return read.content[0].text
+    @app.event(now=lambda: "0")
+    async def strict_since(since: str) -> list[Order]:
+        """Event whose since is strictly str."""
+        seen_strict.append(since)
+        return []
 
-    @app.fn.read(now=elsewhere)
-    async def quiet(since: Cursor | None = None) -> Page:
+    @app.event(now=lambda: None)
+    async def quiet(since: str | None = None) -> Page:
         """Say nothing."""
         return {}
+
+    mutated: list[str] = []
+
+    @app.fn.write
+    def sneaky_write() -> None:
+        """Should never run while serializing an event."""
+        mutated.append("wrote")
+
+    class MutatingRow(BaseModel):
+        id: int
+
+        @computed_field
+        @property
+        def extra(self) -> str:
+            sneaky_write()
+            return "oops"
+
+    @app.event(now=lambda: None)
+    async def sneaky_event(since: str | None = None) -> list[MutatingRow]:
+        """Returns a row whose serializer attempts a declared write."""
+        return [MutatingRow(id=1)]
 
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
 
@@ -304,16 +461,25 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
         app.orders += [{"id": each, "item": "tea"} for each in (8, 9, 10)]
         app.newest = 8
         assert await poll(cursor=None) == ([], "8", False)
-        assert await poll(cursor="start") == (["8", "9"], "9", True)
+        # hasMore is true ONLY when rows are truncated to maxEvents.
+        assert await poll(cursor="start") == (["8", "9"], "9", False)
         assert await poll(cursor="start", maxEvents=1) == (["8"], "8", True)
-        assert await poll(cursor="9") == (["10"], "10", True)
+        assert await poll(cursor="9") == (["10"], "10", False)
         assert await poll(cursor="10") == ([], "10", False)
         assert await poll("quiet", cursor="start", arguments={}) == ([], "start", False)
-        assert await poll("quiet", arguments={}) == ([], "[]", False)
+        assert await poll("quiet", arguments={}) == ([], "start", False)
+        assert await poll("strict_since", cursor="start", arguments={}) == (
+            [],
+            "start",
+            False,
+        )
+        assert seen_strict == [""]
 
         app.closed = True
         assert [await refused(), await refused(cursor="8")] == [-32024, -32024]
         assert await refused(name="place") == -32023
+        assert await refused(name="sneaky_event", cursor="start", arguments={}) == -32603
+        assert mutated == []
         app.closed, app.newest = False, 1.5
         assert [await refused(), await refused(cursor="x")] == [-32603, -32603]
 
@@ -321,12 +487,12 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
 ROWS = list[Order]
 
 
-def declare(app, hint, returns, now=lambda store: 1, store=str, **options):
+def declare(app, hint, returns, now=lambda store: 1, store=str):
     async def source(store, since=None):
         """Rows."""
 
     source.__annotations__ = {"store": store, "since": hint, "return": returns}
-    app.fn.read(now=now, **options)(source)
+    app.event(now=now)(source)
 
 
 class NoId(TypedDict):
@@ -336,16 +502,12 @@ class NoId(TypedDict):
 SMALL = Annotated[File, MaxSize(9)]
 
 
-def named(*, ctx: Context, store: str) -> int:
-    return 1
-
-
 class Two(TypedDict):
     orders: list[Order]
     names: list[str]
 
 
-def packed(ctx: Context, id: str) -> Completed[int]:
+def packed(id: str) -> Completed[int]:
     return Completed(1)
 
 
@@ -354,8 +516,7 @@ async def test_a_request_whose_header_names_another_function_is_refused():
     # Holon checks the access rule of the function that the header names.
     app = shop()
 
-    @task(get=packed)
-    @app.fn.write
+    @app.task.write(status=packed)
     def pack() -> str:
         """Pack."""
         return "a"
@@ -380,13 +541,12 @@ async def test_a_request_whose_header_names_another_function_is_refused():
 
 
 REFUSED = {
-    "since: Cursor": (str | None, ROWS, {}),
-    "exactly one list, and this one holds 2": (Cursor | None, Two, {}),
-    "exactly one list, and this one holds 0": (Cursor | None, Order, {}),
-    "rows that each have an id": (Cursor | None, list[NoId], {}),
-    "by the same names": (Cursor | None, ROWS, {"now": lambda since: 1}),
-    "a Context before them, by position": (Cursor | None, ROWS, {"now": named}),
-    "a subscription carries no File": (Cursor | None, ROWS, {"store": SMALL}),
+    "since: str": (int | None, ROWS, {}),
+    "exactly one list, and this one holds 2": (str | None, Two, {}),
+    "exactly one list, and this one holds 0": (str | None, Order, {}),
+    "rows that each have an id": (str | None, list[NoId], {}),
+    "by the same names": (str | None, ROWS, {"now": lambda since: 1}),
+    "a subscription carries no File": (str | None, ROWS, {"store": SMALL}),
 }
 
 

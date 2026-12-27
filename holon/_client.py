@@ -852,18 +852,18 @@ class _EventTool:
     async def now(self, /, **arguments: Any) -> str:
         return await self._peer.event_now(self._name, arguments)
 
-    def subscribe(
-        self, since: str | None = None, /, **arguments: Any
-    ) -> Subscription[Any]:
-        if since is not None and "since" in arguments:
-            raise TypeError("subscribe() got multiple values for argument 'since'")
-        cursor = arguments.pop("since", since)
-        if not isinstance(cursor, str):
+    def subscribe(self, *cursor: str, **arguments: Any) -> Subscription[Any]:
+        if len(cursor) > 1:
+            raise TypeError(
+                f"subscribe() takes at most 1 positional argument ({len(cursor)} given)"
+            )
+        resume = cursor[0] if cursor else arguments.pop("since", None)
+        if not isinstance(resume, str):
             raise TypeError(
                 "subscribe() requires 'since', a cursor string from now() or an event."
             )
         return self._peer.subscribe_event(
-            self._name, arguments, cursor or "start", self._payload_schema
+            self._name, arguments, resume or "start", self._payload_schema
         )
 
 

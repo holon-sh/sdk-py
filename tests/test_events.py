@@ -299,6 +299,7 @@ async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_co
     app, asked = scripted(
         [active("cur-1"), HOLD],
         [active("cur-1"), happened("2", {"id": 2, "item": "tea"}), HOLD],
+        [active("cur-1"), happened("3", {"id": 3, "item": "jam"}), HOLD],
         [terminated],
     )
     async with served_apps(app, {"shop": await contract(shop())}) as apps:
@@ -306,12 +307,29 @@ async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_co
         assert cursor == "cur-1"
         async with apps.shop.order_placed.subscribe(store="sf", since=cursor) as placed:
             assert (await anext(placed)).data == {"id": 2, "item": "tea"}
+        # Positional cursor leaves a `since` event filter keyword intact in arguments.
+        async with apps.shop.order_placed.subscribe(
+            cursor, since="2026-12-01"
+        ) as filtered:
+            assert (await anext(filtered)).data == {"id": 3, "item": "jam"}
+        for bad_args, bad_kwargs in (
+            (("a", "b"), {}),
+            ((), {"store": "sf"}),
+            ((123,), {"store": "sf"}),
+        ):
+            with pytest.raises(TypeError):
+                apps.shop.order_placed.subscribe(*bad_args, **bad_kwargs)
         with pytest.raises(MCPError, match="Closed"):
             await apps.shop.order_placed.now(store="sf")
     assert asked[0] == {"name": "order_placed", "arguments": {"store": "sf"}}
     assert asked[1] == {
         "name": "order_placed",
         "arguments": {"store": "sf"},
+        "cursor": "cur-1",
+    }
+    assert asked[2] == {
+        "name": "order_placed",
+        "arguments": {"since": "2026-12-01"},
         "cursor": "cur-1",
     }
 

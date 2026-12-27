@@ -47,7 +47,7 @@ _FORM_SETS = frozenset(
     {"content-type", "content-encoding", "content-range", "content-digest"}
     | {"repr-digest"}
 )
-_WITHHELD = ("authorization", "content-type", "cookie", "txn-token")
+_INHERITED = {"accept", "accept-encoding", "connection", "host", "user-agent"}
 
 _FormName = Annotated[str, Field(pattern=r'\A[^\x00-\x1f\x7f-\x9f"\\]+\Z')]
 
@@ -121,6 +121,11 @@ def parse_target(raw: Any) -> Target:
             raise Rejected("its url is not a URL") from None
         if url.scheme not in ("https", "http") or not url.host or url.userinfo:
             raise Rejected("its url is not an absolute https URL without userinfo")
+    if target.expiresAt is not None:
+        try:
+            datetime.fromisoformat(target.expiresAt.upper())
+        except ValueError:
+            raise Rejected("its expiresAt is not a time") from None
     names = [name.lower() for name in target.headers]
     if len({*names}) != len(names):
         raise Rejected("it repeats a header")
@@ -279,7 +284,7 @@ class Transfers:
                 reason = "its target has expired"
                 break
             try:
-                status = await self._attempt(target, file)
+                status, whole = await self._attempt(target, file)
             except (httpx2.HTTPError, OSError) as error:
                 reason = f"the transfer failed ({type(error).__name__})"
                 continue
@@ -287,13 +292,16 @@ class Transfers:
                 reason = str(error)
                 break
             if httpx2.codes.is_success(status):
-                return
+                if whole:
+                    return
+                reason = "the target answered before it had the whole file"
+                continue
             reason = f"the target answered HTTP {status}"
             if status < 500 and status not in (408, 429):
                 break
         raise self._refused(f"{file.name or 'a file'} was not uploaded: {reason}")
 
-    async def _attempt(self, target: Target, file: File) -> int:
+    async def _attempt(self, target: Target, file: File) -> tuple[int, bool]:
         include = target.credentials == "include"
         head, tail, content_type = b"", b"", None
         if target.form is not None:
@@ -320,11 +328,15 @@ class Transfers:
             headers.append((b"Host", named.netloc))
             extensions["sni_hostname"] = named.raw_host.decode()
 
+        whole = False
+
         async def content() -> AsyncIterator[bytes]:
+            nonlocal whole
             yield head
             async for chunk in file.stream():
                 yield chunk
             yield tail
+            whole = True
 
         ours = target.url is None or include
         quiet = _transferring.set(True)
@@ -342,14 +354,13 @@ class Transfers:
                     extensions=extensions,
                     timeout=_TIMEOUT,
                 )
-                for name in {*request.headers} - own:
-                    if name in _WITHHELD or name.startswith("x-holon-"):
-                        del request.headers[name]
+                for name in {*request.headers} - own - _INHERITED:
+                    del request.headers[name]
                 response = await client.send(
                     request, stream=True, auth=None, follow_redirects=False
                 )
                 await response.aclose()
-                return response.status_code
+                return response.status_code, whole
         finally:
             _transferring.reset(quiet)
 

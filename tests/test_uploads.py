@@ -25,6 +25,7 @@ from starlette.responses import RedirectResponse, Response
 from starlette.routing import Route
 
 from holon._client import Link
+from holon._files import repeatable
 from holon._uploads import Rejected, Transfers, parse_target
 from holon.app import Accept, App, File, MaxSize, ToolCallError, ToolError, ask
 from holon.testing import accept, connect
@@ -438,7 +439,7 @@ async def test_a_call_that_fails_after_its_upload_may_have_run():
 
 @asynchronous
 async def test_a_path_is_under_the_apps_address_and_gets_credentials_only_if_asked():
-    secret = {"Authorization": "Bearer t", "Cookie": "a=b", "Txn-Token": "x"}
+    secret = {"Authorization": "Bearer t", "Cookie": "a=b", "X-Api-Key": "x"}
     for credentials, seen in [("omit", False), ("include", True)]:
         target = {"fileId": "file-1", "path": "/up/1", "credentials": credentials}
         replies = [request_for(target), DONE]
@@ -475,6 +476,7 @@ async def test_a_path_is_under_the_apps_address_and_gets_credentials_only_if_ask
         {"other": 1},
         {"expiresAt": "2026-11-04T18:30:00"},
         {"expiresAt": "2026-11-04"},
+        {"expiresAt": "2026-99-04T18:30:00Z"},
         {"headers": {"Cookie": "a"}},
         {"headers": {"authorization": "a"}},
         {"headers": {"Sec-Fetch": "a"}},
@@ -624,3 +626,62 @@ async def test_storage_changes_neither_defaults_nor_numbers():
                 assert await client.call(load, small, -0.0) == size + len(BIG)
             assert await client.call(scaled, -0.0) == "-0.0"
     assert seen == ["-0.0", "-0.0"]
+
+
+@asynchronous
+async def test_a_state_that_expires_while_the_storage_answers_runs_nothing(monkeypatch):
+    async with Bucket().open() as bucket:
+        app, _, ran = importing(bucket)
+        async with connect(app) as connected:
+            call, arguments = Raw(connected), {"table": described()}
+            state = (await call(arguments))["result"]["requestState"]
+            bucket.kept[bucket.issued[0][0]] = BIG
+            now = datetime.now(UTC).timestamp()
+
+            async def slow(key, expires_at):
+                monkeypatch.setattr("time.time", lambda: now + 1801)
+                return True
+
+            async def down(key):
+                raise OSError("down")
+
+            with monkeypatch.context() as patched:
+                patched.setattr(bucket, "find", down)
+                result = (await call(arguments, state))["result"]
+                assert result["isError"]
+                assert "could not be asked" in result["content"][0]["text"]
+            monkeypatch.setattr(bucket, "consume", slow)
+            assert (await call(arguments, state))["error"]["code"] == -32602
+    assert ran == []
+
+
+@asynchronous
+async def test_a_success_before_the_whole_file_is_sent_does_not_count():
+    sent = []
+
+    class Early(httpx2.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            body = aiter(request.stream)
+            sent.append(await anext(body))
+            if len(sent) == 2:
+                sent.extend([chunk async for chunk in body])
+            return httpx2.Response(204)
+
+    url = httpx2.URL("https://app.example/mcp")
+    target = {"fileId": "f", "path": "/a", "credentials": "omit"}
+    transfers = Transfers(
+        "shop.load", url, None, lambda: httpx2.AsyncClient(transport=Early()), None
+    )
+    await transfers.send([target], {"f": File(b"hi")})
+    assert b"".join(sent) == b"hi"
+
+
+@asynchronous
+async def test_a_watched_file_is_read_in_parts(tmp_path):
+    path = tmp_path / "big.csv"
+    path.write_bytes(BIG)
+    kept = repeatable({"table": File(path)})["table"]
+    for _ in range(2):
+        chunks = [chunk async for chunk in kept.stream()]
+        assert len(chunks) > 1
+        assert b"".join(chunks) == BIG

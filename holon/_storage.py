@@ -234,10 +234,12 @@ class Uploads:
                 file = await self._storage.find(key)
             except Exception:
                 _logger.exception("The storage could not say whether a file arrived.")
-                file = None
+                return _refused(
+                    f"This retry of {tool.name} ran nothing: the storage could not be asked for the file {file_id}."
+                )
             if file is None or file.size != size:
                 return _refused(
-                    f"{tool.name} did not run: the file {file_id} did not arrive whole."
+                    f"This retry of {tool.name} ran nothing: the file {file_id} did not arrive whole."
                 )
             found[file_id] = file
         hints = tool.annotations
@@ -245,6 +247,8 @@ class Uploads:
         if not repeats and not await self._storage.consume(
             record["nonce"], _at(until + 1)
         ):
+            raise _invalid_state()
+        if time.time() >= until:
             raise _invalid_state()
         params = {**(ctx.params or {})}
         del params["requestState"]

@@ -346,7 +346,11 @@ class _Kept(File):
         return True
 
     async def stream(self) -> AsyncIterator[bytes]:
-        yield await self.read()
+        if not self._file.rereadable:
+            yield await self.read()
+            return
+        async for chunk in self._file.stream():
+            yield chunk
 
     async def read(self) -> bytes:
         if self._raw is None:

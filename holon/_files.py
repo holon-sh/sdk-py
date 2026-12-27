@@ -12,6 +12,8 @@ import json
 import mimetypes
 import os
 import re
+import tempfile
+import weakref
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
 from contextvars import ContextVar
@@ -23,6 +25,7 @@ from urllib.parse import quote, unquote
 from uuid import uuid4
 
 import anyio
+import anyio.to_thread
 from mcp import Client
 from mcp.client.extension import advertise
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
@@ -339,23 +342,29 @@ class _Kept(File):
     def __init__(self, file: File) -> None:
         vars(self).update(vars(file))
         self._file = file
-        self._raw: bytes | None = None
+        self._copy: tempfile.SpooledTemporaryFile[bytes] | None = None
 
     @property
     def rereadable(self) -> bool:
         return True
 
     async def stream(self) -> AsyncIterator[bytes]:
-        if not self._file.rereadable:
-            yield await self.read()
-            return
-        async for chunk in self._file.stream():
+        kept = self._copy
+        if kept is None:
+            kept = tempfile.SpooledTemporaryFile(max_size=_MOST_INLINE)  # noqa: SIM115
+            weakref.finalize(self, kept.close)
+            async for chunk in self._file.stream():
+                await anyio.to_thread.run_sync(kept.write, chunk)
+            self._copy = kept
+        at = 0
+        while chunk := await anyio.to_thread.run_sync(_part, kept, at):
+            at += len(chunk)
             yield chunk
 
-    async def read(self) -> bytes:
-        if self._raw is None:
-            self._raw = await self._file.read()
-        return self._raw
+
+def _part(kept: tempfile.SpooledTemporaryFile[bytes], at: int) -> bytes:
+    kept.seek(at)
+    return kept.read(_CHUNK)
 
 
 def repeatable(arguments: Mapping[str, Any]) -> dict[str, Any]:

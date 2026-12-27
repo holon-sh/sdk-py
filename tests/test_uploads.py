@@ -677,14 +677,23 @@ async def test_a_success_before_the_whole_file_is_sent_does_not_count():
 
 
 @asynchronous
-async def test_a_watched_file_is_read_in_parts(tmp_path):
+@pytest.mark.parametrize("once", [False, True])
+async def test_a_watched_file_keeps_its_first_contents_and_is_read_in_parts(
+    tmp_path, once
+):
     path = tmp_path / "big.csv"
     path.write_bytes(BIG)
-    kept = repeatable({"table": File(path)})["table"]
+
+    async def chunks():
+        yield BIG
+
+    file = File(chunks(), size=len(BIG)) if once else File(path)
+    kept = repeatable({"table": file})["table"]
     for _ in range(2):
-        chunks = [chunk async for chunk in kept.stream()]
-        assert len(chunks) > 1
-        assert b"".join(chunks) == BIG
+        parts = [chunk async for chunk in kept.stream()]
+        assert len(parts) > 1
+        assert b"".join(parts) == BIG
+        path.unlink(missing_ok=True)
 
 
 @asynchronous

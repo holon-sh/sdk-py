@@ -307,9 +307,9 @@ async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_co
         assert cursor == "cur-1"
         async with apps.shop.order_placed.subscribe(store="sf", since=cursor) as placed:
             assert (await anext(placed)).data == {"id": 2, "item": "tea"}
-        # Positional cursor leaves a `since` event filter keyword intact in arguments.
+        # Positional cursor leaves `since` and `self` event filter keywords intact in arguments.
         async with apps.shop.order_placed.subscribe(
-            cursor, since="2026-12-01"
+            cursor, since="2026-12-01", self="me"
         ) as filtered:
             assert (await anext(filtered)).data == {"id": 3, "item": "jam"}
         for bad_args, bad_kwargs in (
@@ -329,7 +329,7 @@ async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_co
     }
     assert asked[2] == {
         "name": "order_placed",
-        "arguments": {"since": "2026-12-01"},
+        "arguments": {"since": "2026-12-01", "self": "me"},
         "cursor": "cur-1",
     }
 

@@ -298,7 +298,7 @@ class TaskFn(Generic[P, Out]):
         self.__holon__ = tool
         functools.update_wrapper(self, function)
 
-    async def start(self, *args: P.args, **kwargs: P.kwargs) -> str:
+    async def start(self, /, *args: P.args, **kwargs: P.kwargs) -> str:
         """Start the task locally and return its raw id."""
         if self._confirmed:
             _refuse(
@@ -310,7 +310,7 @@ class TaskFn(Generic[P, Out]):
             raise TypeError("with task, return the id of the task that began.")
         return raw_id
 
-    async def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Out:
+    async def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> Out:
         """Start the task and poll ``status`` until it finishes, returning its completed value."""
         raw_id = await self.start(*args, **kwargs)
         running_name = f"{self.__name__}'s status"

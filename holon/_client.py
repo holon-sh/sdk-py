@@ -852,7 +852,7 @@ class _EventTool:
     async def now(self, /, **arguments: Any) -> str:
         return await self._peer.event_now(self._name, arguments)
 
-    def subscribe(self, *cursor: str, **arguments: Any) -> Subscription[Any]:
+    def subscribe(self, /, *cursor: str, **arguments: Any) -> Subscription[Any]:
         if len(cursor) > 1:
             raise TypeError(
                 f"subscribe() takes at most 1 positional argument ({len(cursor)} given)"

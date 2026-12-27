@@ -16,7 +16,7 @@ from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
@@ -202,13 +202,23 @@ def marks_file(schema: object) -> bool:
     return isinstance(schema, list) and any(map(marks_file, schema))
 
 
+class _Digest(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    algorithm: Literal["sha-256"]
+    value: str
+
+
 class _FileInput(BaseModel):
+    """https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#file-arguments"""
+
     model_config = ConfigDict(strict=True)
 
     id: Annotated[str, Field(min_length=1, max_length=128)]
-    name: str | None = None
+    name: str = ""
     mimeType: str
     size: Annotated[int, Field(ge=0)]
+    digest: _Digest = Field(default=cast(Any, None))
     data: str = ""
 
 

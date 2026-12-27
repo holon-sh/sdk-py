@@ -148,6 +148,10 @@ async def test_a_file_is_refused_before_its_caller_is_asked_anything():
             entry(size=4),
             entry(b"x" * 17),
             entry(name="q3.pdf", mimeType="application/pdf"),
+            entry(name=None),
+            entry(digest=None),
+            entry(digest={"algorithm": "sha-256"}),
+            entry(digest={"algorithm": "md5", "value": "kAFQmDzST7DWlj99KOF_cg"}),
         )
         for arguments in [
             *({"table": bad, "more": {}} for bad in bad_tables),

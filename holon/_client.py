@@ -64,7 +64,7 @@ from holon._context import (
 )
 from holon._errors import ToolCallError, error_text
 from holon._events import Event, ListedEvent, Subscription
-from holon._files import FILES, Written, extract_files, repeatable
+from holon._files import FILES, Prepared, Written, extract_files, repeatable
 from holon._generated import (
     RESERVED,
     definition,
@@ -86,6 +86,7 @@ from holon._tasks import (
     Working,
     WorkingTask,
 )
+from holon._uploads import Transfers, upload_request
 from holon._watch import CHANGES, WatchStream
 
 __all__ = [
@@ -137,6 +138,11 @@ class Binding(TypedDict):
 
     endpoint: str
     http_client: NotRequired[Callable[[], httpx2.AsyncClient]]
+    file_origins: NotRequired[Sequence[str]]
+    """The only origins whose URLs get a file. Any public https origin does if this is not given.
+
+    https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#server-directed-requests
+    """
 
 
 class CompleteResult(Protocol[Output_co]):
@@ -304,6 +310,13 @@ def _error_result(message: str) -> types.CallToolResult:
     )
 
 
+def _unknown(label: str, reason: object) -> ToolError:
+    """https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#repeated-retries"""
+    return ToolError(
+        f"{label} may have run: its files were uploaded, but then the call failed: {reason}"
+    )
+
+
 @dataclass(frozen=True)
 class _Peer:
     link: Link
@@ -408,14 +421,15 @@ class _Peer:
         state: str | None,
     ) -> Reply:
         options, label = self.link._options, f"{self.name}.{name}"
-        answered, refreshed, ready = 0, False, False
+        answered, refreshed, uploaded = 0, False, False
+        prepared: Prepared | None = None
         while True:
             try:
-                if not ready:
-                    arguments, ready = await written.inlined(client, label)
+                if prepared is None or not prepared.ready:
+                    prepared = await written.prepared(client, label)
                 params = types.CallToolRequestParams(
                     name=name,
-                    arguments=arguments,
+                    arguments=prepared.arguments,
                     input_responses=responses,
                     request_state=state,
                     _meta=options.meta,
@@ -430,7 +444,24 @@ class _Peer:
                         if tool.name == name:
                             break
                     continue
+                if uploaded:
+                    raise _unknown(label, error) from error
                 raise
+            except Exception as error:
+                if uploaded:
+                    raise _unknown(label, error) from error
+                raise
+            if (targets := upload_request(result)) is not None:
+                assert isinstance(result, types.InputRequiredResult)
+                if uploaded:
+                    raise _unknown(label, "the app asked for its files a second time")
+                if result.input_requests is not None or result.request_state is None:
+                    raise ToolError(
+                        f"{label} did not run: the app asked for its files in a way that MCP does not allow"
+                    )
+                await self._transfers(label).send(targets, prepared.owed)
+                uploaded, responses, state = True, None, result.request_state
+                continue
             if (
                 not options.elicit
                 or answered >= 10
@@ -448,6 +479,15 @@ class _Peer:
                 if isinstance(req, types.ElicitRequest)
             }
             state = result.request_state
+
+    def _transfers(self, label: str) -> Transfers:
+        binding = self._binding()
+        return Transfers(
+            label,
+            httpx2.URL(binding["endpoint"]),
+            binding["http_client"],
+            binding.get("file_origins"),
+        )
 
     def effect_of(self, name: str) -> _Effect | None:
         if (effect := self.marks(name).get("effect")) in _RANK:

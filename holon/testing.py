@@ -14,7 +14,7 @@ import builtins
 import dataclasses
 import inspect
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from types import EllipsisType
@@ -191,6 +191,7 @@ class Connected:
     _caller: Caller | None = None
     _elicit: Elicit | None = None
     _confirm: tuple[str, str | None] | None = None
+    _file_origins: Sequence[str] = ()
 
     def as_(
         self, principal: Who | None, *, caller: Caller | None | EllipsisType = ...
@@ -329,7 +330,11 @@ class Connected:
     @property
     def binding(self) -> Binding:
         """Connection settings that reach this app as this identity, for a client's ``bindings``."""
-        return {"endpoint": _ENDPOINT, "http_client": self._http}
+        return {
+            "endpoint": _ENDPOINT,
+            "http_client": self._http,
+            "file_origins": self._file_origins,
+        }
 
     @asynccontextmanager
     async def client(self) -> AsyncIterator[Client]:
@@ -387,6 +392,7 @@ async def connect(
     *,
     principal: Who | None = None,
     caller: Caller | None = None,
+    file_origins: Sequence[str] = (),
 ) -> AsyncIterator[Connected]:
     """Serve ``app`` over Holon's ASGI stack and yield a connected test client."""
     server, offered = (app.server, app._tools) if isinstance(app, App) else (app, {})
@@ -396,7 +402,9 @@ async def connect(
     try:
         async with server.session_manager.run():
             try:
-                yield Connected(asgi, offered, principal, caller)
+                yield Connected(
+                    asgi, offered, principal, caller, _file_origins=file_origins
+                )
             except BaseException as error:  # noqa: BLE001
                 failure = error
     finally:

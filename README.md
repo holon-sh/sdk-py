@@ -94,6 +94,28 @@ await apps.using(elicit=ask).slack.post_message(channel=channel, text=text)
 call = apps.slack.post_message.prepare(channel=channel, text=text)
 ```
 
+### Taking large files
+
+A `File` goes in the call itself, which suits small ones. Give the app a `Storage`, and callers upload what does not fit in 1 MiB to it by URL, as [MCP's files extension](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#uploads) describes. The function does not run until its files have arrived whole:
+
+```python
+# shop/server.py
+from typing import Annotated
+
+from bucket import Bucket
+from holon.app import App, File, MaxSize
+
+app = App(storage=Bucket())
+
+
+@app.fn.write
+async def import_orders(orders: Annotated[File, MaxSize(150 << 20)]) -> int:
+    """Import orders from a CSV."""
+    return (await orders.read()).count(b"\n")
+```
+
+`Bucket` is the app's own class, with the three methods of `holon.app.Storage`: `issue` returns a signed URL, `find` returns the file that was written, and `consume` records that a call was used. Callers pass a `File` as before.
+
 ### Starting long work
 
 A call lasts as long as its caller waits. For work that should go on without the caller, declare `@app.task.read` or `@app.task.write` with a `status` callback (and optional `cancel`):

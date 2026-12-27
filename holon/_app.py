@@ -116,6 +116,7 @@ from holon._files import (
 )
 from holon._generated import RESERVED, resolved, rows
 from holon._serving import Changes, Draining, named, until_the_caller_expires
+from holon._storage import TTL, Storage, Uploads, equal_numbers
 from holon._tasks import (
     TASKS,
     Cancelled,
@@ -1273,7 +1274,8 @@ class App:
     ``page`` is the directory of the app's built page, which functions declared with ``page=True``
     show. ``lifespan`` runs around the time the app is served. Omitted ``name``, ``version``,
     ``description``, ``title``, and ``website_url`` come from the nearest ``server.json``, in the
-    caller's directory or one above it.
+    caller's directory or one above it. ``storage`` takes the files that are too large to send in a
+    call: https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#uploads
     """
 
     def __init__(
@@ -1288,6 +1290,7 @@ class App:
         website_url: str | None = None,
         icons: list[Icon] | None = None,
         lifespan: "Callable[[App], AbstractAsyncContextManager[Any]] | None" = None,
+        storage: Storage | None = None,
     ) -> None:
         metadata = {
             "name": name,
@@ -1324,6 +1327,7 @@ class App:
             "icons": icons,
         }
         self._lifespan = lifespan
+        self._storage = storage
         self._tools: dict[str, Tool] = {}
         self._events: dict[str, _EventSource] = {}
         self._changes = Changes()
@@ -1418,9 +1422,12 @@ class App:
             )
             extensions.append(apps)
         lifespan, tools = self._lifespan, list(self._tools.values())
+        storage = self._storage
         if any(marks_file(tool.parameters) for tool in tools):
-            extensions.append(files := Files(tools))
+            extensions.append(files := Files(tools, uploads=storage is not None))
             middleware.append(files.list_tools)
+            if storage is not None:
+                middleware.append(Uploads(storage, tools, files.max_inline))
         if self._events:
             extensions.append(_Events(self._events))
         if starting := {
@@ -1437,9 +1444,13 @@ class App:
             middleware=middleware,
             subscriptions=self._changes,
             request_state_security=RequestStateSecurity(
-                keys=[os.urandom(32)], bind_principal=_who
+                keys=[os.urandom(32)],
+                bind_principal=_who,
+                ttl=600.0 if storage is None else TTL,
             ),
         )
+        if storage is not None:
+            server.middleware.insert(0, equal_numbers)
         server.page = page
         server._draining = self._draining
         return server

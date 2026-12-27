@@ -14,6 +14,8 @@ import os
 import re
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -49,8 +51,9 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema, PydanticSerializationError, core_schema, to_json
 
 EXTENSION = "io.modelcontextprotocol/files"
-FILES = advertise(EXTENSION)
+FILES = advertise(EXTENSION, {"upload": {}})
 _CHUNK = 1 << 16
+_MOST_INLINE = 1 << 20
 # Folders and Windows drives, and a name that is itself a folder.
 _FOLDER = re.compile(r"\A(.*[/\\])?([A-Za-z]:)*(\.\.?\Z)?", re.DOTALL)
 
@@ -104,6 +107,10 @@ class File:
     def __deepcopy__(self, memo: dict[Any, Any]) -> File:
         # ``unread`` and ``repeatable`` put in the memo what stands for each file in their copy.
         return memo[File](self) if File in memo else copy.copy(self)
+
+    @property
+    def rereadable(self) -> bool:
+        return not isinstance(self._source, AsyncIterable)
 
     async def stream(self) -> AsyncIterator[bytes]:
         """Yield the file's bytes. Raises ``ToolError`` if there are not exactly ``size``."""
@@ -222,8 +229,25 @@ class _FileInput(BaseModel):
     data: str = ""
 
 
+arrived: ContextVar[Mapping[str, File] | None] = ContextVar(
+    "holon_files_arrived", default=None
+)
+
+
 def _received(value: Any, info: core_schema.ValidationInfo) -> File:
     sent = _FileInput.model_validate(value)
+    if (
+        sent.size
+        and "data" not in sent.model_fields_set
+        and (uploaded := arrived.get()) is not None
+    ):
+        if isinstance(info.context, Counter) and info.context[sent.id]:
+            raise ValueError("two files share an id")
+        file = File(b"", name=sent.name, mime_type=sent.mimeType)
+        file.size = sent.size
+        kept = uploaded.get(sent.id)
+        file._source = Owed(sent.id) if kept is None else kept._source
+        return file
     raw = base64.b64decode(sent.data, validate=True)
     if len(raw) != sent.size:
         raise ValueError(f"the file needs its {sent.size} bytes in data, as base64")
@@ -313,6 +337,13 @@ class _Kept(File):
         self._file = file
         self._raw: bytes | None = None
 
+    @property
+    def rereadable(self) -> bool:
+        return True
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        yield await self.read()
+
     async def read(self) -> bytes:
         if self._raw is None:
             self._raw = await self._file.read()
@@ -323,6 +354,13 @@ def repeatable(arguments: Mapping[str, Any]) -> dict[str, Any]:
     """Return a copy of the arguments to send more than once, though a file's source may give its bytes once."""
     memo: dict[Any, Any] = {File: _Kept}
     return copy.deepcopy(dict(arguments), memo)
+
+
+@dataclass(frozen=True)
+class Prepared:
+    arguments: dict[str, Any]
+    owed: dict[str, File]
+    ready: bool
 
 
 class Written:
@@ -345,15 +383,17 @@ class Written:
         arguments: dict[str, Any] = json.loads(self._json)
         return arguments
 
-    async def inlined(self, client: Client, label: str) -> tuple[dict[str, Any], bool]:
-        """Return the arguments, and whether their files have their bytes.
+    async def prepared(self, client: Client, label: str) -> Prepared:
+        """Return the arguments to send, with the bytes of the files that fit in them.
 
         The files go without them while Holon's gateway still wants an account connected or an app
         allowed (codes 1001 and 1002), because it asks the person only in answer to a tool call.
+
+        https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#capabilities
         """
         if not self._files:
-            return self.alone(label), True
-        ready = True
+            return Prepared(self.alone(label), {}, True)
+        settings: Mapping[str, Any] | None = None
         try:
             server = await client.session.send_request(
                 DiscoverRequest(), DiscoverResult
@@ -361,31 +401,52 @@ class Written:
         except MCPError as error:
             if error.error.code not in (1001, 1002):
                 raise
-            ready = False
         else:
             if (settings := declared(server.capabilities)) is None:
                 raise ToolError(
                     f"{label} did not run: the server does not accept file arguments"
                 )
-            most = settings.get("maxInlineBytes")
-            limit = most if isinstance(most, int | float) else 0
-            if sum(file.size for file in self._files.values()) > limit:
-                raise ToolError(
-                    f"{label} did not run: its files are over {limit} bytes, the most the app takes"
-                )
+        inline = self._fitting(settings, label) if settings is not None else set()
         sent: dict[str, dict[str, Any]] = {}
+        owed: dict[str, File] = {}
         for i, (key, file) in enumerate(self._files.items(), 1):
-            sent[key] = described(file, f"file-{i}")
-            if ready:
+            sent[key] = entry = described(file, f"file-{i}")
+            if settings is None:
+                continue
+            if key in inline:
                 raw = await file.read()
-                value = b64url(hashlib.sha256(raw).digest())
-                sent[key]["digest"] = {"algorithm": "sha-256", "value": value}
+                digest = hashlib.sha256(raw)
                 if raw:
-                    sent[key]["data"] = base64.b64encode(raw).decode()
+                    entry["data"] = base64.b64encode(raw).decode()
+            else:
+                owed[entry["id"]] = file
+                if not file.rereadable:
+                    continue
+                digest = hashlib.sha256()
+                async for chunk in file.stream():
+                    digest.update(chunk)
+            value = b64url(digest.digest())
+            entry["digest"] = {"algorithm": "sha-256", "value": value}
         arguments: dict[str, Any] = json.loads(
             self._json, object_hook=lambda v: sent.get(str(v.get("id")), v)
         )
-        return arguments, ready
+        return Prepared(arguments, owed, settings is not None)
+
+    def _fitting(self, settings: Mapping[str, Any], label: str) -> set[str]:
+        most = settings.get("maxInlineBytes")
+        limit = left = most if isinstance(most, int | float) else 0
+        inline = set[str]()
+        for key, file in sorted(self._files.items(), key=lambda each: each[1].size):
+            if file.size <= left:
+                left -= file.size
+                inline.add(key)
+        if len(inline) < len(self._files) and not isinstance(
+            settings.get("upload"), dict
+        ):
+            raise ToolError(
+                f"{label} did not run: its files are over {limit} bytes, the most the app takes"
+            )
+        return inline
 
 
 def extract_files(result: CallToolResult) -> list[File]:
@@ -408,6 +469,23 @@ def extract_files(result: CallToolResult) -> list[File]:
 class _Unread:
     def __aiter__(self) -> AsyncIterator[bytes]:
         raise RuntimeError("Only the function itself can read its files.")
+
+
+class Owed(_Unread):
+    def __init__(self, file_id: str) -> None:
+        self.file_id = file_id
+
+
+def held(arguments: dict[str, Any]) -> list[File]:
+    found: list[File] = []
+
+    def note(file: File) -> File:
+        found.append(file)
+        return file
+
+    memo: dict[Any, Any] = {File: note}
+    copy.deepcopy(arguments, memo)
+    return found
 
 
 def unread(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -504,13 +582,17 @@ def without_files(schema: Mapping[str, Any]) -> dict[str, Any] | None:
 class Files(Extension):
     identifier = EXTENSION
 
-    def __init__(self, tools: Iterable[Tool]) -> None:
+    def __init__(self, tools: Iterable[Tool], *, uploads: bool = False) -> None:
         schemas = {t.name: t.parameters for t in tools if marks_file(t.parameters)}
-        self._max_inline = max(map(inline_bytes, schemas.values()), default=0)
+        self._uploads = uploads
+        self.max_inline = max(map(inline_bytes, schemas.values()), default=0)
+        if uploads:
+            self.max_inline = min(self.max_inline, _MOST_INLINE)
         self._without = {name: without_files(s) for name, s in schemas.items()}
 
     def settings(self) -> dict[str, Any]:
-        return {"maxInlineBytes": self._max_inline}
+        settings: dict[str, Any] = {"maxInlineBytes": self.max_inline}
+        return {"upload": {}, **settings} if self._uploads else settings
 
     async def list_tools(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext

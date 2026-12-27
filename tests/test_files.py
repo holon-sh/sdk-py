@@ -585,7 +585,7 @@ async def test_a_file_is_sent_wherever_the_arguments_hold_one():
 async def test_a_call_whose_file_cannot_be_sent_does_not_run():
     for settings, reason in [
         (None, "does not accept file arguments"),
-        ({"upload": {}}, "over 0 bytes"),
+        ({}, "over 0 bytes"),
         ({"maxInlineBytes": 1}, "over 1 bytes"),
     ]:
         received = []

@@ -601,12 +601,11 @@ class _Peer:
             if payload_schema is not None
             else None
         )
+        opening = partial(self.events, name, clean)
+        polling = partial(self.event_poll, name, clean)
         return Subscription[Any](
             label,
-            partial(self.events, name, clean),
-            partial(self.event_poll, name, clean),
-            self.changes,
-            cursor,
+            partial(_events.drive, label, opening, polling, self.changes, cursor),
             check,
             self.link.timeout,
         )

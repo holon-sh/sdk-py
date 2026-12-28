@@ -3,15 +3,12 @@
 import asyncio
 import gc
 import random
-import weakref
-from contextlib import suppress
 from typing import Annotated, NotRequired
 
 import httpx2
 import pytest
-from generated import contract, index
+from generated import contract
 from helpers import (
-    IDENTITY,
     asynchronous,
     behind_holon,
     mcp_request,
@@ -31,7 +28,6 @@ from pydantic import BaseModel, computed_field
 from relay import Happened, Poll, Polled
 from typing_extensions import TypedDict
 
-from holon._client import Link
 from holon._events import EventsListRequest, EventsPage
 from holon._tasks import TASKS
 from holon._watch import CHANGES
@@ -139,17 +135,15 @@ async def test_direct_poll_fallback_and_event_only_app_changes():
         """Orders placed."""
         return rows if since is None else [r for r in rows if r["id"] > int(since)]
 
-    async with served(_asgi(Serve(app.server))) as origin:
-        # Verify holon://changes works on an event-only app (0 tools).
-        async with (
-            Client(f"{origin}/mcp", mode=LATEST_PROTOCOL_VERSION) as client,
-            client.listen(resource_subscriptions=[CHANGES]) as notices,
-        ):
-            assert notices.honored.resource_subscriptions == [CHANGES]
-            assert (await client.list_tools()).tools == []
+    async with (
+        Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client,
+        client.listen(resource_subscriptions=[CHANGES]) as notices,
+    ):
+        assert notices.honored.resource_subscriptions == [CHANGES]
+        assert (await client.list_tools()).tools == []
 
-        link = Link(IDENTITY, {"only": {"endpoint": f"{origin}/mcp"}})
-        apps = index(link, {"only": await contract(app)})
+    server = _asgi(Serve(app.server))
+    async with served_apps(server, {"only": await contract(app)}) as apps:
         cursor = await apps.only.order_placed.now(store="sf")
         assert cursor == "start"
 
@@ -159,14 +153,10 @@ async def test_direct_poll_fallback_and_event_only_app_changes():
             await app.changed()
 
         adder = asyncio.create_task(add_later())
-        seen = []
-        async for event in apps.only.order_placed.subscribe(store="sf", since=cursor):
-            seen.append((event.id, event.cursor, event.data))
-            break
+        async with apps.only.order_placed.subscribe(store="sf", since=cursor) as placed:
+            event = await anext(placed)
+        assert (event.id, event.cursor, event.data) == ("1", "1", rows[0])
         await adder
-        gc.collect()
-        await asyncio.sleep(0.02)
-        assert seen == [("1", "1", {"id": 1, "item": "tea"})]
 
 
 def scripted(*streams):
@@ -259,38 +249,25 @@ async def test_a_subscription_that_cannot_begin_is_raised():
         assert len(asked) == 1
 
 
+@pytest.mark.parametrize("polled", [False, True])
 @asynchronous
-async def test_a_subscription_that_nothing_holds_is_closed():
-    # Stream-based subscription abandoned without async with is collected and cancelled.
-    stream_app, _ = scripted([active("a"), happened("1", 1), HOLD])
-    async with served_apps(stream_app, {"shop": []}) as apps:
-        placed = apps.shop.events.subscribe("order_placed")
-        assert (await anext(placed)).id == "1"
-        ref, reading = weakref.ref(placed), placed._reading
-        del placed
-        gc.collect()
-        assert ref() is None
-        with suppress(asyncio.CancelledError):
-            await asyncio.wait_for(reading, 2.0)
-        assert reading.cancelled()
-
-    # Direct-poll subscription abandoned after breaking from a bare async for also cancels cleanly.
-    poll_app = shop()
-    poll_app.orders.append({"id": 1, "item": "tea"})
-    async with served(_asgi(Serve(poll_app.server))) as origin:
-        link = Link(IDENTITY, {"shop": {"endpoint": f"{origin}/mcp"}})
-        apps = index(link, {"shop": await contract(poll_app)})
+async def test_a_subscription_that_nothing_holds_is_closed(polled):
+    stream, _ = scripted([active("a"), happened("1", {"id": 1, "item": "tea"}), HOLD])
+    app = shop()
+    app.orders.append({"id": 1, "item": "tea"})
+    server = _asgi(Serve(app.server)) if polled else stream
+    async with served_apps(server, {"shop": await contract(app)}) as apps:
+        before = asyncio.all_tasks()
         placed = apps.shop.order_placed.subscribe(store="sf", since="start")
         async for event in placed:
             assert event.id == "1"
             break
-        ref, reading = weakref.ref(placed), placed._reading
+        assert asyncio.all_tasks() - before
         del placed
         gc.collect()
-        assert ref() is None
-        with suppress(asyncio.CancelledError):
-            await asyncio.wait_for(reading, 2.0)
-        assert reading.cancelled()
+        async with asyncio.timeout(2):
+            while asyncio.all_tasks() - before:
+                await asyncio.sleep(0.01)
 
 
 @asynchronous

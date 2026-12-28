@@ -5,7 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+)
 from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass
 from typing import Annotated, Any, Generic, Literal, Self, TypeVar
@@ -132,6 +138,7 @@ Frames = AsyncIterator[JSONRPCNotification]
 Opening = Callable[[str | None], AbstractAsyncContextManager[Frames]]
 Polling = Callable[[str | None], Awaitable[PolledEvents]]
 _Next = Event[Any] | None
+_Open = tuple[MemoryObjectReceiveStream[_Next], asyncio.Task[Exception]]
 
 
 async def initial_cursor(name: str, opening: Opening, timeout: float | None) -> str:
@@ -154,15 +161,15 @@ async def initial_cursor(name: str, opening: Opening, timeout: float | None) -> 
     raise RuntimeError(f"{name}: event stream closed before becoming active.")
 
 
-async def _drive(
+async def drive(
     name: str,
     opening: Opening,
     polling: Polling,
     open_notices: Callable[[], Notices],
     cursor: str | None,
     send: MemoryObjectSendStream[_Next],
-) -> Exception | None:
-    """Standalone reader coroutine holding no reference to ``Subscription``."""
+) -> Exception:
+    """Hands over events until an error ends them, which it returns. It holds no reference to the ``Subscription``."""
     active = False
 
     async def hand_over(at: str | None, event: Event[Any] | None) -> None:
@@ -209,7 +216,7 @@ async def _drive(
                         _Problem.model_validate(params).error
                     )
 
-    async def poll_direct() -> Exception | None:
+    async def poll_direct() -> Exception:
         woken = asyncio.Event()
         listening = asyncio.create_task(_listen(open_notices, woken))
         waits = Waits()
@@ -236,22 +243,18 @@ async def _drive(
             await asyncio.wait([listening])
 
     waits = Waits()
-    async with send:
-        while True:
-            started, active = asyncio.get_running_loop().time(), False
-            try:
-                async with opening(cursor) as frames:
-                    if (ended := await relay(frames)) is not None:
-                        return ended
-            except Exception as error:  # noqa: BLE001
-                if (
-                    isinstance(error, MCPError)
-                    and error.error.code == METHOD_NOT_FOUND
-                ):
-                    return await poll_direct()
-                if not passing(error):
-                    return error
-            await waits.next(since=started if active else None)
+    while True:
+        started, active = asyncio.get_running_loop().time(), False
+        try:
+            async with opening(cursor) as frames:
+                if (ended := await relay(frames)) is not None:
+                    return ended
+        except Exception as error:  # noqa: BLE001
+            if isinstance(error, MCPError) and error.error.code == METHOD_NOT_FOUND:
+                return await poll_direct()
+            if not passing(error):
+                return error
+        await waits.next(since=started if active else None)
 
 
 class Subscription(Generic[Row]):
@@ -265,69 +268,32 @@ class Subscription(Generic[Row]):
     def __init__(
         self,
         name: str,
-        opening: Opening,
-        polling: Polling,
-        open_notices: Callable[[], Notices],
-        cursor: str | None,
+        drive: Callable[
+            [MemoryObjectSendStream[_Next]], Coroutine[Any, Any, Exception]
+        ],
         check: Callable[[Any], None] | None,
         timeout: float | None,
     ) -> None:
-        self._name = name
-        self._opening = opening
-        self._polling = polling
-        self._open_notices = open_notices
-        self._cursor = cursor
-        self._check = check
+        self._name, self._drive, self._check = name, drive, check
         self._timeout = timeout
-        self._ahead: MemoryObjectReceiveStream[_Next] | None = None
-        self._reading: asyncio.Task[Exception | None] | None = None
-        self._forgotten: weakref.finalize[..., Any] | None = None
-        self._active = self._closed = self._raised = False
+        self._open: _Open | None = None
+        self._active = self._closed = False
 
     def __aiter__(self) -> Self:
         return self
 
-    def _start(self) -> MemoryObjectReceiveStream[_Next]:
-        if self._ahead is not None:
-            return self._ahead
-        send, receive = anyio.create_memory_object_stream[_Next](_AHEAD)
-        reading = asyncio.create_task(
-            _drive(
-                self._name,
-                self._opening,
-                self._polling,
-                self._open_notices,
-                self._cursor,
-                send,
-            )
-        )
-        self._ahead, self._reading = receive, reading
-        self._forgotten = weakref.finalize(
-            self, _let_go, asyncio.get_running_loop(), reading, receive
-        )
-        self._forgotten.atexit = False
-        return receive
-
-    async def _ended(self) -> Exception | None:
-        assert self._reading is not None and self._ahead is not None
-        assert self._forgotten is not None
-        if self._raised or self._reading.cancelled():
-            return None
-        try:
-            error = await asyncio.shield(self._reading)
-        except asyncio.CancelledError:
-            if self._reading.cancelled():
-                return None
-            raise
-        self._raised = True
-        self._forgotten.detach()
-        self._ahead.close()
-        return error
+    def _start(self) -> _Open:
+        send, ahead = anyio.create_memory_object_stream[_Next](_AHEAD)
+        reading = asyncio.create_task(self._drive(send))
+        reading.add_done_callback(lambda _: send.close())
+        loop = asyncio.get_running_loop()
+        weakref.finalize(self, _let_go, loop, ahead, reading).atexit = False
+        return ahead, reading
 
     async def __anext__(self) -> Event[Row]:
         if self._closed:
             raise StopAsyncIteration
-        ahead = self._start()
+        ahead, reading = self._open = self._open or self._start()
         while True:
             try:
                 async with asyncio.timeout(None if self._active else self._timeout):
@@ -339,7 +305,11 @@ class Subscription(Generic[Row]):
                     REQUEST_TIMEOUT, f"The subscription to {self._name} timed out."
                 ) from None
             except (anyio.EndOfStream, anyio.ClosedResourceError):
-                raise await self._ended() or StopAsyncIteration from None
+                if self._closed or reading.cancelled():
+                    raise StopAsyncIteration from None
+                self._closed = True
+                ahead.close()
+                raise reading.exception() or reading.result() from None
             if event is not None:
                 if self._check is not None:
                     self._check(event.data)
@@ -347,13 +317,12 @@ class Subscription(Generic[Row]):
 
     async def aclose(self) -> None:
         """End the subscription."""
-        self._closed = self._raised = True
-        if self._reading is not None:
-            assert self._ahead is not None and self._forgotten is not None
-            self._forgotten.detach()
-            self._ahead.close()
-            self._reading.cancel()
-            await asyncio.wait([self._reading])
+        self._closed = True
+        if self._open is not None:
+            ahead, reading = self._open
+            ahead.close()
+            reading.cancel()
+            await asyncio.wait([reading])
 
     async def __aenter__(self) -> Self:
         return self
@@ -364,8 +333,8 @@ class Subscription(Generic[Row]):
 
 def _let_go(
     loop: asyncio.AbstractEventLoop,
-    reading: asyncio.Task[Exception | None],
     ahead: MemoryObjectReceiveStream[_Next],
+    reading: asyncio.Task[Exception],
 ) -> None:
     def end() -> None:
         ahead.close()

@@ -40,8 +40,6 @@ from holon.app import (
 )
 from holon.testing import connect
 
-TASKS = "io.modelcontextprotocol/tasks"
-
 
 class Export(TypedDict):
     url: str

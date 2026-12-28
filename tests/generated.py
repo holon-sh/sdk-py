@@ -8,7 +8,7 @@ from mcp import Client
 from mcp.types import LATEST_PROTOCOL_VERSION, PaginatedRequestParams
 
 from holon._client import App, Apps
-from holon._events import EventsListRequest, EventsPage
+from holon._events import LIST
 from holon._generated import RESERVED, methods
 from holon.testing import connect
 
@@ -48,9 +48,7 @@ async def contract(app):
     events = []
     if app._events:
         async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
-            page = await client.session.send_request(
-                EventsListRequest(params=PaginatedRequestParams()), EventsPage
-            )
+            page = await client.request(LIST, PaginatedRequestParams())
             events = [
                 event.model_dump(by_alias=True, exclude_none=True)
                 for event in page.events

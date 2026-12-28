@@ -21,8 +21,8 @@ returns. Limit what a parameter takes with pydantic's :func:`~pydantic.Field`, a
 ``Annotated[str, Field(max_length=80)]``. A parameter whose type is the MCP SDK's
 :class:`~mcp.server.mcpserver.Context` is filled in, and callers do not see it.
 
-A function that is not ``async`` runs in a thread of its own. The app's own code can call a declared function like any
-other, unless it has a ``confirm``.
+A function that is not ``async`` runs in a thread of its own when a caller calls it, so it may block. The app's own code
+can call a declared function like any other, in the thread it is in, unless the function has a ``confirm``.
 
 .. autodecorator:: holon.app::App.fn.read(*, title=None, page=False, meta=None)
 

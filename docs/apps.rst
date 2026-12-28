@@ -65,8 +65,8 @@ Functions
 .. py:method:: apps.shop.price_of(**arguments)
    :async:
 
-   Call a function of another app, or a tool of any MCP server. It returns what the app's function returned, and the
-   structured output of any other server's tool. Raises :exc:`~holon.app.ToolCallError` when the function refuses.
+   Call a function of another app, or a tool of any MCP server. It returns what the app's function returned. A tool of
+   any other server returns its structured output, or MCP's whole ``CallToolResult`` if it declares none. Raises :exc:`~holon.app.ToolCallError` when the function refuses.
 
 .. py:method:: apps.shop.price_of.prepare(**arguments) -> holon.app.ToolCall
 
@@ -106,13 +106,20 @@ keep its id to come back for the result:
 
 .. code-block:: python
 
-   job = await apps.shop.export_orders.start()
-   await save_job(job.id)
+   from holon.app import Completed
+   from holon.apps import apps
+   from jobs import load_job, save_job
+
+
+   async def start_export() -> None:
+       job = await apps.shop.export_orders.start()
+       await save_job(job.id)
+
 
    # Later, in another request or process
-   state = await apps.shop.export_orders.task(id).status()
-   if isinstance(state, Completed):
-       print(state.value["csv"])
+   async def finished_export() -> str | None:
+       state = await apps.shop.export_orders.task(await load_job()).status()
+       return state.value["csv"] if isinstance(state, Completed) else None
 
 .. py:method:: apps.shop.export_orders.start(**arguments) -> holon.app.Task
    :async:

@@ -1112,7 +1112,9 @@ class Apps:
         """Return the same apps with these options on every call. An option left out stays as it is.
 
         Args:
-            timeout: The most seconds a call may take. Without one, a call waits for its answer.
+            timeout: The most seconds to wait for an answer from the app. Without one, a call waits as long
+                as it takes. A call of a task asks again until the task ends, so to limit all of that,
+                put the call in ``asyncio.timeout``. A subscription that can't begin in this time raises.
             meta: MCP request metadata to send along.
             elicit: Answers the questions that functions ask, such as that of ``confirm``. Without one,
                 a call that asks raises ``ToolCallError``.

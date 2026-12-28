@@ -258,7 +258,8 @@ class Subscription(Generic[Row]):
     """The events of another app from one place on, to loop over with ``async for``.
 
     It connects again by itself while the app is away, and ends only by raising why the app refused to
-    go on. Wrap it in ``async with`` to close it as soon as the loop is left.
+    go on, or that it could not begin within the ``timeout`` of ``apps.using``. Wrap it in
+    ``async with`` to close it as soon as the loop is left.
     """
 
     def __init__(

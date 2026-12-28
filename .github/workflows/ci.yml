@@ -26,6 +26,8 @@ jobs:
           --with-requirements <(uv export -q --only-dev --prune types-jsonschema)
           pytest tests/test_package.py
   docs:
+    # A merge builds the pages after its release, so that they can't hold it up.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

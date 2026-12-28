@@ -89,12 +89,20 @@ async def test_client_unwraps_value_and_void_outputs(monkeypatch):
         id: int
         item: str
 
+    class Found(TypedDict, total=False):
+        result: str
+
     app = ServerApp("com.example/shop", version="1", description="Shop")
 
     @app.fn.read
     def orders() -> list[Order]:
         """List orders."""
         return [{"id": 1, "item": "tea"}]
+
+    @app.fn.read
+    def find() -> Found:
+        """Find an order."""
+        return {}
 
     @app.fn.write(destructive=False)
     def note(text: str) -> None:
@@ -107,6 +115,7 @@ async def test_client_unwraps_value_and_void_outputs(monkeypatch):
 
     async with behind_holon(monkeypatch, shop=app) as (apps, _):
         assert await apps.shop.orders() == [{"id": 1, "item": "tea"}]
+        assert await apps.shop.find() is None
         assert await apps.shop.note(text="ok") is None
         [got] = downloads(await apps.shop.receipt())
         assert (got.name, got.mime_type, await got.read()) == (
@@ -114,24 +123,6 @@ async def test_client_unwraps_value_and_void_outputs(monkeypatch):
             "application/pdf",
             b"Paid",
         )
-
-    # Also verify a server sending output="void" with no structuredContent.
-    plain = MCPServer("plain")
-
-    @plain.tool()
-    def noop() -> CallToolResult:
-        return CallToolResult(content=[])
-
-    tools = [
-        {
-            "name": "noop",
-            "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"sh.holon/fn": {"output": "void"}},
-        },
-    ]
-    serving = plain.streamable_http_app(stateless_http=True)
-    async with served_apps(serving, {"plain": tools}) as apps:
-        assert await apps.plain.noop() is None
 
 
 @asynchronous

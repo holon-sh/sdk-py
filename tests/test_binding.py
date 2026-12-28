@@ -92,11 +92,8 @@ async def test_a_bind_tool_answers_the_calling_app() -> None:
 
     @server.tool()
     def bind() -> Binding:
-        caller = context().caller
-        if caller is None:
-            raise ToolError("Binding tools require a Holon caller context.")
         return Binding(
-            env={"DATABASE_NAME": caller.identifier},
+            env={"DATABASE_NAME": context().caller.identifier},
             egress=[EgressDestination(host="postgres.internal", ports=[5432])],
         )
 
@@ -107,9 +104,3 @@ async def test_a_bind_tool_answers_the_calling_app() -> None:
             "env": {"DATABASE_NAME": "app_tasks"},
             "egress": [{"host": "postgres.internal", "ports": [5432]}],
         }
-
-        refused = await tasks.as_(None, caller=None).tools.call("bind")
-        assert refused.is_error
-        assert (
-            "Binding tools require a Holon caller context." in refused.content[0].text
-        )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Annotated, Generic, Literal, TypeAlias, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeAlias, TypeVar
 
 from mcp import types
 from mcp.client.extension import advertise
@@ -21,9 +21,27 @@ class Working:
 
     Attributes:
         message: How far it is.
+        value: The job so far. A client without MCP's tasks gets it at once in place of waiting,
+            so it should hold what that client needs to ask again, such as the job with its id.
     """
 
     message: str | None = None
+    value: Any = None
+
+
+@dataclass(frozen=True)
+class InputRequired:
+    """The task waits for a person.
+
+    Attributes:
+        input_requests: What it asks, as MCP writes it.
+        message: What it waits for.
+        value: The job so far, as for :class:`Working`.
+    """
+
+    input_requests: types.InputRequests
+    message: str | None = None
+    value: Any = None
 
 
 @dataclass(frozen=True)
@@ -53,7 +71,9 @@ class Cancelled:
     """The task was cancelled."""
 
 
-TaskState: TypeAlias = Working | Completed[Output_co] | Failed | Cancelled
+TaskState: TypeAlias = (
+    Working | InputRequired | Completed[Output_co] | Failed | Cancelled
+)
 
 
 class _Task(types.Result):

@@ -10,7 +10,15 @@ import pytest
 from helpers import asynchronous, behind_holon, peer_apps, tool_def
 from mcp import Client
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, LATEST_PROTOCOL_VERSION
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    LATEST_PROTOCOL_VERSION,
+    ElicitRequest,
+    ElicitRequestFormParams,
+    ElicitResult,
+    InputResponses,
+)
 from typing_extensions import TypeAliasType, TypedDict
 
 import holon._app as _app_mod
@@ -20,6 +28,7 @@ from holon.app import (
     Completed,
     Failed,
     File,
+    InputRequired,
     TaskState,
     ToolCallError,
     ToolError,
@@ -266,10 +275,9 @@ async def test_task_fn_local_and_testing_calls_and_server_cancel_effect():
 
 
 @asynchronous
-async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_or_shutdown(
+async def test_non_task_tools_call_holds_emits_progress_and_releases_on_shutdown(
     monkeypatch,
 ):
-    monkeypatch.setattr(_app_mod, "_HOLD", 0.3)
     monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
     app = App("com.example/hold", version="1", description="Hold")
     jobs: dict[str, TaskState[Export] | None] = {}
@@ -320,19 +328,7 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
         await t
         assert res.is_error and res.content[0].text == "run was cancelled."
 
-        # 4. Outlives hold window (including slow in-flight status) -> clean still-running error.
-        for mode in ("slow", "blocked-timeout"):
-            res = await asyncio.wait_for(
-                plain.call_tool("run", {"mode": mode}), timeout=1.0
-            )
-            assert res.is_error
-            assert (
-                res.content[0].text
-                == "Still running. It goes on; do not start it again."
-            )
-
-        # 5. Shutdown / draining triggers immediate release even while status is blocked in-flight.
-        monkeypatch.setattr(_app_mod, "_HOLD", 45.0)
+        # 4. Shutdown / draining triggers immediate release even while status is blocked in-flight.
         blocked_entered.clear()
         calling = asyncio.create_task(plain.call_tool("run", {"mode": "blocked-drain"}))
         await asyncio.wait_for(blocked_entered.wait(), timeout=1.0)
@@ -340,6 +336,132 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
         res = await asyncio.wait_for(calling, timeout=0.5)
         assert res.is_error
         assert res.content[0].text == "Still running. It goes on; do not start it again."
+
+
+def test_no_clock_ends_the_hold_of_a_call_without_tasks(monkeypatch):
+    app = App("com.example/hold", version="1", description="Hold")
+    cancelled = []
+
+    def status(id: str) -> TaskState[Export] | None:
+        return Working()
+
+    @app.task.write(status=status, cancel=cancelled.append, destructive=False)
+    def run() -> str:
+        """Run work."""
+        return "slow"
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as plain:
+            holding = asyncio.create_task(plain.call_tool("run", {}))
+            await asyncio.sleep(0.1)
+            monkeypatch.setattr(loop, "time", lambda now=loop.time: now() + 600)
+            await asyncio.sleep(0.1)
+            assert not holding.done()
+            holding.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await holding
+        assert cancelled == []
+
+    asyncio.run(exercise())
+
+class Run(TypedDict):
+    run_id: str
+    status: str
+
+
+APPROVAL = {
+    "approve": ElicitRequest(
+        params=ElicitRequestFormParams(
+            message="Ship it?",
+            requested_schema={
+                "type": "object",
+                "properties": {"approved": {"type": "boolean"}},
+                "required": ["approved"],
+            },
+        )
+    )
+}
+APPROVE: InputResponses = {
+    "approve": ElicitResult(action="accept", content={"approved": True})
+}
+
+
+def runner():
+    app = App("com.example/runner", version="1", description="Runs")
+    app.runs = {}
+
+    def run_status(id: str) -> TaskState[Run] | None:
+        if (run := app.runs.get(id)) is None:
+            return None
+        if run["status"] == "running":
+            return Working("Step 1 of 2", value=run)
+        if run["status"] == "waiting":
+            return InputRequired(APPROVAL, "Waiting for approval", value=run)
+        return Completed(run) if run["status"] == "completed" else Cancelled()
+
+    def answer_run(id: str, input_responses: InputResponses) -> None:
+        approved = input_responses["approve"].content["approved"]
+        app.runs[id] = {"run_id": id, "status": "completed" if approved else "cancelled"}
+
+    def cancel_run(id: str) -> None:
+        app.runs[id] = {"run_id": id, "status": "cancelled"}
+
+    @app.task.write(
+        status=run_status, cancel=cancel_run, update=answer_run, destructive=False
+    )
+    def run_workflow(workflow: str) -> str:
+        """Run a workflow."""
+        status = "waiting" if workflow == "gated" else "running"
+        app.runs[workflow] = {"run_id": workflow, "status": status}
+        return workflow
+
+    @app.fn.read
+    def get_run(run_id: str) -> Run:
+        """Read a run."""
+        return app.runs[run_id]
+
+    return app
+
+
+@asynchronous
+async def test_a_client_without_tasks_gets_the_job_so_far_at_once():
+    app = runner()
+    async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as plain:
+        for workflow, status in (("nightly", "running"), ("gated", "waiting")):
+            started = await plain.call_tool("run_workflow", {"workflow": workflow})
+            assert started.structured_content == {"run_id": workflow, "status": status}
+        app.runs["nightly"]["status"] = "completed"
+        read = await plain.call_tool("get_run", {"run_id": "nightly"})
+        assert read.structured_content == {"run_id": "nightly", "status": "completed"}
+
+
+@asynchronous
+async def test_a_task_that_waits_for_a_person_asks_takes_the_answers_and_can_be_cancelled(
+    monkeypatch,
+):
+    app = runner()
+    async with behind_holon(monkeypatch, runner=app) as (apps, _):
+        run = await apps.runner.run_workflow.start(workflow="release")
+        assert await run.status() == Working("Step 1 of 2")
+        await apps.runner.tasks.update(run.id, APPROVE)
+        assert app.runs["release"]["status"] == "running"
+
+        app.runs["release"]["status"] = "waiting"
+        assert await run.status() == InputRequired(APPROVAL, "Waiting for approval")
+        with pytest.raises(ToolCallError) as asking:
+            await run.result()
+        assert asking.value.result.input_requests == APPROVAL
+
+        await apps.runner.tasks.update(run.id, APPROVE)
+        assert await run.result() == {"run_id": "release", "status": "completed"}
+
+        waiting = await apps.runner.run_workflow.start(workflow="gated")
+        await waiting.cancel()
+        assert await waiting.status() == Cancelled()
+
+    with pytest.raises(TypeError, match="update takes the task id and the answers"):
+        app.task.write(status=lambda id: None, update=lambda id: None)
 
 
 ID = "signed.task.id"

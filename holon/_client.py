@@ -78,6 +78,7 @@ from holon._tasks import (
     DetailedTask,
     Failed,
     FailedTask,
+    InputRequired,
     InputRequiredTask,
     TaskState,
     Working,
@@ -303,10 +304,8 @@ class _Peer:
                 return Failed(error.message)
             case CancelledTask():
                 return Cancelled()
-            case InputRequiredTask(input_requests=asked):
-                raise ToolCallError(
-                    self.name, name, types.InputRequiredResult(input_requests=asked)
-                )
+            case InputRequiredTask(input_requests=asked, status_message=message):
+                return InputRequired(asked, message)
 
     async def finished(self, name: str, task_id: str) -> types.CallToolResult:
         """Wait for a task to end, and return its result. Cancelling this ends only the wait."""
@@ -332,6 +331,10 @@ class _Peer:
                 case Cancelled():
                     said = f"{self.name}.{name} was cancelled."
                     raise ToolCallError(self.name, name, _errors.tool_error(said))
+                case InputRequired(input_requests=asked):
+                    raise ToolCallError(
+                        self.name, name, types.InputRequiredResult(input_requests=asked)
+                    )
             waits = _errors.Waits()
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import anyio
@@ -62,22 +62,25 @@ class Draining:
 
     def __init__(self) -> None:
         self._stopping = False
-        self._holds: set[anyio.CancelScope] = set()
+        self._holds: set[asyncio.Timeout] = set()
 
     def begin(self) -> None:
         self._stopping = True
         for hold in self._holds:
-            hold.cancel()
+            if not hold.expired():
+                hold.reschedule(0)
 
-    @contextmanager
-    def hold(self, longest: float) -> Iterator[None]:
+    @asynccontextmanager
+    async def hold(self, longest: float) -> AsyncIterator[None]:
         """Cancel what runs inside after ``longest`` seconds, or once shutdown begins."""
-        with anyio.move_on_after(0 if self._stopping else longest) as hold:
-            self._holds.add(hold)
-            try:
-                yield
-            finally:
-                self._holds.remove(hold)
+        # Unlike a scope of AnyIO, this also ends what AnyIO shields, such as a wait for a thread.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(0 if self._stopping else longest) as hold:
+                self._holds.add(hold)
+                try:
+                    yield
+                finally:
+                    self._holds.remove(hold)
 
 
 class Changes(InMemorySubscriptionBus):

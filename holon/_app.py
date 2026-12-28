@@ -1199,7 +1199,7 @@ class _Tasks(Extension):
             with suppress(Exception):
                 await ctx.session.report_progress(next(step), message=said)
 
-        with self._draining.hold(_HOLD):
+        async with self._draining.hold(_HOLD):
             try:
                 ended = await _ended(
                     tool_name,

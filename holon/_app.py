@@ -92,7 +92,6 @@ from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
-from starlette.requests import ClientDisconnect
 
 from holon._context import (
     Caller,
@@ -280,7 +279,7 @@ async def _ended(
     interval: float,
     tell: Callable[[str | None], Awaitable[None]] | None = None,
     *,
-    slowest: float = 0,
+    slowest: float = _LOCAL_POLL,
     abandon_on_cancel: bool = False,
 ) -> Completed[Out] | None:
     """Poll ``status`` until the task completes, or is not there. Raises why it did not complete."""
@@ -294,13 +293,13 @@ async def _ended(
                 raise ToolError(message)
             case Cancelled():
                 raise ToolError(f"{name} was cancelled.")
-            case Working(message=said, value=value):
+            case Working(value=value) if tell is not None and value is not None:
+                return Completed(value)
+            case Working(message=said):
                 if tell is not None:
-                    if value is not None:
-                        return Completed(value)
                     await tell(said)
                 await asyncio.sleep(pause)
-                pause = min(pause + interval, max(interval, slowest))
+                pause = min(pause + interval, slowest)
             case state:
                 raise TypeError(f"status returned {state!r}, not how the task is.")
 
@@ -1192,17 +1191,15 @@ class _Tasks(Extension):
         assert declared.status is not None
         name, step = f"{tool_name}'s task", count(1)
 
-        request = ctx.request
-        web = request.scope.get("app") if request else None
-        in_json = getattr(web and web.state, "in_json", False)
+        request = None if ctx.session.can_send_request else ctx.request
 
         async def tell(said: str | None) -> None:
-            if request and in_json and await request.is_disconnected():
-                raise ClientDisconnect
+            if request and await request.is_disconnected():
+                hold.reschedule(0)
             with suppress(Exception):
                 await ctx.session.report_progress(next(step), message=said)
 
-        async with self._draining.hold():
+        async with self._draining.hold() as hold:
             try:
                 ended = await _ended(
                     tool_name,
@@ -1218,8 +1215,6 @@ class _Tasks(Extension):
                         return await declared.answer(ended.value)
             except ToolError as error:
                 return tool_error(str(error))
-            except ClientDisconnect:
-                pass
             except Exception as error:
                 raise _crashed(name) from error
         return _STILL_RUNNING
@@ -1269,9 +1264,7 @@ class _Server(MCPServer[Any]):
         return options
 
     def streamable_http_app(self, **options: Any) -> Starlette:
-        web = super().streamable_http_app(**self._fitting(options))
-        web.state.in_json = options.get("json_response", False)
-        return web
+        return super().streamable_http_app(**self._fitting(options))
 
     async def run_streamable_http_async(self, **options: Any) -> None:
         await super().run_streamable_http_async(**self._fitting(options))

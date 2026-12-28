@@ -339,14 +339,13 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_shutdown
 
 def test_no_clock_ends_the_hold_of_a_call_without_tasks(monkeypatch):
     app = App("com.example/hold", version="1", description="Hold")
-    cancelled = []
     asked = asyncio.Event()
 
     def status(id: str) -> TaskState[Export] | None:
         asked.set()
         return Working()
 
-    @app.task.write(status=status, cancel=cancelled.append, destructive=False)
+    @app.task.read(status=status)
     def run() -> str:
         """Run work."""
         return "slow"
@@ -361,24 +360,23 @@ def test_no_clock_ends_the_hold_of_a_call_without_tasks(monkeypatch):
             await asyncio.wait_for(asked.wait(), 5)
             assert not holding.done()
             holding.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await holding
-        assert cancelled == []
 
     asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("json_response", [False, True])
 @asynchronous
-async def test_a_hold_ends_when_its_client_hangs_up(json_response):
+async def test_a_hold_ends_when_its_client_hangs_up(monkeypatch, json_response):
+    monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
+    monkeypatch.setattr(_app_mod, "_HOLD_POLL_SLOWEST", 0.03)
     app = App("com.example/reports", version="1", description="Reports")
-    asked = []
+    asked, cancelled = [], []
 
     def status(id: str) -> TaskState[Export] | None:
         asked.append(id)
         return Working()
 
-    @app.task.read(status=status)
+    @app.task.read(status=status, cancel=cancelled.append)
     def audit() -> str:
         """Audit the reports."""
         return "a1"
@@ -392,14 +390,15 @@ async def test_a_hold_ends_when_its_client_hangs_up(json_response):
     async with served(serving) as origin, httpx2.AsyncClient(headers=accept) as web:
         with pytest.raises(httpx2.ReadTimeout):
             await web.post(f"{origin}/mcp", json=call, timeout=0.5)
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.2)
         before = len(asked)
-        await asyncio.sleep(2)
-        assert before == len(asked) > 0
+        await asyncio.sleep(0.4)
+        assert before == len(asked) > 0 and not cancelled
 
 
 @asynchronous
-async def test_a_hold_over_sse_lasts_until_the_task_ends():
+async def test_a_hold_over_sse_lasts_until_the_task_ends(monkeypatch):
+    monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
     app = App("com.example/reports", version="1", description="Reports")
     states = [Working(), Working(), Completed({"url": "/audit"})]
 

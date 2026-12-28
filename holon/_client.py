@@ -69,7 +69,6 @@ from holon._generated import (
     RESERVED,
     definition,
     methods,
-    validate,
     validate_schema,
 )
 from holon._tasks import (
@@ -115,34 +114,31 @@ class Binding(TypedDict):
     http_client: NotRequired[Callable[[], httpx2.AsyncClient]]
 
 
-class CompleteResult(Protocol[Output_co]):
-    """Successful tool result with contract-typed structured content."""
-
+class _Result(Protocol):
     @property
     def result_type(self) -> Literal["complete"]: ...
+    @property
+    def content(self) -> list[types.ContentBlock]: ...
+    @property
+    def meta(self) -> dict[str, object] | None: ...
+
+
+class CompleteResult(_Result, Protocol[Output_co]):
+    """Successful tool result with contract-typed structured content."""
+
     @property
     def is_error(self) -> Literal[False]: ...
     @property
     def structured_content(self) -> Output_co: ...
-    @property
-    def content(self) -> list[types.ContentBlock]: ...
-    @property
-    def meta(self) -> dict[str, object] | None: ...
 
 
-class ErrorResult(Protocol):
+class ErrorResult(_Result, Protocol):
     """Completed tool result reporting an application error."""
 
-    @property
-    def result_type(self) -> Literal["complete"]: ...
     @property
     def is_error(self) -> Literal[True]: ...
     @property
     def structured_content(self) -> object: ...
-    @property
-    def content(self) -> list[types.ContentBlock]: ...
-    @property
-    def meta(self) -> dict[str, object] | None: ...
 
 
 ToolResult: TypeAlias = CompleteResult[Output_co] | ErrorResult | types.InputRequiredResult
@@ -473,13 +469,15 @@ class _Peer:
     def check(self, name: str, result: types.CallToolResult) -> None:
         if self.marks(name).get("output") == "void" and result.structured_content is None:
             return
-        if self.tools:
-            validate(
-                self.tools,
-                name,
-                result.structured_content,
-                f"structured output from {self.name}.{name}",
-            )
+        validate_schema(
+            self._output_schema(name),
+            result.structured_content,
+            f"structured output from {self.name}.{name}",
+        )
+
+    def _output_schema(self, name: str) -> Mapping[str, Any] | None:
+        listed = self.tools and definition(self.tools, name)
+        return listed.get("outputSchema") if listed else None
 
     def decode(
         self, name: str, result: types.CallToolResult, output: str | None
@@ -504,11 +502,7 @@ class _Peer:
                     raise ValueError(f"{self.name}.{name} returned no structured content.")
                 return content
             case _:
-                if self.tools and (definition(self.tools, name) or {}).get(
-                    "outputSchema"
-                ):
-                    return content
-                return result
+                return content if self._output_schema(name) else result
 
     def _cancel_effect(self, task_id: str, tool_name: str | None) -> _Effect:
         own = self.effect_of(tool_name) if tool_name else None

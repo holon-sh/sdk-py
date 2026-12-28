@@ -274,8 +274,7 @@ class Connected:
         tool, _, result = await self._begin(fn, args, kwargs)
         if isinstance(result, CreateTaskResult):
             return result.task_id
-        if isinstance(result, InputRequiredResult) or result.is_error:
-            raise ToolCallError("app", tool.name, result)
+        self.tools._peer()._peer.succeeded(tool.name, result)
         raise RuntimeError(f"{tool.name} ran, but not as a task.")
 
     @overload

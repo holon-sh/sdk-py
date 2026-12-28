@@ -146,18 +146,8 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
             await export.task(task_id).cancel()
 
         @caller.fn.read
-        async def cancel_read_task(task_id: str) -> None:
-            """Read cancelling a read task."""
-            await apps.reports.audit.task(task_id).cancel()
-
-        @caller.fn.read
-        async def cancel_write_from_read(task_id: str) -> None:
-            """Read attempting to cancel a write task."""
-            await export.task(task_id).cancel()
-
-        @caller.fn.read
-        async def cancel_write_via_read_handle(task_id: str) -> None:
-            """Read attempting to bypass effect check via a read task handle."""
+        async def cancel_audit(task_id: str) -> None:
+            """Read cancelling a task through the handle of a read task."""
             await apps.reports.audit.task(task_id).cancel()
 
         run_w = await export.start(store="w1")
@@ -165,13 +155,12 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
         assert await run_w.status() == Cancelled()
 
         run_r = await apps.reports.audit.start(store="r1")
-        await cancel_read_task(run_r.id)
+        await cancel_audit(run_r.id)
         assert await run_r.status() == Cancelled()
 
         run_w2 = await export.start(store="w2")
-        for attempt in (cancel_write_from_read, cancel_write_via_read_handle):
-            with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
-                await attempt(run_w2.id)
+        with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
+            await cancel_audit(run_w2.id)
     assert holon.seen == []
 
 

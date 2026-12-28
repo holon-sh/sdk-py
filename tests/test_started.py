@@ -239,7 +239,7 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
 
         # A read task cannot run what is destructive, and an author's own refusal reaches the caller.
         audit = await client.audit.start()
-        checked = app.jobs[audit.id.split(":")[1]]
+        checked = app.jobs[audit.id.split(":", 1)[1]]
         checked.state = InputRequired("Go on?", url="https://example.com/audit")
         with pytest.raises(MCPError, match="audit's task failed"):
             await audit.cancel()
@@ -249,7 +249,7 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
             await audit.status()
         assert refused.value.error.code == INVALID_PARAMS
 
-        name, id = run.id.split(":")
+        name, id = run.id.split(":", 1)
         unsaved = TaskId.new("user:https://issuer.test:ada")
         for bad in (f"{name}:{unsaved}", f"get_export:{id}", id, f"{name}:{id}0"):
             for ask in (export.task(bad).result, export.task(bad).cancel):
@@ -270,7 +270,7 @@ async def test_a_task_belongs_to_whoever_started_it():
             await nobody.start(app.export_orders, store="sf")
         ada, bob = nobody.as_(ADA), nobody.as_(BOB)
         held = await ada.start(app.export_orders, store="sf")
-        id = held.split(":")[1]
+        id = held.split(":", 1)[1]
         for other in (bob, nobody):
             for ask in (other.tasks.get, other.tasks.cancel):
                 with pytest.raises(MCPError, match="Task not found|Sign in first"):

@@ -193,6 +193,8 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
         await later.cancel()  # already at its end: does nothing
         assert await later.status() == TaskCompleted({"url": "são:1"})
         assert await export(store="quick") == {"url": "quick"}
+        plain = await client.tools.call("export_orders", {"store": "ny"})
+        assert plain.structured_content["store"] == "ny"
 
         heard.clear()
         for fn, arguments in ((export, {"store": "la"}), (client.audit, {})):

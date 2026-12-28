@@ -19,6 +19,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
@@ -915,6 +916,9 @@ def _of(job: Any, name: str) -> Any:
     return job[name] if isinstance(job, Mapping) else getattr(job, name)
 
 
+_declined: ContextVar[InputRequired | None] = ContextVar("declined", default=None)
+
+
 class _NoTask(ToolError):
     pass
 
@@ -1095,6 +1099,8 @@ class TaskFn(Generic[P, Out, Job]):
         found.returns, found.output_schema, found.wrap_output = _output_adapter(
             reads.name, shape
         )
+        if not {id, "state"} <= {*(found.output_schema or {})["properties"]}:
+            raise TypeError(f"{name}: {id} and state keep their names in JSON.")
         inspect.unwrap(get)._reads_jobs = True
 
     def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> Out:
@@ -1168,7 +1174,9 @@ class TaskFn(Generic[P, Out, Job]):
         except TypeError as error:
             raise TypeError(f"{name}: {error}") from error
 
-        async def run(id: TaskId, question_id: str, question: str, **given: Any) -> str:
+        async def run(
+            id: TaskId, /, question_id: str, question: str, **given: Any
+        ) -> str:
             asked = await job.asked(name, id, question_id, question)
             await _run(_Running(name, self._effect), function, asked, **given)
             return self._taken
@@ -1181,7 +1189,8 @@ class TaskFn(Generic[P, Out, Job]):
             takes.replace(name=each, annotation=Annotated[str, Field(description=told)])
             for each, told in about.items()
         ]
-        self._add(function, self._effect, str, run, *asks, takes)
+        tool = self._add(function, self._effect, str, run, *asks, takes)
+        [*_, answer.name] = tool.parameters["properties"]
         job.updates[name] = answer
         return function
 
@@ -1199,6 +1208,8 @@ class TaskFn(Generic[P, Out, Job]):
             held, state = await job.look(id)
             if not isinstance(state, Working | InputRequired):
                 raise _MovedOn("It has already ended.")
+            if (declined := _declined.get()) and state != declined:
+                raise _MovedOn("It waits for no answer.")
             await _run(_Running(name, self._effect), function, held)
             return self._taken
 
@@ -1403,6 +1414,7 @@ class _Tasks(Extension):
     ) -> None:
         if state.url:
             if given.action == "decline" and job.cancel is not None:
+                _declined.set(state)
                 await self.call(job.cancel.name, {job.id: id})
             return
         update = job.update_for(state)
@@ -1444,7 +1456,8 @@ class _Tasks(Extension):
             case Failed(message=said):
                 result = tool_error(said)
             case Completed() if job.result is None:
-                result = await job.starts[start].answer(held)
+                with _Running(job.get.name, "read"):
+                    result = await job.starts[start].answer(held)
             case Completed():
                 try:
                     result = await self.call(job.result.name, {job.id: id})

@@ -341,7 +341,12 @@ class _Peer:
                         asking = types.InputRequiredResult(input_requests=dict(asked))
                         raise ToolCallError(self.name, name, asking)
                     if new:
-                        await _Tasks(self).update(task_id, {**answers})
+                        given = _tasks.UpdateParams(
+                            task_id=task_id, input_responses={**answers}
+                        )
+                        await self.task(
+                            "tasks/update", given, types.EmptyResult, tool_name=name
+                        )
                         answered.update(new)
                         continue
             waits = _errors.Waits()
@@ -454,8 +459,9 @@ class _Peer:
         if (effect := self.effect_of(name)) not in (None, "read"):
             _check_call(effect, label)
         written = Written(sent)
+        job = self.marks(name).get("task") and _tasks.TASKS not in extensions
         async with self._session(extensions) as client:
-            if self.tools and (listed := definition(self.tools, name)):
+            if not job and self.tools and (listed := definition(self.tools, name)):
                 client.session._absorb_tool_listing(
                     types.ListToolsResult(tools=[types.Tool.model_validate(listed)]),
                     complete=True,
@@ -463,7 +469,7 @@ class _Peer:
             result = await self._send(
                 client, name, written, decode, input_responses, request_state
             )
-        if isinstance(result, types.CallToolResult) and not result.is_error:
+        if isinstance(result, types.CallToolResult) and not (job or result.is_error):
             self.check(name, result)
         return result
 

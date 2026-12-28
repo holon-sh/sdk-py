@@ -391,6 +391,8 @@ class _Fn:
         decorate = self._declare(_write_effect(options), confirm, options)
         return decorate if function is None else decorate(function)
 
+    __call__ = write
+
 
 class _Task:
     def __init__(self, offer: Callable[..., Tool], changed: Callable[[], None]) -> None:
@@ -454,6 +456,8 @@ class _Task:
     ) -> _TaskDecorator[Out]:
         """Declare a write task whose start function returns an unguessable id."""
         return self._declare(_write_effect(options), status, cancel, confirm, options)
+
+    __call__ = write
 
 
 def _who(_: Any) -> str:
@@ -1323,12 +1327,12 @@ class App:
 
     @cached_property
     def fn(self) -> _Fn:
-        """Declare functions offered by this app: ``@app.fn.read`` or ``@app.fn.write``."""
+        """Declare functions offered by this app: ``@app.fn.read`` or ``@app.fn.write`` (``@app.fn`` for short)."""
         return _Fn(self._offer, self._changes.tell)
 
     @cached_property
     def task(self) -> _Task:
-        """Declare app-owned tasks: ``@app.task.read(status=...)`` or ``@app.task.write(status=...)``."""
+        """Declare app-owned tasks: ``@app.task.read(status=...)`` or ``@app.task.write(status=...)`` (``@app.task`` for short)."""
         return _Task(self._offer, self._changes.tell)
 
     def event(self, *, now: _Now) -> Callable[[_F], _F]:

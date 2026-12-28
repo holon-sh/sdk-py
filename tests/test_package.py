@@ -445,7 +445,7 @@ async def arrived(id: str) -> TaskState[int] | None:
 def give_up(id: str) -> None: ...
 
 
-@app.task.write(status=arrived, cancel=give_up, destructive=False)
+@app.task(status=arrived, cancel=give_up, destructive=False)
 async def restock(item: str) -> str:
     \"\"\"Order more of an item.\"\"\"
     await app.changed()
@@ -453,7 +453,7 @@ async def restock(item: str) -> str:
 
 
 # Passing an untyped lambda to confirm must NOT erase parameter types to Any.
-@app.fn.write(confirm=lambda order_id: f"Cancel {order_id}?")
+@app.fn(confirm=lambda order_id: f"Cancel {order_id}?")
 async def cancel_order(order_id: int) -> None:
     \"\"\"Cancel an order.\"\"\"
     _owner: str = context().owner

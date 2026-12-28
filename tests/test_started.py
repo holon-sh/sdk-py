@@ -85,7 +85,7 @@ def reports():
         app.jobs[store] = Working()
         return store
 
-    @app.task.write(status=file_state, confirm=lambda id: "Print it?")
+    @app.task(status=file_state, confirm=lambda id: "Print it?")
     def print_orders(id: str) -> str:
         """Print orders."""
         return id

@@ -38,9 +38,9 @@ that says what the task waits for.
 The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends
 it, so keep what must survive in a database.
 
-A client that knows MCP's tasks gets the id at once. For any other client the call waits up to 45 seconds for the
-result, and then answers with the error ``Still running. It goes on; do not start it again.`` The call answers that
-early when the app is told to stop, and the work goes on for as long as the app keeps it going.
+A client that knows MCP's tasks gets the id at once. For any other client the call waits for the result, as a call of a
+slow function does. For work that outlasts a call, let ``status`` return the job so far as the ``value`` of
+:class:`Working`: such a client then gets it at once, and asks again through a function that the app declares.
 
 .. autodecorator:: holon.app::App.task.read(*, status, cancel=None, update=None, title=None, page=False, meta=None)
 

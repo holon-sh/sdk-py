@@ -22,9 +22,12 @@ class Working:
 
     Attributes:
         message: How far it is.
+        value: The job so far, of the type that the task completes with. A client without MCP's
+            tasks gets it at once, so it should hold the id to ask again with.
     """
 
     message: str | None = None
+    value: Any = None
 
 
 @dataclass(frozen=True)

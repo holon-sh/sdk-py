@@ -71,14 +71,14 @@ class Draining:
                 hold.reschedule(0)
 
     @asynccontextmanager
-    async def hold(self, longest: float) -> AsyncIterator[None]:
-        """Cancel what runs inside after ``longest`` seconds, or once shutdown begins."""
+    async def hold(self) -> AsyncIterator[asyncio.Timeout]:
+        """Cancel what runs inside once shutdown begins."""
         # Unlike a scope of AnyIO, this also ends what AnyIO shields, such as a wait for a thread.
         with suppress(TimeoutError):
-            async with asyncio.timeout(0 if self._stopping else longest) as hold:
+            async with asyncio.timeout(0 if self._stopping else None) as hold:
                 self._holds.add(hold)
                 try:
-                    yield
+                    yield hold
                 finally:
                     self._holds.remove(hold)
 

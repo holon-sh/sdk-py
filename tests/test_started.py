@@ -7,9 +7,11 @@ import time
 from dataclasses import replace
 
 import anyio
+import httpx2
 import pytest
-from helpers import asynchronous, behind_holon, peer_apps, tool_def
-from mcp import Client
+from helpers import asynchronous, behind_holon, peer_apps, served, tool_def
+from mcp import Client, ClientSession
+from mcp.client.sse import sse_client
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     INTERNAL_ERROR,
@@ -281,10 +283,9 @@ async def test_task_fn_local_and_testing_calls_and_server_cancel_effect():
 
 
 @asynchronous
-async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_or_shutdown(
+async def test_non_task_tools_call_holds_emits_progress_and_releases_on_shutdown(
     monkeypatch,
 ):
-    monkeypatch.setattr(_app_mod, "_HOLD", 0.3)
     monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
     app = App("com.example/hold", version="1", description="Hold")
     jobs: dict[str, TaskState[Export] | None] = {}
@@ -335,19 +336,13 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
         await t
         assert res.is_error and res.content[0].text == "run was cancelled."
 
-        # 4. Outlives hold window (including slow in-flight status) -> clean still-running error.
-        for mode in ("slow", "blocked-timeout"):
-            res = await asyncio.wait_for(
-                plain.call_tool("run", {"mode": mode}), timeout=1.0
-            )
-            assert res.is_error
-            assert (
-                res.content[0].text
-                == "Still running. It goes on; do not start it again."
-            )
+        # 4. Has a value while it works -> the value at once.
+        t = asyncio.create_task(finish("so far", Working(value={"url": "so far"})))
+        res = await plain.call_tool("run", {"mode": "so far"})
+        await t
+        assert res.structured_content == {"url": "so far"}
 
         # 5. Shutdown / draining triggers immediate release even while status is blocked in-flight.
-        monkeypatch.setattr(_app_mod, "_HOLD", 45.0)
         blocked_entered.clear()
         calling = asyncio.create_task(plain.call_tool("run", {"mode": "blocked-drain"}))
         await asyncio.wait_for(blocked_entered.wait(), timeout=1.0)
@@ -355,6 +350,89 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
         res = await asyncio.wait_for(calling, timeout=0.5)
         assert res.is_error
         assert res.content[0].text == "Still running. It goes on; do not start it again."
+
+
+def test_no_clock_ends_the_hold_of_a_call_without_tasks(monkeypatch):
+    app = App("com.example/hold", version="1", description="Hold")
+    asked = asyncio.Event()
+
+    def status(id: str) -> TaskState[Export] | None:
+        asked.set()
+        return Working()
+
+    @app.task.read(status=status)
+    def run() -> str:
+        """Run work."""
+        return "slow"
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as plain:
+            holding = asyncio.create_task(plain.call_tool("run", {}))
+            await asyncio.wait_for(asked.wait(), 5)
+            monkeypatch.setattr(loop, "time", lambda now=loop.time: now() + 600)
+            asked.clear()
+            await asyncio.wait_for(asked.wait(), 5)
+            assert not holding.done()
+            holding.cancel()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@asynchronous
+async def test_a_hold_ends_when_its_client_hangs_up(monkeypatch, json_response):
+    monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
+    monkeypatch.setattr(_app_mod, "_HOLD_POLL_SLOWEST", 0.03)
+    app = App("com.example/reports", version="1", description="Reports")
+    asked, cancelled = [], []
+
+    def status(id: str) -> TaskState[Export] | None:
+        asked.append(id)
+        return Working()
+
+    @app.task.read(status=status, cancel=cancelled.append)
+    def audit() -> str:
+        """Audit the reports."""
+        return "a1"
+
+    serving = app.server.streamable_http_app(
+        stateless_http=True, json_response=json_response
+    )
+    params = {"name": "audit", "arguments": {}}
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    accept = {"accept": "application/json, text/event-stream"}
+    async with served(serving) as origin, httpx2.AsyncClient(headers=accept) as web:
+        with pytest.raises(httpx2.ReadTimeout):
+            await web.post(f"{origin}/mcp", json=call, timeout=0.5)
+        await asyncio.sleep(0.2)
+        before = len(asked)
+        await asyncio.sleep(0.4)
+        assert before == len(asked) > 0 and not cancelled
+
+
+@asynchronous
+async def test_a_hold_over_sse_lasts_until_the_task_ends(monkeypatch):
+    monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
+    app = App("com.example/reports", version="1", description="Reports")
+    states = [Working(), Working(), Completed({"url": "/audit"})]
+
+    def status(id: str) -> TaskState[Export] | None:
+        return states.pop(0)
+
+    @app.task.read(status=status)
+    def audit() -> str:
+        """Audit the reports."""
+        return "a1"
+
+    async with (
+        served(app.server.sse_app()) as origin,
+        sse_client(f"{origin}/sse") as streams,
+        ClientSession(*streams) as plain,
+    ):
+        await plain.initialize()
+        audited = await plain.call_tool("audit", {})
+        assert audited.structured_content == {"url": "/audit"}
 
 
 ID = "signed.task.id"

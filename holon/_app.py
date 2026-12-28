@@ -256,24 +256,16 @@ async def _run(
         return await result if inspect.isawaitable(result) else result
 
 
-def _has_marker(hint: Any, marker: type[Any], within: tuple[Any, ...] = ()) -> bool:
-    inner = (*get_args(hint), getattr(hint, "__value__", None))
-    return isinstance(hint, marker) or (
-        not any(hint is seen for seen in within)
-        and any(_has_marker(part, marker, (*within, hint)) for part in inner)
-    )
+def _parts(hint: Any, within: tuple[Any, ...] = ()) -> Iterator[Any]:
+    """``hint`` and all that it is made of, also inside ``type`` aliases."""
+    if not any(hint is seen for seen in within):
+        yield hint
+        for part in (*get_args(hint), getattr(hint, "__value__", None)):
+            yield from _parts(part, (*within, hint))
 
 
 def _loaded_with(function: Callable[..., Any]) -> Any:
     return getattr(inspect.unwrap(function), "__globals__", None)
-
-
-def _values(states: Any) -> list[Any]:
-    """The type in each ``Completed[...]`` of what ``status`` returns, also inside ``type`` aliases."""
-    states = getattr(states, "__value__", states)
-    if typing.get_origin(states) is Completed:
-        return [*get_args(states)]
-    return [value for part in get_args(states) for value in _values(part)]
 
 
 async def _ended(
@@ -469,9 +461,9 @@ class _Task:
             _check_id_callback("task: cancel", cancel)
         if update is not None:
             _check_id_callback("task: update", update, {})
-        values = _values(
-            typing.get_type_hints(status, include_extras=True).get("return")
-        )
+        states = typing.get_type_hints(status, include_extras=True).get("return")
+        completed = (p for p in _parts(states) if typing.get_origin(p) is Completed)
+        values = [value for part in completed for value in get_args(part)]
         if not values:
             raise TypeError(
                 "task: status needs a return type with Completed[...] in it."
@@ -930,7 +922,7 @@ def _build(
     if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved_params.values()):
         raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
     wire = [param for param in parameters if param not in (mcp_context, *resolved_params)]
-    if any(_has_marker(hints[param], Resolve) for param in wire):
+    if any(isinstance(p, Resolve) for param in wire for p in _parts(hints[param])):
         raise TypeError(
             "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
             "inside a type alias or another type, callers would send the value."

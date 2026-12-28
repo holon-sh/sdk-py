@@ -5,6 +5,7 @@ import random
 import re
 import time
 
+import anyio
 import pytest
 from helpers import asynchronous, behind_holon, peer_apps, tool_def
 from mcp import Client
@@ -278,7 +279,9 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
     async def status(task_id: str) -> TaskState[Export] | None:
         if task_id.startswith("blocked"):
             blocked_entered.set()
-            await stuck.wait()
+            # AnyIO shields a wait for a thread like this.
+            with anyio.CancelScope(shield=True):
+                await stuck.wait()
         return jobs.get(task_id)
 
     @app.task.write(status=status, destructive=False)

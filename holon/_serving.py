@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import anyio
@@ -58,27 +58,29 @@ async def until_the_caller_expires(
 
 
 class Draining:
-    """Signals in-flight task holds to release cleanly when server shutdown begins."""
+    """Ends the holds of in-flight tasks cleanly when server shutdown begins."""
 
     def __init__(self) -> None:
         self._stopping = False
-        self._waiters: set[asyncio.Event] = set()
+        self._holds: set[asyncio.Timeout] = set()
 
     def begin(self) -> None:
         self._stopping = True
-        for event in list(self._waiters):
-            event.set()
+        for hold in self._holds:
+            if not hold.expired():
+                hold.reschedule(0)
 
-    @contextmanager
-    def watch(self) -> Iterator[asyncio.Event]:
-        event = asyncio.Event()
-        if self._stopping:
-            event.set()
-        self._waiters.add(event)
-        try:
-            yield event
-        finally:
-            self._waiters.discard(event)
+    @asynccontextmanager
+    async def hold(self, longest: float) -> AsyncIterator[None]:
+        """Cancel what runs inside after ``longest`` seconds, or once shutdown begins."""
+        # Unlike a scope of AnyIO, this also ends what AnyIO shields, such as a wait for a thread.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(0 if self._stopping else longest) as hold:
+                self._holds.add(hold)
+                try:
+                    yield
+                finally:
+                    self._holds.remove(hold)
 
 
 class Changes(InMemorySubscriptionBus):

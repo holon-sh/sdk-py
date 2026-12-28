@@ -217,7 +217,8 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
                 assert gone.value.error.code == INVALID_PARAMS
 
         assert await pack(store="sf") == {"url": "sf"}
-        assert await (await pack.start(store="sf")).result() == {"url": "sf"}
+        packed = await pack.start(store="sf")
+        assert await packed.status() == Completed(await packed.result()) == Completed({"url": "sf"})
 
 
 @asynchronous
@@ -443,7 +444,7 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
     export = tool_def(
         "export_orders",
         outputSchema=url,
-        annotations={"sh.holon/fn": {"effect": "write", "output": "object", "task": True}},
+        annotations={"destructiveHint": False, "sh.holon/fn": {"task": True}},
     )
     form = {"message": "Sure?", "requestedSchema": {"type": "object"}}
     asked = {"q": {"method": "elicitation/create", "params": form}}
@@ -485,10 +486,7 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
     audit_def = tool_def(
         "audit",
         outputSchema=url,
-        annotations={
-            "readOnlyHint": True,
-            "sh.holon/fn": {"effect": "read", "output": "object", "task": True},
-        },
+        annotations={"readOnlyHint": True, "sh.holon/fn": {"task": True}},
     )
     cancelled: list[str] = []
 

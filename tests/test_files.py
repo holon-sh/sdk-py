@@ -26,16 +26,8 @@ from mcp.types import (
 from pydantic import BaseModel, Discriminator, Field, RootModel, Tag
 from pydantic.dataclasses import dataclass
 
-from holon.app import (
-    Accept,
-    App,
-    File,
-    MaxSize,
-    ToolCallError,
-    ToolError,
-    ask,
-    downloads,
-)
+from holon._files import downloads
+from holon.app import Accept, App, File, MaxSize, ToolCallError, ToolError, ask
 from holon.serve import App as Served
 from holon.serve import _asgi
 from holon.testing import accept, connect

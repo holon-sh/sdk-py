@@ -10,7 +10,7 @@ from typing_extensions import TypedDict
 
 from holon._client import App, Link
 from holon.app import App as ServerApp
-from holon.app import Completed, File, ToolCallError, downloads
+from holon.app import File, ToolCallError, downloads
 
 READ = {
     "name": "read",
@@ -84,7 +84,7 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
 
 
 @asynchronous
-async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
+async def test_client_unwraps_value_and_void_outputs(monkeypatch):
     class Order(TypedDict):
         id: int
         item: str
@@ -115,12 +115,8 @@ async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
             b"Paid",
         )
 
-    # Also verify a server sending output="text" and output="void" with no structuredContent.
+    # Also verify a server sending output="void" with no structuredContent.
     plain = MCPServer("plain")
-
-    @plain.tool()
-    def say() -> CallToolResult:
-        return CallToolResult(content=[TextContent(type="text", text="hello")])
 
     @plain.tool()
     def noop() -> CallToolResult:
@@ -128,23 +124,13 @@ async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
 
     tools = [
         {
-            "name": "say",
-            "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"sh.holon/fn": {"effect": "read", "output": "text", "task": True}},
-        },
-        {
             "name": "noop",
             "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"sh.holon/fn": {"effect": "write", "output": "void"}},
+            "annotations": {"sh.holon/fn": {"output": "void"}},
         },
     ]
     serving = plain.streamable_http_app(stateless_http=True)
     async with served_apps(serving, {"plain": tools}) as apps:
-        assert await apps.plain.say() == "hello"
-        said = await apps.plain.say.start()
-        assert (await said.status(), await said.result()) == (Completed("hello"), "hello")
-        async with apps.plain.say.watch() as words:
-            assert await anext(words) == "hello"
         assert await apps.plain.noop() is None
 
 

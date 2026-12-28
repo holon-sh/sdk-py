@@ -64,7 +64,7 @@ from holon._client import Binding, Elicit, Link, _Tasks
 from holon._context import Caller
 from holon._errors import ToolCallError
 from holon._files import File, b64url, downloads
-from holon._tasks import Started
+from holon._tasks import CreateTaskResult, Started
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
@@ -272,7 +272,9 @@ class Connected:
     ) -> str:
         """Start one of the app's tasks and return its id, for ``tasks.get`` and ``tasks.cancel``."""
         tool, _, reply = await self._begin(fn, args, kwargs)
-        return await self.tools._peer()._peer.started(tool.name, reply)
+        if isinstance(reply, CreateTaskResult):
+            return reply.task_id
+        raise ToolCallError(self.tools._peer()._peer.name, tool.name, reply)
 
     @overload
     async def call(

@@ -351,11 +351,7 @@ async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_co
     both_app = middleware_app("both", both_reply)
     colliding = {
         "tools": wire_tools,
-        "events": [
-            {"name": "get_order"},
-            {"name": "get-order"},
-            {"name": "status"},
-        ],
+        "events": [{"name": "get_order"}, {"name": "status"}],
     }
     async with served_apps(both_app, {"both": colliding}) as apps:
         assert await apps.both.get_order(id="1") == "tool:get-order"

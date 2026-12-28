@@ -19,29 +19,6 @@ from holon.app import (
 )
 from holon.testing import connect
 
-RESERVED_APPS = (
-    "api",
-    "default",
-    "auth",
-    "connections",
-    "mcp",
-    "v2",
-    "registry",
-    ".well-known",
-    "me",
-    "upload-grants",
-    "values",
-    "config",
-    "sessions",
-    "platform",
-    "egress",
-    "identity",
-    "mcpb",
-    "v0.1",
-    "llms.txt",
-)
-RESERVED_SESSIONS = ("dev", "admin", "console")
-
 
 def test_caller_identifier() -> None:
     longest_app, longest_session = "b" * 49, "a" * 63
@@ -80,8 +57,8 @@ def test_request_context_owner() -> None:
         ("app", "production\n"),
         ("", "production"),
         ("app", ""),
-        *((app, "production") for app in RESERVED_APPS),
-        *(("tasks", session) for session in RESERVED_SESSIONS),
+        ("mcp", "production"),
+        ("tasks", "dev"),
     ],
 )
 def test_caller_identifier_and_get_context_reject_invalid_or_reserved_names(

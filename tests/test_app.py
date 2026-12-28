@@ -193,12 +193,12 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         """Look an item up."""
         return item
 
-    @app.fn.write(destructive=False, idempotent=True)
+    @app.fn(destructive=False, idempotent=True)
     def rename(name: str) -> str:
         """Rename."""
         return name
 
-    @app.fn.write(confirm=lambda: ask("Clear?"))
+    @app.fn(confirm=lambda: ask("Clear?"))
     def clear() -> None:
         """Clear."""
 
@@ -276,7 +276,7 @@ async def test_arguments_are_what_the_schema_says_or_refused():
     received = []
     app = offering()
 
-    @app.fn.write
+    @app.fn
     def order(n: int, item: Item, wrap: Literal["none", "null"] = "none") -> str:
         """Order."""
         received.append((n, item, wrap))
@@ -564,8 +564,6 @@ def bad_header(
             lambda app: app.task.read(status=exported)(giving(int)),
             "return the id",
         ),
-        (lambda app: app.fn(giving()), "not callable"),
-        (lambda app: app.task(giving()), "not callable"),
     ],
 )
 def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(

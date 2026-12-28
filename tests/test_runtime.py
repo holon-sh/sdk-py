@@ -3,7 +3,7 @@ import json
 import httpx2
 import pytest
 from generated import index
-from helpers import asynchronous, behind_holon, served
+from helpers import asynchronous, behind_holon, served, served_apps
 from mcp.server import MCPServer
 from mcp.types import CLIENT_INFO_META_KEY, CallToolResult, TextContent
 from typing_extensions import TypedDict
@@ -139,9 +139,8 @@ async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
             "annotations": {"sh.holon/fn": {"effect": "write", "output": "void"}},
         },
     ]
-    async with served(plain.streamable_http_app(stateless_http=True)) as origin:
-        link = Link({"name": "checkout", "version": "1"}, {"plain": {"endpoint": f"{origin}/mcp"}})
-        apps = index(link, {"plain": tools})
+    serving = plain.streamable_http_app(stateless_http=True)
+    async with served_apps(serving, {"plain": tools}) as apps:
         assert await apps.plain.say() == "hello"
         assert await apps.plain.noop() is None
 
@@ -159,10 +158,9 @@ async def test_a_tool_is_called_by_its_own_name_whether_or_not_it_has_a_method()
             return CallToolResult(content=[], structured_content={"total": total})
 
     tools = [{**READ, "name": n} for n in names]
-    async with served(server.streamable_http_app(stateless_http=True)) as origin:
-        bound = {"awkward": {"endpoint": f"{origin}/mcp"}}
-        link = Link({"name": "checkout", "version": "1"}, bound)
-        awkward = index(link, {"awkward": tools}).awkward
+    serving = server.streamable_http_app(stateless_http=True)
+    async with served_apps(serving, {"awkward": tools}) as apps:
+        awkward = apps.awkward
         for name in names:
             res = await awkward.tools.call(name, {"id": "good"})
             assert res.structured_content == {"total": 5}

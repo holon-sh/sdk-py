@@ -209,11 +209,11 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
     }
     assert described == {
         "look_up": (
-            {"effect": "read", "output": "object", "confirm": False},
+            {"output": "object"},
             {"read_only_hint": True},
         ),
         "rename": (
-            {"effect": "write", "output": "value", "confirm": False},
+            {"output": "value"},
             {
                 "read_only_hint": False,
                 "destructive_hint": False,
@@ -221,7 +221,7 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
             },
         ),
         "clear": (
-            {"effect": "destructive", "output": "void", "confirm": True},
+            {"output": "void"},
             {"read_only_hint": False, "destructive_hint": True},
         ),
     }

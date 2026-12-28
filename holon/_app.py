@@ -985,9 +985,7 @@ def _build(
 
     ours: dict[str, Any] = {
         "sh.holon/fn": {
-            "effect": effect,
             "output": output,
-            "confirm": confirm is not None,
             **({"task": True} if task is not None else {}),
         }
     }

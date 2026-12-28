@@ -1,7 +1,8 @@
 # Every merge to main publishes a dev build, 0.0.1.dev<run number>. PyPI trusts this workflow by
 # name to publish. While every holon-sh release is a dev build, installers take the newest one
 # without asking for pre-releases. The reference of that build then goes to
-# https://holon-sh.github.io/sdk-py/.
+# https://holon-sh.github.io/sdk-py/, as JSON from which the website draws
+# https://holonlabs.ai/docs/reference/python.
 name: Publish dev release
 on:
   push:
@@ -48,7 +49,8 @@ jobs:
           python-version: "3.13"
       - name: Set the dev version (not committed)
         run: uv version --frozen "$VERSION"
-      - run: uv run --frozen --no-dev --group docs sphinx-build -W docs docs/_build
+      - run: uv run --frozen --no-dev --group docs sphinx-build -W -b json docs docs/_build
+      - run: cp docs/moved.html docs/_build/index.html && cp docs/moved.html docs/_build/404.html
       - uses: actions/upload-pages-artifact@v5
         with:
           path: docs/_build

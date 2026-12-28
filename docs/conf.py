@@ -12,7 +12,6 @@ extensions = [
     "sphinx.ext.autodoc",
     "sphinx.ext.intersphinx",
     "sphinx.ext.napoleon",
-    "sphinx.ext.viewcode",
 ]
 exclude_patterns = ["_build"]
 nitpicky = True
@@ -23,12 +22,6 @@ nitpick_ignore_regex = [
         r"AbstractAsyncContextManager|Output|Row|holon\.[\w.]+\.(_\w+|Out|Output|Output_co|R|Row_co)|holon\._client\.Binding",
     )
 ]
-
-html_theme = "furo"
-html_title = f"{project} {release}"
-html_baseurl = "https://holon-sh.github.io/sdk-py/"
-html_favicon = "https://holonlabs.ai/favicon.ico"
-html_copy_source = html_show_sphinx = False
 
 add_module_names = False
 autodoc_member_order = "bysource"

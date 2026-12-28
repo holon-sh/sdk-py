@@ -22,28 +22,9 @@ class Working:
 
     Attributes:
         message: How far it is.
-        value: The job so far, of the type that the task completes with. A client without MCP's
-            tasks gets it at once in place of waiting, so it should hold what that client needs to
-            ask again, such as the job with its id.
     """
 
     message: str | None = None
-    value: Any = None
-
-
-@dataclass(frozen=True)
-class InputRequired:
-    """The task waits for a person.
-
-    Attributes:
-        input_requests: What it asks, as MCP writes it.
-        message: What it waits for.
-        value: The job so far, as for :class:`Working`.
-    """
-
-    input_requests: Mapping[str, types.InputRequest]
-    message: str | None = None
-    value: Any = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +36,23 @@ class Completed(Generic[Output_co]):
     """
 
     value: Output_co
+
+
+@dataclass(frozen=True)
+class InputRequired:
+    """The task waits for a person.
+
+    Attributes:
+        input_requests: What it asks, as MCP writes it.
+        message: What it waits for.
+        value: The job so far, of the type that the task completes with. A client without MCP's
+            tasks cannot answer and gets this in place of an error, so it should hold what that
+            client needs to ask again, such as the job with its id.
+    """
+
+    input_requests: Mapping[str, types.InputRequest]
+    message: str | None = None
+    value: Any = None
 
 
 @dataclass(frozen=True)

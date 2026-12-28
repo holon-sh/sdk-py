@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import random
+import weakref
 from typing import Annotated, NotRequired
 
 import httpx2
@@ -268,6 +269,20 @@ async def test_a_subscription_that_nothing_holds_is_closed(polled):
         async with asyncio.timeout(2):
             while asyncio.all_tasks() - before:
                 await asyncio.sleep(0.01)
+
+
+@asynchronous
+async def test_a_subscription_that_ended_with_an_error_is_not_kept():
+    terminated = ("terminated", {"error": {"code": -32024, "message": "Closed"}})
+    app, _ = scripted([terminated])
+    async with served_apps(app, {"shop": []}) as apps:
+        placed = apps.shop.events.subscribe("order_placed")
+        with pytest.raises(MCPError, match="Closed"):
+            await anext(placed)
+        kept = weakref.ref(placed)
+        del placed
+        gc.collect()
+        assert kept() is None
 
 
 @asynchronous

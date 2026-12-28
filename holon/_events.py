@@ -138,7 +138,11 @@ Frames = AsyncIterator[JSONRPCNotification]
 Opening = Callable[[str | None], AbstractAsyncContextManager[Frames]]
 Polling = Callable[[str | None], Awaitable[PolledEvents]]
 _Next = Event[Any] | None
-_Open = tuple[MemoryObjectReceiveStream[_Next], asyncio.Task[Exception]]
+_Open = tuple[
+    MemoryObjectReceiveStream[_Next],
+    asyncio.Task[Exception],
+    "weakref.finalize[..., Any]",
+]
 
 
 async def initial_cursor(name: str, opening: Opening, timeout: float | None) -> str:
@@ -287,13 +291,14 @@ class Subscription(Generic[Row]):
         reading = asyncio.create_task(self._drive(send))
         reading.add_done_callback(lambda _: send.close())
         loop = asyncio.get_running_loop()
-        weakref.finalize(self, _let_go, loop, ahead, reading).atexit = False
-        return ahead, reading
+        forgotten = weakref.finalize(self, _let_go, loop, ahead, reading)
+        forgotten.atexit = False
+        return ahead, reading, forgotten
 
     async def __anext__(self) -> Event[Row]:
         if self._closed:
             raise StopAsyncIteration
-        ahead, reading = self._open = self._open or self._start()
+        ahead, reading, forgotten = self._open = self._open or self._start()
         while True:
             try:
                 async with asyncio.timeout(None if self._active else self._timeout):
@@ -309,6 +314,8 @@ class Subscription(Generic[Row]):
                     raise StopAsyncIteration from None
                 self._closed = True
                 ahead.close()
+                # The error's traceback holds this subscription, and the finalizer the error.
+                forgotten.detach()
                 raise reading.exception() or reading.result() from None
             if event is not None:
                 if self._check is not None:
@@ -319,7 +326,8 @@ class Subscription(Generic[Row]):
         """End the subscription."""
         self._closed = True
         if self._open is not None:
-            ahead, reading = self._open
+            ahead, reading, forgotten = self._open
+            forgotten.detach()
             ahead.close()
             reading.cancel()
             await asyncio.wait([reading])

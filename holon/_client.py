@@ -747,6 +747,20 @@ class Task(Generic[Output]):
         )
 
 
+class _Finished(Task[Output]):
+    def __init__(self, value: Output) -> None:
+        self._value = value
+
+    async def status(self) -> TaskState[Output]:
+        return Completed(self._value)
+
+    async def result(self) -> Output:
+        return self._value
+
+    async def cancel(self) -> None:
+        pass
+
+
 @dataclass(frozen=True)
 class _Tool:
     _peer: _Peer
@@ -782,11 +796,14 @@ class _TaskTool(_Tool):
         )
         if isinstance(started, CreateTaskResult):
             return Task(self._peer, self._name, started.task_id, self._decode)
-        self._peer.succeeded(self._name, started)
-        raise RuntimeError(f"{self._peer.name}.{self._name} ran, but not as a task.")
+        return _Finished(self._decode(self._peer.succeeded(self._name, started)))
 
     def task(self, id: str, /) -> Task[Any]:
         return Task(self._peer, self._name, id, self._decode)
+
+
+class _ReadTaskTool(_ReadTool, _TaskTool):
+    pass
 
 
 @dataclass(frozen=True)
@@ -980,10 +997,11 @@ class App:
                 marks = peer.marks(wire_name)
                 output = marks.get("output")
                 kind = output if isinstance(output, str) else None
+                reads = marks.get("effect") == "read"
                 cls = (
-                    _TaskTool
+                    (_ReadTaskTool if reads else _TaskTool)
                     if marks.get("task")
-                    else (_ReadTool if marks.get("effect") == "read" else _Tool)
+                    else (_ReadTool if reads else _Tool)
                 )
                 setattr(self, attr, cls(peer, wire_name, kind))
         for attr, spec in (events or {}).items():

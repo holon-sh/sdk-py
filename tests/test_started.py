@@ -153,7 +153,6 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
 
         # Only write task cancel triggers app change notices (read cancel does not mutate).
         assert heard == ["changed"]
-        assert not hasattr(apps.reports.audit, "watch")
 
         # Client-side effect check on tasks/cancel uses the task's own declared effect.
         caller = App("com.example/caller", version="1", description="Caller")

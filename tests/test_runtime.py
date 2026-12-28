@@ -10,7 +10,7 @@ from typing_extensions import TypedDict
 
 from holon._client import App, Link
 from holon.app import App as ServerApp
-from holon.app import File, ToolCallError
+from holon.app import Completed, File, ToolCallError
 
 READ = {
     "name": "read",
@@ -131,7 +131,7 @@ async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
         {
             "name": "say",
             "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"sh.holon/fn": {"effect": "read", "output": "text"}},
+            "annotations": {"sh.holon/fn": {"effect": "read", "output": "text", "task": True}},
         },
         {
             "name": "noop",
@@ -142,6 +142,10 @@ async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
     serving = plain.streamable_http_app(stateless_http=True)
     async with served_apps(serving, {"plain": tools}) as apps:
         assert await apps.plain.say() == "hello"
+        said = await apps.plain.say.start()
+        assert (await said.status(), await said.result()) == (Completed("hello"), "hello")
+        async with apps.plain.say.watch() as words:
+            assert await anext(words) == "hello"
         assert await apps.plain.noop() is None
 
 

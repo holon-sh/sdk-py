@@ -42,9 +42,6 @@ the `guide <https://holonlabs.ai/docs/>`_, and come here for the details.
    * - Run an app without Holon
      - :mod:`holon.serve`
 
-There are references for `TypeScript <https://holon-sh.github.io/sdk-ts/>`_,
-`pages <https://holon-sh.github.io/sdk-ui/>`_ and `Go <https://pkg.go.dev/github.com/holon-sh/sdk-go>`_ too.
-
 .. toctree::
    :hidden:
 
@@ -56,11 +53,3 @@ There are references for `TypeScript <https://holon-sh.github.io/sdk-ts/>`_,
    apps
    testing
    serve
-
-.. toctree::
-   :hidden:
-   :caption: Elsewhere
-
-   Docs <https://holonlabs.ai/docs/>
-   GitHub <https://github.com/holon-sh/sdk-py>
-   PyPI <https://pypi.org/project/holon-sh/>

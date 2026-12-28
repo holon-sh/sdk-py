@@ -39,9 +39,7 @@ async def contract(app):
     """The app's tools and events as the CLI reads them from ``tools/list`` and ``events/list``."""
     async with connect(app) as client:
         listed = await client.tools.list()
-    tools = []
-    for each in listed:
-        tools.append(each.model_dump(by_alias=True, exclude_none=True))
+    tools = [each.model_dump(by_alias=True, exclude_none=True) for each in listed]
     events = []
     if app._events:
         async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:

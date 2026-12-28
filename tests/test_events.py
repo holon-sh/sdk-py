@@ -202,6 +202,8 @@ def happened(at, data):
 
 
 HOLD = ("hold", None)
+LATE = ("error", {"error": {"code": -32603, "message": "Late"}})
+TERMINATED = ("terminated", {"error": {"code": -32024, "message": "Closed"}})
 
 
 @asynchronous
@@ -213,7 +215,7 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
         [active("a", heartbeatMs=20), happened("b", 1), HOLD],
         [down],
         [active("b"), ("heartbeat", {"cursor": "c"})],
-        [active("c"), ("error", {"error": {"code": -32603, "message": "Late"}}), HOLD],
+        [active("c"), LATE, HOLD],
     )
     async with served_apps(app, {"shop": []}) as apps:
         shop_client = apps.shop
@@ -236,8 +238,7 @@ async def test_a_lost_stream_is_opened_again_after_the_last_event(monkeypatch):
 
 @asynchronous
 async def test_a_subscription_that_cannot_begin_is_raised():
-    late = ("error", {"error": {"code": -32603, "message": "Late"}})
-    app, asked = scripted([("wait", 0.15), late, ("wait", 0.15), active("a"), HOLD])
+    app, asked = scripted([("wait", 0.15), LATE, ("wait", 0.15), active("a"), HOLD])
     async with served_apps(app, {"shop": []}) as apps:
         with pytest.raises(TypeError, match=r"shop\.order_placed .* no File"):
             apps.shop.events.subscribe("order_placed", {"of": File(b"sf")})
@@ -273,8 +274,7 @@ async def test_a_subscription_that_nothing_holds_is_closed(polled):
 
 @asynchronous
 async def test_a_subscription_that_ended_with_an_error_is_not_kept():
-    terminated = ("terminated", {"error": {"code": -32024, "message": "Closed"}})
-    app, _ = scripted([terminated])
+    app, _ = scripted([TERMINATED])
     async with served_apps(app, {"shop": []}) as apps:
         placed = apps.shop.events.subscribe("order_placed")
         with pytest.raises(MCPError, match="Closed"):
@@ -287,12 +287,11 @@ async def test_a_subscription_that_ended_with_an_error_is_not_kept():
 
 @asynchronous
 async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_collisions():
-    terminated = ("terminated", {"error": {"code": -32024, "message": "Closed"}})
     app, asked = scripted(
         [active("cur-1"), HOLD],
         [active("cur-1"), happened("2", {"id": 2, "item": "tea"}), HOLD],
         [active("cur-1"), happened("3", {"id": 3, "item": "jam"}), HOLD],
-        [terminated],
+        [TERMINATED],
     )
     async with served_apps(app, {"shop": await contract(shop())}) as apps:
         cursor = await apps.shop.order_placed.now(store="sf")

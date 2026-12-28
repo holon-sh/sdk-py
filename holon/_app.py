@@ -925,7 +925,11 @@ class _EventSource:
         if not callable(now):
             raise TypeError("event: now must be callable.")
         name, description, parameters, hints = _check_declaration_basics(function)
-        accepts_none = _since_accepts_none(hints.get("since"))
+        if "since" not in parameters:
+            raise TypeError(
+                "an event needs a since: str | None (or since: str) parameter."
+            )
+        accepts_none = _since_accepts_none(hints["since"])
         if find_resolved_parameters(function) or find_context_parameter(function):
             raise TypeError(
                 "an event takes only its wire arguments and since; use context()."

@@ -80,6 +80,7 @@ from mcp.types import (
     INVALID_PARAMS,
     CallToolRequestParams,
     CallToolResult,
+    ClientCapabilities,
     ElicitResult,
     Icon,
     InputRequiredResult,
@@ -1164,18 +1165,14 @@ class _Tasks(Extension):
         ctx: ServerRequestContext[Any, Any],
         call_next: CallNext,
     ) -> HandlerResult:
-        if (declared := self._starting.get(params.name)) is None:
-            return await call_next(ctx)
         result = await call_next(ctx)
-        caps = ctx.session.client_capabilities
-        has_tasks = bool(caps and caps.extensions and self.identifier in caps.extensions)
-        if has_tasks or not (
-            isinstance(result, Mapping) and result.get("resultType") == "task"
-        ):
+        if not isinstance(result, Mapping) or result.get("resultType") != "task":
             return result
-        return await self._hold(
-            params.name, ctx, declared, str(result["taskId"]).split(":", 2)[2]
-        )
+        tasks = ClientCapabilities(extensions={self.identifier: {}})
+        if ctx.session.check_client_capability(tasks):
+            return result
+        raw_id = result["taskId"].split(":", 2)[2]
+        return await self._hold(params.name, ctx, self._starting[params.name], raw_id)
 
     async def _hold(
         self,

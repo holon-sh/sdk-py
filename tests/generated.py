@@ -9,8 +9,9 @@ from mcp.types import LATEST_PROTOCOL_VERSION, PaginatedRequestParams
 
 from holon._client import App, Apps
 from holon._events import LIST
+from holon._files import FILES
 from holon._generated import RESERVED, methods
-from holon.testing import connect
+from holon._tasks import TASKS
 
 numbers = count()
 
@@ -37,15 +38,20 @@ def generate(name, tools):
 
 async def contract(app):
     """The app's tools and events as the CLI reads them from ``tools/list`` and ``events/list``."""
-    async with connect(app) as client:
-        listed = await client.tools.list()
+    extensions = [FILES, TASKS]
+    async with Client(app.server, extensions=extensions) as client:
+        listed = (await client.list_tools()).tools
+        tasks = TASKS.identifier in (client.server_capabilities.extensions or {})
     tools = []
     for each in listed:
         tool = each.model_dump(by_alias=True, exclude_none=True)
         fields = tool.get("outputSchema", {}).get("properties", {})
+        marks = {"task": True} if tasks else {}
         if [*fields] == ["result"]:
-            output = "void" if fields["result"].get("type") == "null" else "value"
-            tool["annotations"]["sh.holon/fn"] = {"output": output}
+            void = fields["result"].get("type") == "null"
+            marks["output"] = "void" if void else "value"
+        if marks:
+            tool["annotations"]["sh.holon/fn"] = marks
         tools.append(tool)
     events = []
     if app._events:

@@ -299,6 +299,7 @@ class _Running:
     name: str
     effect: _Effect
     after: Callable[[], None] | None = None
+    function: Callable[..., Any] | None = None
     ended: bool = False
 
     def __enter__(self) -> None:

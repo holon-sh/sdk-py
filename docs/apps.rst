@@ -106,7 +106,7 @@ keep its id to come back for the result:
 
 .. code-block:: python
 
-   from holon.app import Completed
+   from holon.app import TaskCompleted
    from holon.apps import apps
    from jobs import load_job, save_job
 
@@ -119,7 +119,7 @@ keep its id to come back for the result:
    # Later, in another request or process
    async def finished_export() -> str | None:
        state = await apps.shop.export_orders.task(await load_job()).status()
-       return state.value["csv"] if isinstance(state, Completed) else None
+       return state.value["csv"] if isinstance(state, TaskCompleted) else None
 
 .. py:method:: apps.shop.export_orders.start(**arguments) -> holon.app.Task
    :async:
@@ -134,6 +134,14 @@ keep its id to come back for the result:
 
 .. autoclass:: Task()
    :members:
+
+.. py:type:: TaskProgress
+   :canonical: Working | TaskInputRequired | TaskCompleted[Output] | Failed | Cancelled
+
+   What :meth:`Task.status` returns.
+
+.. autoclass:: TaskCompleted
+.. autoclass:: TaskInputRequired
 
 Events
 ------

@@ -3,59 +3,79 @@ Tasks
 
 .. currentmodule:: holon.app
 
-A task is work that goes on after the call that started it, such as an export or an agent's run. Callers see a function
-that returns what ``status`` completes with, and may start it and :meth:`come back <holon.apps.apps.shop.export_orders.start>`
-for the result.
+A task is work that goes on after the call that started it, such as an export or an agent's run. Wrap the function that
+starts the work in ``app.task``. It returns the job at once, and ``get`` finds that job again:
 
 .. code-block:: python
 
-   from uuid import uuid4
+   from pydantic import BaseModel
 
-   from exports import Export, add_export, find_export, stop_export
-   from holon.app import App, Completed, TaskState, Working, context
+   from holon.app import App, Cancelled, Completed, InputRequired, TaskId, TaskState
+   from runs import find_run, save_run
 
    app = App("com.example/shop", version="0.1.0", description="A shop")
 
 
-   async def export_status(id: str) -> TaskState[Export] | None:
-       row = await find_export(id, context().owner)
-       if row is None:
-           return None
-       return Completed({"csv": row.csv}) if row.csv else Working(f"{row.done} orders")
+   class Run(BaseModel):
+       run_id: TaskId
+       workflow: str
+       state: TaskState
+       shipped: bool = False
 
 
-   @app.task.write(status=export_status, cancel=stop_export, destructive=False)
-   async def export_orders() -> str:
-       """Export the caller's orders as CSV."""
-       id = str(uuid4())
-       await add_export(id, context().owner)
-       return id
+   @app.fn.read
+   async def get_run(run_id: TaskId) -> Run | None:
+       """Look at a run."""
+       return await find_run(run_id)
 
-A task that needs a person returns :class:`InputRequired` with what it asks, and gets the answers through ``update``. A
-client without MCP's tasks cannot answer. Its call ends with the ``value`` that goes with the state, or with an error
-that says what the task waits for.
+
+   @app.task(get=get_run)
+   @app.fn.write
+   async def run_workflow(workflow: str) -> Run:
+       """Run a workflow once a person approves it."""
+       run = Run(run_id=TaskId.new(), workflow=workflow, state=InputRequired("Ship it?"))
+       await save_run(run)
+       return run
+
+
+   @run_workflow.update
+   async def answer_run(run: Run, ship: bool) -> None:
+       """Answer a run that waits."""
+       run.shipped, run.state = ship, Completed()
+       await save_run(run)
+
+
+   @run_workflow.cancel
+   async def cancel_run(run: Run) -> None:
+       """Cancel a run."""
+       run.state = Cancelled()
+       await save_run(run)
+
+A client that knows MCP's tasks starts ``run_workflow``, and the SDK answers its ``tasks/get`` with ``get_run``, its
+``tasks/update`` with ``answer_run`` and its ``tasks/cancel`` with ``cancel_run``. Any other client gets the job, and
+calls the same functions by their names.
 
 The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends
-it, so keep what must survive in a database.
+it, so keep what must survive in a database. Two calls may change a job at once: save only where its ``state`` is still
+the one that the function got.
 
-A client that knows MCP's tasks gets the id at once. For any other client the call waits for the result, as a call of a
-slow function does. For work that outlasts a call, let ``status`` return the job so far as the ``value`` of
-:class:`Working`: such a client then gets it at once, and asks again through a function that the app declares.
+A task belongs to the caller that started it. For a job that several people share, declare ordinary functions.
 
-.. autodecorator:: holon.app::App.task.read(*, status, cancel=None, update=None, title=None, page=False, meta=None)
-
-.. autodecorator:: holon.app::App.task.write(*, status, cancel=None, update=None, confirm=None, destructive=True, idempotent=None, title=None, page=False, meta=None)
+.. autodecorator:: holon.app::App.task(*, get)
 
 .. autoclass:: holon._app.TaskFn()
-   :members: start
+   :members: update, cancel, result
 
-Where a task is
----------------
+.. autoclass:: TaskId()
+   :members: new
+
+Where a job is
+--------------
 
 .. py:type:: TaskState
-   :canonical: Working | InputRequired | Completed[Output] | Failed | Cancelled
+   :canonical: Working | InputRequired | Completed | Failed | Cancelled
 
-   What the ``status`` of a task returns, and what :meth:`Task.status` gives to callers.
+   The ``state`` of a job.
 
 .. autoclass:: Working
 .. autoclass:: InputRequired

@@ -149,8 +149,6 @@ async def serve(app: App) -> None:
             )
             if listen is not None and isinstance(listen.handler, ListenHandler):
                 listen.handler.close()
-            if (draining := getattr(app.server, "_draining", None)) is not None:
-                draining.begin()
             await super().shutdown(sockets)
             if provider is not None:
                 provider.shutdown()

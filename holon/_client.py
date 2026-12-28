@@ -72,15 +72,15 @@ from holon._generated import (
 from holon._tasks import (
     Cancelled,
     CancelledTask,
-    Completed,
     CompletedTask,
     CreateTaskResult,
     DetailedTask,
     Failed,
     FailedTask,
-    InputRequired,
     InputRequiredTask,
-    TaskState,
+    TaskCompleted,
+    TaskInputRequired,
+    TaskProgress,
     Working,
     WorkingTask,
 )
@@ -292,7 +292,7 @@ class _Peer:
 
     def task_state(
         self, name: str, task: DetailedTask
-    ) -> TaskState[types.CallToolResult]:
+    ) -> TaskProgress[types.CallToolResult]:
         match task:
             case WorkingTask(status_message=message):
                 return Working(message)
@@ -300,17 +300,17 @@ class _Peer:
                 if result.is_error:
                     return Failed(error_text(self.name, name, result))
                 self.check(name, result)
-                return Completed(result)
+                return TaskCompleted(result)
             case FailedTask(error=error):
                 return Failed(error.message)
             case CancelledTask():
                 return Cancelled()
             case InputRequiredTask(input_requests=asked, status_message=message):
-                return InputRequired(asked, message)
+                return TaskInputRequired(asked, message)
 
     async def finished(self, name: str, task_id: str) -> types.CallToolResult:
         """Wait for a task to end, and return its result. Cancelling this ends only the wait."""
-        waits = _errors.Waits()
+        waits, answered = _errors.Waits(), set[str]()
         while True:
             try:
                 task = await _Tasks(self).get(task_id)
@@ -320,7 +320,7 @@ class _Peer:
                 await waits.next()
                 continue
             match self.task_state(name, task):
-                case Completed(value=result):
+                case TaskCompleted(value=result):
                     return result
                 case Failed(message=message):
                     result = (
@@ -332,11 +332,32 @@ class _Peer:
                 case Cancelled():
                     said = f"{self.name}.{name} was cancelled."
                     raise ToolCallError(self.name, name, _errors.tool_error(said))
-                case InputRequired(input_requests=asked):
-                    asking = types.InputRequiredResult(input_requests=dict(asked))
-                    raise ToolCallError(self.name, name, asking)
+                case TaskInputRequired(input_requests=asked):
+                    new = {key: asked[key] for key in asked if key not in answered}
+                    answers = await self._answers(new)
+                    if answers is None or any(
+                        answer.action == "cancel" for answer in answers.values()
+                    ):
+                        asking = types.InputRequiredResult(input_requests=dict(asked))
+                        raise ToolCallError(self.name, name, asking)
+                    if new:
+                        await _Tasks(self).update(task_id, {**answers})
+                        answered.update(new)
+                        continue
             waits = _errors.Waits()
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
+
+    async def _answers(
+        self, requests: Mapping[str, types.InputRequest]
+    ) -> dict[str, types.ElicitResult] | None:
+        """What ``elicit`` answers, or ``None`` if it can't answer all of ``requests``."""
+        elicit, asked = self.link.elicit, dict[str, types.ElicitRequestParams]()
+        for key, request in requests.items():
+            if isinstance(request, types.ElicitRequest):
+                asked[key] = request.params
+        if elicit is None or len(asked) < len(requests):
+            return None
+        return {key: await elicit(params) for key, params in asked.items()}
 
     def _resolve(
         self, call: str | ToolCall[Any], arguments: Mapping[str, object] | None
@@ -395,22 +416,14 @@ class _Peer:
                     continue
                 raise
             if (
-                not link.elicit
-                or answered >= 10
+                answered >= 10
                 or not isinstance(result, types.InputRequiredResult)
                 or not (requests := result.input_requests)
-                or not all(
-                    isinstance(req, types.ElicitRequest) for req in requests.values()
-                )
+                or (answers := await self._answers(requests)) is None
             ):
                 return result
             answered += 1
-            responses = {
-                key: await link.elicit(req.params)
-                for key, req in requests.items()
-                if isinstance(req, types.ElicitRequest)
-            }
-            state = result.request_state
+            responses, state = {**answers}, result.request_state
 
     def effect_of(self, name: str) -> _Effect | None:
         hints = types.ToolAnnotations.model_validate(
@@ -704,14 +717,12 @@ class Task(Generic[Output]):
         self.id = task_id
         self._peer, self._name, self._decode = peer, name, decode
 
-    async def status(self) -> TaskState[Output]:
+    async def status(self) -> TaskProgress[Output]:
         """Ask once where the task is."""
-        state = self._peer.task_state(
-            self._name, await _Tasks(self._peer).get(self.id)
-        )
+        state = self._peer.task_state(self._name, await _Tasks(self._peer).get(self.id))
         return (
-            Completed(self._decode(state.value))
-            if isinstance(state, Completed)
+            TaskCompleted(self._decode(state.value))
+            if isinstance(state, TaskCompleted)
             else state
         )
 
@@ -734,8 +745,8 @@ class _Finished(Task[Output]):
     _value: Output
     id: str = ""
 
-    async def status(self) -> TaskState[Output]:
-        return Completed(self._value)
+    async def status(self) -> TaskProgress[Output]:
+        return TaskCompleted(self._value)
 
     async def result(self) -> Output:
         return self._value

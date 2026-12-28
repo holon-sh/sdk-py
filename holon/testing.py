@@ -265,7 +265,7 @@ class Connected:
 
     async def start(
         self,
-        fn: TaskFn[P, Any],
+        fn: TaskFn[P, Any, Any],
         /,
         *args: P.args,
         **kwargs: P.kwargs,
@@ -276,6 +276,14 @@ class Connected:
             return reply.task_id
         raise ToolCallError(self.tools._peer()._peer.name, tool.name, reply)
 
+    @overload
+    async def call(
+        self,
+        fn: TaskFn[P, Any, Any],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> Any: ...
     @overload
     async def call(
         self,
@@ -317,6 +325,11 @@ class Connected:
         tool, declared, reply = await self._begin(fn, args, kwargs)
         peer = self.tools._peer(self._elicit)._peer
         result = await peer.settled(tool.name, reply)
+        if (
+            isinstance(reply, CreateTaskResult)
+            and (makes := declared.job.result) is not None
+        ):
+            declared = makes.fn_metadata
         if (returns := declared.returns) is None:
             [file] = downloads(result)
             return file

@@ -93,8 +93,3 @@ def validate_schema(schema: Mapping[str, Any] | None, value: Any, label: str) ->
     validator = _compile_validator(json.dumps(schema, sort_keys=True))
     if (error := best_match(validator.iter_errors(value))) is not None:
         raise ValueError(f"Invalid {label}: {error.message}") from error
-
-
-def validate(listed: type[Any], name: str, value: Any, label: str) -> None:
-    """Check ``value`` against the tool's output schema."""
-    validate_schema((definition(listed, name) or {}).get("outputSchema"), value, label)

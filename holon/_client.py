@@ -20,7 +20,7 @@ from contextlib import (
     asynccontextmanager,
     nullcontext,
 )
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, replace
 from functools import partial
 from typing import (
     TYPE_CHECKING,
@@ -67,7 +67,6 @@ from holon._files import FILES, Written, extract_files, repeatable
 from holon._generated import (
     definition,
     methods,
-    validate,
     validate_schema,
 )
 from holon._tasks import (
@@ -134,34 +133,31 @@ class Binding(TypedDict):
     http_client: NotRequired[Callable[[], httpx2.AsyncClient]]
 
 
-class CompleteResult(Protocol[Output_co]):
-    """Successful tool result with contract-typed structured content."""
-
+class _Result(Protocol):
     @property
     def result_type(self) -> Literal["complete"]: ...
+    @property
+    def content(self) -> list[types.ContentBlock]: ...
+    @property
+    def meta(self) -> dict[str, object] | None: ...
+
+
+class CompleteResult(_Result, Protocol[Output_co]):
+    """Successful tool result with contract-typed structured content."""
+
     @property
     def is_error(self) -> Literal[False]: ...
     @property
     def structured_content(self) -> Output_co: ...
-    @property
-    def content(self) -> list[types.ContentBlock]: ...
-    @property
-    def meta(self) -> dict[str, object] | None: ...
 
 
-class ErrorResult(Protocol):
+class ErrorResult(_Result, Protocol):
     """Completed tool result reporting an application error."""
 
-    @property
-    def result_type(self) -> Literal["complete"]: ...
     @property
     def is_error(self) -> Literal[True]: ...
     @property
     def structured_content(self) -> object: ...
-    @property
-    def content(self) -> list[types.ContentBlock]: ...
-    @property
-    def meta(self) -> dict[str, object] | None: ...
 
 
 ToolResult: TypeAlias = CompleteResult[Output_co] | ErrorResult | types.InputRequiredResult
@@ -177,20 +173,16 @@ class ToolCall(dict[str, object], Generic[Output_co]):
 
 
 @dataclass(frozen=True)
-class _Options:
-    override: _Identity | None = None
-    timeout: float | None = None
-    meta: types.RequestParamsMeta | None = None
-    elicit: Elicit | None = None
-
-
-@dataclass(frozen=True)
 class Link:
     """Who a set of apps calls as, and how it connects."""
 
     identity: Mapping[str, str]
     bindings: Mapping[str, Binding] | None = None
-    _options: _Options = field(default=_Options(), kw_only=True)
+    _: KW_ONLY
+    override: _Identity | None = None
+    timeout: float | None = None
+    meta: types.RequestParamsMeta | None = None
+    elicit: Elicit | None = None
 
     def act_as(self, subject: str, actor: str | None = None) -> Link:
         """Return a link calling on behalf of ``subject`` (RFC 8693)."""
@@ -207,7 +199,7 @@ class Link:
             raise TypeError(
                 "act_as and as_app are only available on environment-bound apps"
             )
-        return replace(self, _options=replace(self._options, override=override))
+        return replace(self, override=override)
 
 
 class _HolonAuth(httpx2.Auth):
@@ -385,7 +377,7 @@ class _Peer:
     def _list_tools(self, client: Client) -> AsyncIterator[types.Tool]:
         return _paginate(
             "tools/list",
-            self.link._options.meta,
+            self.link.meta,
             lambda p: client.session.list_tools(params=p),
             lambda p: p.tools,
         )
@@ -399,7 +391,7 @@ class _Peer:
         responses: types.InputResponses | None,
         state: str | None,
     ) -> Reply:
-        options, label = self.link._options, f"{self.name}.{name}"
+        link, label = self.link, f"{self.name}.{name}"
         answered, refreshed, ready = 0, False, False
         while True:
             try:
@@ -410,7 +402,7 @@ class _Peer:
                     arguments=arguments,
                     input_responses=responses,
                     request_state=state,
-                    _meta=options.meta,
+                    _meta=link.meta,
                 )
                 result = await client.session.send_request(
                     types.CallToolRequest(params=params), decode
@@ -424,7 +416,7 @@ class _Peer:
                     continue
                 raise
             if (
-                not options.elicit
+                not link.elicit
                 or answered >= 10
                 or not isinstance(result, types.InputRequiredResult)
                 or not (requests := result.input_requests)
@@ -435,7 +427,7 @@ class _Peer:
                 return result
             answered += 1
             responses = {
-                key: await options.elicit(req.params)
+                key: await link.elicit(req.params)
                 for key, req in requests.items()
                 if isinstance(req, types.ElicitRequest)
             }
@@ -493,13 +485,15 @@ class _Peer:
     def check(self, name: str, result: types.CallToolResult) -> None:
         if self.marks(name).get("output") == "void" and result.structured_content is None:
             return
-        if self.tools:
-            validate(
-                self.tools,
-                name,
-                result.structured_content,
-                f"structured output from {self.name}.{name}",
-            )
+        validate_schema(
+            self._output_schema(name),
+            result.structured_content,
+            f"structured output from {self.name}.{name}",
+        )
+
+    def _output_schema(self, name: str) -> Mapping[str, Any] | None:
+        listed = self.tools and definition(self.tools, name)
+        return listed.get("outputSchema") if listed else None
 
     def decode(
         self, name: str, result: types.CallToolResult, output: str | None
@@ -524,11 +518,7 @@ class _Peer:
                     raise ValueError(f"{self.name}.{name} returned no structured content.")
                 return content
             case _:
-                if self.tools and (definition(self.tools, name) or {}).get(
-                    "outputSchema"
-                ):
-                    return content
-                return result
+                return content if self._output_schema(name) else result
 
     def _cancel_effect(self, task_id: str, tool_name: str | None) -> _Effect:
         own = self.effect_of(tool_name) if tool_name else None
@@ -555,7 +545,7 @@ class _Peer:
                 self._cancel_effect(params.task_id, tool_name),
                 f"{self.name}.{method}",
             )
-        params.meta = self.link._options.meta
+        params.meta = self.link.meta
         async with self._session([_tasks.TASKS]) as client:
             return await client.session.send_request(
                 _tasks.TaskRequest(method=method, params=params), decode
@@ -568,7 +558,7 @@ class _Peer:
         cursor: str | None = None,
     ) -> _events.PolledEvents:
         params = _events.PollParams(
-            name=name, arguments=arguments, cursor=cursor, _meta=self.link._options.meta
+            name=name, arguments=arguments, cursor=cursor, _meta=self.link.meta
         )
         async with self._session([advertise(_events.EVENTS)]) as client:
             return await client.session.send_request(
@@ -586,7 +576,7 @@ class _Peer:
         return await _events.initial_cursor(
             label,
             partial(self.events, name, clean),
-            self.link._options.timeout,
+            self.link.timeout,
         )
 
     def subscribe_event(
@@ -610,7 +600,7 @@ class _Peer:
             self.changes,
             cursor,
             check,
-            self.link._options.timeout,
+            self.link.timeout,
         )
 
     @asynccontextmanager
@@ -619,7 +609,7 @@ class _Peer:
     ) -> AsyncIterator[_events.Frames]:
         """Open a stream of the event ``name`` after ``cursor``."""
         meta: dict[str, Any] = {
-            **(self.link._options.meta or {}),
+            **(self.link.meta or {}),
             types.PROTOCOL_VERSION_META_KEY: types.LATEST_PROTOCOL_VERSION,
             types.CLIENT_INFO_META_KEY: dict(self.link.identity),
             types.CLIENT_CAPABILITIES_META_KEY: {"extensions": {_events.EVENTS: {}}},
@@ -661,17 +651,17 @@ class _Peer:
 
     def _binding(self, *, through_holon: bool = False) -> Binding:
         """How to reach the app. Holon serves its events, at an address of its own."""
-        bindings, options = self.link.bindings, self.link._options
+        link = self.link
         http_client = partial(
             httpx2.AsyncClient,
             trust_env=False,
             max_redirects=0,
-            timeout=httpx2.Timeout(options.timeout, read=None),
+            timeout=httpx2.Timeout(link.timeout, read=None),
         )
-        if bindings is not None:
-            if self.name not in bindings:
+        if link.bindings is not None:
+            if self.name not in link.bindings:
                 raise RuntimeError(f"Dependency {self.name} has no binding.")
-            return {"http_client": http_client, **bindings[self.name]}
+            return {"http_client": http_client, **link.bindings[self.name]}
         prefix = self.name.upper().replace("-", "_") + "_MCP_"
         if not (endpoint := os.environ.get(prefix + "URL")):
             raise RuntimeError(
@@ -681,7 +671,7 @@ class _Peer:
         if through_holon and (holon := os.environ.get("HOLON_APPS_URL")):
             # The token is for the app's own endpoint.
             endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
-        auth = _HolonAuth(options.override, token)
+        auth = _HolonAuth(link.override, token)
         return {"endpoint": endpoint, "http_client": partial(http_client, auth=auth)}
 
     @asynccontextmanager
@@ -690,7 +680,7 @@ class _Peer:
     ) -> AsyncIterator[Transport]:
         binding = self._binding(through_holon=through_holon)
         link = self.link
-        own = link._options.override or link.bindings is not None
+        own = link.override or link.bindings is not None
         req = None if own else _request.get()
         refused: list[int] = []
 
@@ -726,7 +716,7 @@ class _Peer:
                     name=identity["name"], version=identity["version"]
                 ),
                 mode=types.LATEST_PROTOCOL_VERSION,
-                read_timeout_seconds=self.link._options.timeout,
+                read_timeout_seconds=self.link.timeout,
                 elicitation_callback=_decline,
                 extensions=extensions,
             )
@@ -969,7 +959,7 @@ class _Events:
         ) as client:
             pages = _paginate(
                 "events/list",
-                self._peer.link._options.meta,
+                self._peer.link.meta,
                 lambda p: client.session.send_request(
                     _events.EventsListRequest(params=p), _events.EventsPage
                 ),
@@ -1080,11 +1070,11 @@ class Apps:
             elicit: Answers the questions that functions ask, such as that of ``confirm``. Without one,
                 a call that asks raises ``ToolCallError``.
         """
-        now = self._link._options
-        options = replace(
+        now = self._link
+        link = replace(
             now,
             timeout=now.timeout if timeout is None else timeout,
             meta=now.meta if meta is None else cast(types.RequestParamsMeta, meta),
             elicit=elicit or now.elicit,
         )
-        return type(self)(replace(self._link, _options=options))
+        return type(self)(link)

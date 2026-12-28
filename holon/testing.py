@@ -60,7 +60,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from holon import _context
 from holon._app import App, TaskFn, _Function
 from holon._client import App as Peer
-from holon._client import Binding, Elicit, Link, ToolCallError, _Options, _Tasks
+from holon._client import Binding, Elicit, Link, ToolCallError, _Tasks
 from holon._context import Caller
 from holon._files import File, b64url, extract_files
 from holon._tasks import CreateTaskResult
@@ -142,7 +142,7 @@ class _Tools:
 
     def _peer(self, elicit: Elicit | None = None) -> Peer:
         bindings = {"app": self._connected.binding}
-        return Peer(Link(_IDENTITY, bindings, _options=_Options(elicit=elicit)), "app")
+        return Peer(Link(_IDENTITY, bindings, elicit=elicit), "app")
 
     async def call(
         self,
@@ -273,8 +273,7 @@ class Connected:
         tool, _, result = await self._begin(fn, args, kwargs)
         if isinstance(result, CreateTaskResult):
             return result.task_id
-        if isinstance(result, InputRequiredResult) or result.is_error:
-            raise ToolCallError("app", tool.name, result)
+        self.tools._peer()._peer.succeeded(tool.name, result)
         raise RuntimeError(f"{tool.name} ran, but not as a task.")
 
     @overload

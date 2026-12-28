@@ -119,8 +119,7 @@ async def serve(app: App) -> None:
     ``OTEL_EXPORTER_OTLP_ENDPOINT`` set (and ``OTEL_SDK_DISABLED`` not ``true``), the MCP SDK's spans for
     each request and each call to a dependency are exported there, the last of them as the server stops.
 
-    On SIGTERM it takes no new calls, answers those that wait for a task that the task goes on, and gives
-    the other calls in flight up to 50 seconds to finish.
+    On SIGTERM it takes no new calls, and gives those in flight up to 50 seconds to finish.
 
     Without Holon in front, nobody signs in: every caller is anonymous.
     """

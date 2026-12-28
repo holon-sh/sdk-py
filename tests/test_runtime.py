@@ -115,24 +115,6 @@ async def test_client_unwraps_value_and_void_outputs(monkeypatch):
             b"Paid",
         )
 
-    # Also verify a server sending output="void" with no structuredContent.
-    plain = MCPServer("plain")
-
-    @plain.tool()
-    def noop() -> CallToolResult:
-        return CallToolResult(content=[])
-
-    tools = [
-        {
-            "name": "noop",
-            "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"sh.holon/fn": {"output": "void"}},
-        },
-    ]
-    serving = plain.streamable_http_app(stateless_http=True)
-    async with served_apps(serving, {"plain": tools}) as apps:
-        assert await apps.plain.noop() is None
-
 
 @asynchronous
 async def test_a_tool_is_called_by_its_own_name_whether_or_not_it_has_a_method():

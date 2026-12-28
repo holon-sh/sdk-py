@@ -442,7 +442,7 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
     export = tool_def(
         "export_orders",
         outputSchema=url,
-        annotations={"destructiveHint": False, "sh.holon/fn": {"task": True}},
+        annotations={"destructiveHint": False},
     )
     form = {"message": "Sure?", "requestedSchema": {"type": "object"}}
     asked = {"q": {"method": "elicitation/create", "params": form}}
@@ -484,7 +484,7 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
     audit_def = tool_def(
         "audit",
         outputSchema=url,
-        annotations={"readOnlyHint": True, "sh.holon/fn": {"task": True}},
+        annotations={"readOnlyHint": True},
     )
     cancelled: list[str] = []
 

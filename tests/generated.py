@@ -41,12 +41,7 @@ async def contract(app):
         listed = await client.tools.list()
     tools = []
     for each in listed:
-        tool = each.model_dump(by_alias=True, exclude_none=True)
-        fields = tool.get("outputSchema", {}).get("properties", {})
-        if [*fields] == ["result"]:
-            output = "void" if fields["result"].get("type") == "null" else "value"
-            tool["annotations"]["sh.holon/fn"] = {"output": output}
-        tools.append(tool)
+        tools.append(each.model_dump(by_alias=True, exclude_none=True))
     events = []
     if app._events:
         async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:

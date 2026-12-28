@@ -110,8 +110,8 @@ class _Apps(_Base):
             "shop",
             _shop.Shop,
             {
-                "open": {"readOnlyHint": True, "sh.holon/fn": {"output": "value"}},
-                "export": {"sh.holon/fn": {"output": "object", "task": True}},
+                "open": {"readOnlyHint": True},
+                "export": {"destructiveHint": False},
                 "ping": {},
             },
             events={"placed": {"name": "placed", "payloadSchema": {"type": "object"}}},

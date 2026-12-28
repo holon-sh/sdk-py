@@ -404,8 +404,8 @@ class Written:
         return arguments, ready
 
 
-def extract_files(result: CallToolResult) -> list[File]:
-    """Decode embedded resource files from a tool result."""
+def downloads(result: CallToolResult) -> list[File]:
+    """Return the files in a tool's result: its embedded resources."""
     files: list[File] = []
     for part in result.content:
         if isinstance(part, EmbeddedResource):

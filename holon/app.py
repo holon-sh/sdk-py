@@ -63,7 +63,7 @@ from holon._context import (
 )
 from holon._errors import ToolCallError
 from holon._events import Event, Subscription
-from holon._files import Accept, File, MaxSize
+from holon._files import Accept, File, MaxSize, downloads
 from holon._tasks import (
     Cancelled,
     Completed,
@@ -102,5 +102,6 @@ __all__ = [
     "Working",
     "ask",
     "context",
+    "downloads",
     "get_context",
 ]

@@ -5,11 +5,12 @@ from itertools import count
 from types import ModuleType
 
 from mcp import Client
-from mcp.types import LATEST_PROTOCOL_VERSION, PaginatedRequestParams
+from mcp.types import PaginatedRequestParams
 
 from holon._client import App, Apps
 from holon._events import EventsListRequest, EventsPage
 from holon._generated import RESERVED, methods
+from holon._tasks import TASKS
 from holon.testing import connect
 
 numbers = count()
@@ -35,22 +36,28 @@ def generate(name, tools):
     return json.loads(answered.stdout)
 
 
+def marks(tool, tasks):
+    """What the CLI writes of a listed ``tool`` for its clients."""
+    fields = tool.get("outputSchema", {}).get("properties", {})
+    if fields.keys() == {"result"}:
+        output = "void" if fields["result"].get("type") == "null" else "value"
+    else:
+        output = "object" if "outputSchema" in tool else None
+    return {
+        **({"output": output} if output else {}),
+        **({"effect": "read"} if tool["annotations"]["readOnlyHint"] else {}),
+        **({"task": True} if tasks else {}),
+    }
+
+
 async def contract(app):
     """The app's tools and events as the CLI reads them from ``tools/list`` and ``events/list``."""
     async with connect(app) as client:
         listed = await client.tools.list()
-    tools = []
-    for each in listed:
-        tool = each.model_dump(by_alias=True, exclude_none=True)
-        told = tool.pop("_meta")["sh.holon/fn"]
-        marks = {key: told[key] for key in ("output", "task") if key in told}
-        if tool["annotations"]["readOnlyHint"]:
-            marks["effect"] = "read"
-        tool["annotations"]["sh.holon/fn"] = marks
-        tools.append(tool)
     events = []
-    if app._events:
-        async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
+    async with Client(app.server) as client:
+        extensions = client.server_capabilities.extensions or {}
+        if app._events:
             page = await client.session.send_request(
                 EventsListRequest(params=PaginatedRequestParams()), EventsPage
             )
@@ -58,6 +65,10 @@ async def contract(app):
                 event.model_dump(by_alias=True, exclude_none=True)
                 for event in page.events
             ]
+    tools = [each.model_dump(by_alias=True, exclude_none=True) for each in listed]
+    for tool in tools:
+        tool.pop("_meta", None)
+        tool["annotations"]["sh.holon/fn"] = marks(tool, TASKS.identifier in extensions)
     return {"tools": tools, "events": events}
 
 

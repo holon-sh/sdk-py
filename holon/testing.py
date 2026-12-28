@@ -63,7 +63,7 @@ from holon._client import App as Peer
 from holon._client import Binding, Elicit, Link, _Tasks
 from holon._context import Caller
 from holon._errors import ToolCallError
-from holon._files import File, b64url, extract_files
+from holon._files import File, b64url, downloads
 from holon._tasks import CreateTaskResult
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
@@ -322,7 +322,7 @@ class Connected:
         else:
             result = peer.succeeded(tool.name, started)
         if (returns := declared.returns) is None:
-            [file] = extract_files(result)
+            [file] = downloads(result)
             return file
         dump = partial(returns.dump_json, by_alias=True, round_trip=True)
         try:

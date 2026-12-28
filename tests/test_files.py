@@ -26,8 +26,16 @@ from mcp.types import (
 from pydantic import BaseModel, Discriminator, Field, RootModel, Tag
 from pydantic.dataclasses import dataclass
 
-from holon._files import extract_files
-from holon.app import Accept, App, File, MaxSize, ToolCallError, ToolError, ask
+from holon.app import (
+    Accept,
+    App,
+    File,
+    MaxSize,
+    ToolCallError,
+    ToolError,
+    ask,
+    downloads,
+)
 from holon.serve import App as Served
 from holon.serve import _asgi
 from holon.testing import accept, connect
@@ -293,7 +301,7 @@ async def test_a_received_file_has_no_folder_in_its_name():
             uri = f"file:///{quote(sent, safe='')}"
             blob = BlobResourceContents(uri=uri, blob="")
             embedded = EmbeddedResource(type="resource", resource=blob)
-            assert extract_files(CallToolResult(content=[embedded]))[0].name == name
+            assert downloads(CallToolResult(content=[embedded]))[0].name == name
 
 
 @asynchronous
@@ -308,7 +316,7 @@ async def test_the_files_of_another_server_are_read_as_it_wrote_them():
         TextResourceContents(uri="note://hello", text=""),
     ]
     parts = [EmbeddedResource(type="resource", resource=each) for each in held]
-    found = extract_files(CallToolResult(content=parts))
+    found = downloads(CallToolResult(content=parts))
     assert [(each.name, each.mime_type, await each.read()) for each in found] == [
         ("q3 a.csv", "text/csv", b"a,b"),
         ("hello.md", "text/markdown", "é".encode()),
@@ -316,7 +324,7 @@ async def test_the_files_of_another_server_are_read_as_it_wrote_them():
     ]
     bad = BlobResourceContents(uri="file:///q3.csv", blob="YSxi!")
     with pytest.raises(ValueError, match="base64"):
-        extract_files(
+        downloads(
             CallToolResult(content=[EmbeddedResource(type="resource", resource=bad)])
         )
 
@@ -457,7 +465,6 @@ async def test_only_a_client_with_the_extension_is_shown_what_takes_a_file():
     }
     async with connect(app) as client:
         assert [tool.name for tool in await client.tools.list()] == [*shown]
-    assert shown["export"].meta["sh.holon/fn"]["output"] == "file"
     assert shown["export"].output_schema is None
     assert shown["load"].input_schema["properties"]["table"]["x-mcp-file"] == {
         "accept": ["text/csv", ".csv"],

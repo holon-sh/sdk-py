@@ -10,7 +10,7 @@ from typing_extensions import TypedDict
 
 from holon._client import App, Link
 from holon.app import App as ServerApp
-from holon.app import Completed, File, ToolCallError
+from holon.app import Completed, File, ToolCallError, downloads
 
 READ = {
     "name": "read",
@@ -108,8 +108,7 @@ async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
     async with behind_holon(monkeypatch, shop=app) as (apps, _):
         assert await apps.shop.orders() == [{"id": 1, "item": "tea"}]
         assert await apps.shop.note(text="ok") is None
-        got = await apps.shop.receipt()
-        assert isinstance(got, File)
+        [got] = downloads(await apps.shop.receipt())
         assert (got.name, got.mime_type, await got.read()) == (
             "receipt.pdf",
             "application/pdf",

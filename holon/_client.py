@@ -63,7 +63,7 @@ from holon._context import (
 )
 from holon._errors import ToolCallError, error_text
 from holon._events import ListedEvent, Subscription
-from holon._files import FILES, Written, extract_files, repeatable
+from holon._files import FILES, Written, downloads, repeatable
 from holon._generated import (
     definition,
     methods,
@@ -483,7 +483,7 @@ class _Peer:
             case "void":
                 return None
             case "file":
-                [file] = extract_files(result)
+                [file] = downloads(result)
                 return file
             case "value" | "text":
                 if isinstance(content, Mapping) and "result" in content:

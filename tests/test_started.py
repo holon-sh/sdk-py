@@ -216,12 +216,8 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
                     await ask()
                 assert gone.value.error.code == INVALID_PARAMS
 
-        assert not hasattr(pack, "start")
-
-        # Contract is older than the app, which has since dropped the task mark.
-        pack_tool = apps.reports._peer.annotations["pack"]
-        pack_tool["sh.holon/fn"] = {"effect": "write", "output": "object", "task": True}
         assert await pack(store="sf") == {"url": "sf"}
+        assert await (await pack.start(store="sf")).result() == {"url": "sf"}
 
 
 @asynchronous
@@ -235,7 +231,6 @@ async def test_task_fn_local_and_testing_calls_and_server_cancel_effect():
     async with connect(app, principal={"subject": "ada"}) as ada:
         _, exporting, auditing, *_ = await ada.tools.list()
         for listed, effect in ((exporting, "write"), (auditing, "read")):
-            assert listed.meta["sh.holon/fn"] == {"output": "object", "task": True}
             assert listed.annotations.read_only_hint is (effect == "read")
             assert listed.output_schema["required"] == ["url"]
 

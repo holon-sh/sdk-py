@@ -145,7 +145,9 @@ Out = TypeVar("Out")
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
-_STILL_RUNNING = tool_error("Still running. It goes on; do not start it again.")
+_GOES_ON = "It goes on; do not start it again."
+_STILL_RUNNING = tool_error(f"Still running. {_GOES_ON}")
+_WAITING = "Waiting for an answer that this client cannot give"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -284,7 +286,7 @@ async def _ended(
     tell: Callable[[str | None], Awaitable[None]] | None = None,
     *,
     slowest: float = 0,
-    so_far: bool = False,
+    without_tasks: bool = False,
     abandon_on_cancel: bool = False,
 ) -> Completed[Out] | None:
     """Poll ``status`` until the task completes, or is not there. Raises why it did not complete."""
@@ -300,9 +302,12 @@ async def _ended(
                 raise ToolError(f"{name} was cancelled.")
             case Working(message=said, value=value) | InputRequired(
                 message=said, value=value
-            ):
-                if so_far and value is not None:
+            ) as state:
+                if without_tasks and value is not None:
                     return Completed(value)
+                if without_tasks and isinstance(state, InputRequired):
+                    waits = f"{_WAITING}: {said}" if said else f"{_WAITING}."
+                    raise ToolError(f"{waits}\n{_GOES_ON}")
                 if tell is not None:
                     await tell(said)
                 await asyncio.sleep(pause)
@@ -1232,7 +1237,7 @@ class _Tasks(Extension):
                     _HOLD_POLL,
                     tell,
                     slowest=_HOLD_POLL_SLOWEST,
-                    so_far=True,
+                    without_tasks=True,
                     abandon_on_cancel=True,
                 )
                 if ended is not None:
@@ -1263,12 +1268,21 @@ class _Tasks(Extension):
             if ctx.method == "tasks/get":
                 return _task(told[0], began, **await declared.told(state))
             after = self._changed if declared.effect != "read" else None
-            waits = isinstance(state, InputRequired)
             if isinstance(params, UpdateParams):
-                if waits and (update := declared.update):
+                asked = state.input_requests if isinstance(state, InputRequired) else {}
+                answers = {
+                    key: answer
+                    for key, answer in params.input_responses.items()
+                    if key in asked
+                }
+                if answers:
+                    if (update := declared.update) is None:
+                        raise ToolError(f"{told[1]} takes no answers.")
                     running = _Running("update", declared.effect, after)
-                    await _run(running, update, raw_id, params.input_responses)
-            elif (waits or isinstance(state, Working)) and (cancel := declared.cancel):
+                    await _run(running, update, raw_id, answers)
+            elif isinstance(state, Working | InputRequired) and (
+                cancel := declared.cancel
+            ):
                 await _run(_Running("cancel", declared.effect, after), cancel, raw_id)
             return {}
         except ToolError as error:

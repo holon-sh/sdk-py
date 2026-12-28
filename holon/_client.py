@@ -498,7 +498,7 @@ class _Peer:
             case _:
                 return content if self._output_schema(name) else result
 
-    def _cancel_effect(self, task_id: str, tool_name: str | None) -> _Effect:
+    def _task_effect(self, task_id: str, tool_name: str | None) -> _Effect:
         own = self.effect_of(tool_name) if tool_name else None
         prefix, sep, rest = task_id.partition(":")
         if sep and prefix != tool_name:
@@ -518,9 +518,9 @@ class _Peer:
         *,
         tool_name: str | None = None,
     ) -> Reply:
-        if method == "tasks/cancel":
+        if method != "tasks/get":
             _check_call(
-                self._cancel_effect(params.task_id, tool_name),
+                self._task_effect(params.task_id, tool_name),
                 f"{self.name}.{method}",
             )
         params.meta = self.link.meta

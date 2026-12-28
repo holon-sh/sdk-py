@@ -35,8 +35,10 @@ The work is the app's own. Neither Holon nor this package keeps a record of it, 
 it, so keep what must survive in a database.
 
 A client that knows MCP's tasks gets the id at once. For any other client the call waits for the result, as a call of a
-slow function does. For work that outlasts a call, let ``status`` return the job so far as the ``value`` of
-:class:`Working`: such a client then gets it at once, and asks again through a function that the app declares.
+slow function does. For work that outlasts a call, let ``status`` return the job so far, of the type that the task
+completes with, as the ``value`` of :class:`Working`: such a client then gets it at once, and asks again through a
+function that the app declares. Without that value, its call of a task that waits for a person ends with an error that
+says so.
 
 A task that needs a person returns :class:`InputRequired` with what it asks, and gets the answers through ``update``.
 

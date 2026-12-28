@@ -182,6 +182,9 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
         with pytest.raises(ToolCallError, match="No such store"):
             await export.start(store="none")
         run = await export.start(store="sf")
+        app.jobs["sf"] = InputRequired(APPROVAL)
+        with pytest.raises(MCPError, match="export_orders takes no answers"):
+            await apps.reports.tasks.update(run.id, APPROVE)
         app.jobs["sf"] = Failed("The store closed.")
         assert await run.status() == Failed("The store closed.")
         with pytest.raises(ToolCallError, match="The store closed"):
@@ -328,7 +331,16 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_shutdown
         await t
         assert res.is_error and res.content[0].text == "run was cancelled."
 
-        # 4. Shutdown / draining triggers immediate release even while status is blocked in-flight.
+        # 4. A task that waits for a person and gives no value so far ends the hold.
+        t = asyncio.create_task(finish("asks", InputRequired(APPROVAL, "Which year?")))
+        res = await plain.call_tool("run", {"mode": "asks"})
+        await t
+        assert res.is_error and res.content[0].text == (
+            "Waiting for an answer that this client cannot give: Which year?\n"
+            "It goes on; do not start it again."
+        )
+
+        # 5. Shutdown / draining triggers immediate release even while status is blocked in-flight.
         blocked_entered.clear()
         calling = asyncio.create_task(plain.call_tool("run", {"mode": "blocked-drain"}))
         await asyncio.wait_for(blocked_entered.wait(), timeout=1.0)
@@ -341,8 +353,10 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_shutdown
 def test_no_clock_ends_the_hold_of_a_call_without_tasks(monkeypatch):
     app = App("com.example/hold", version="1", description="Hold")
     cancelled = []
+    asked = asyncio.Event()
 
     def status(id: str) -> TaskState[Export] | None:
+        asked.set()
         return Working()
 
     @app.task.write(status=status, cancel=cancelled.append, destructive=False)
@@ -354,9 +368,10 @@ def test_no_clock_ends_the_hold_of_a_call_without_tasks(monkeypatch):
         loop = asyncio.get_running_loop()
         async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as plain:
             holding = asyncio.create_task(plain.call_tool("run", {}))
-            await asyncio.sleep(0.1)
+            await asyncio.wait_for(asked.wait(), 5)
             monkeypatch.setattr(loop, "time", lambda now=loop.time: now() + 600)
-            await asyncio.sleep(0.1)
+            asked.clear()
+            await asyncio.wait_for(asked.wait(), 5)
             assert not holding.done()
             holding.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -449,6 +464,8 @@ async def test_a_task_that_waits_for_a_person_asks_takes_the_answers_and_can_be_
 
         app.runs["release"]["status"] = "waiting"
         assert await run.status() == InputRequired(APPROVAL, "Waiting for approval")
+        await apps.runner.tasks.update(run.id, {"earlier": APPROVE["approve"]})
+        assert app.runs["release"]["status"] == "waiting"
         with pytest.raises(ToolCallError) as asking:
             await run.result()
         assert asking.value.result.input_requests == APPROVAL

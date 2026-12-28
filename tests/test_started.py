@@ -9,7 +9,8 @@ import anyio
 import httpx2
 import pytest
 from helpers import asynchronous, behind_holon, peer_apps, served, tool_def
-from mcp import Client
+from mcp import Client, ClientSession
+from mcp.client.sse import sse_client
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, LATEST_PROTOCOL_VERSION
 from typing_extensions import TypeAliasType, TypedDict
@@ -395,6 +396,29 @@ async def test_a_hold_ends_when_its_client_hangs_up(json_response):
         before = len(asked)
         await asyncio.sleep(2)
         assert before == len(asked) > 0
+
+
+@asynchronous
+async def test_a_hold_over_sse_lasts_until_the_task_ends():
+    app = App("com.example/reports", version="1", description="Reports")
+    states = [Working(), Working(), Completed({"url": "/audit"})]
+
+    def status(id: str) -> TaskState[Export] | None:
+        return states.pop(0)
+
+    @app.task.read(status=status)
+    def audit() -> str:
+        """Audit the reports."""
+        return "a1"
+
+    async with (
+        served(app.server.sse_app()) as origin,
+        sse_client(f"{origin}/sse") as streams,
+        ClientSession(*streams) as plain,
+    ):
+        await plain.initialize()
+        audited = await plain.call_tool("audit", {})
+        assert audited.structured_content == {"url": "/audit"}
 
 
 ID = "signed.task.id"

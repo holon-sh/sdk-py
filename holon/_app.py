@@ -1192,8 +1192,12 @@ class _Tasks(Extension):
         assert declared.status is not None
         name, step = f"{tool_name}'s task", count(1)
 
+        request = ctx.request
+        web = request.scope.get("app") if request else None
+        in_json = getattr(web and web.state, "in_json", False)
+
         async def tell(said: str | None) -> None:
-            if ctx.request is not None and await ctx.request.is_disconnected():
+            if request and in_json and await request.is_disconnected():
                 raise ClientDisconnect
             with suppress(Exception):
                 await ctx.session.report_progress(next(step), message=said)
@@ -1265,7 +1269,9 @@ class _Server(MCPServer[Any]):
         return options
 
     def streamable_http_app(self, **options: Any) -> Starlette:
-        return super().streamable_http_app(**self._fitting(options))
+        web = super().streamable_http_app(**self._fitting(options))
+        web.state.in_json = options.get("json_response", False)
+        return web
 
     async def run_streamable_http_async(self, **options: Any) -> None:
         await super().run_streamable_http_async(**self._fitting(options))

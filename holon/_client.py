@@ -472,7 +472,7 @@ class _Peer:
             return result
         wrapped = [*schema.get("properties", {})] == ["result"]
         if wrapped and schema.get("additionalProperties", False) is False:
-            return content["result"]
+            return content.get("result")
         return content
 
     def _task_effect(self, task_id: str, tool_name: str | None) -> _Effect:

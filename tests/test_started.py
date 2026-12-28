@@ -219,8 +219,7 @@ async def test_task_fn_local_and_testing_calls_and_server_cancel_effect():
     async with connect(app, principal={"subject": "ada"}) as ada:
         _, exporting, auditing, *_ = await ada.tools.list()
         for listed, effect in ((exporting, "write"), (auditing, "read")):
-            told = {"effect": effect, "output": "object", "confirm": False}
-            assert listed.meta["sh.holon/fn"] == {**told, "task": True}
+            assert listed.meta["sh.holon/fn"] == {"output": "object", "task": True}
             assert listed.annotations.read_only_hint is (effect == "read")
             assert listed.output_schema["required"] == ["url"]
 

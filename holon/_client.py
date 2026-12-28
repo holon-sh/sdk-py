@@ -332,9 +332,8 @@ class _Peer:
                     said = f"{self.name}.{name} was cancelled."
                     raise ToolCallError(self.name, name, _errors.tool_error(said))
                 case InputRequired(input_requests=asked):
-                    raise ToolCallError(
-                        self.name, name, types.InputRequiredResult(input_requests=asked)
-                    )
+                    asking = types.InputRequiredResult(input_requests=dict(asked))
+                    raise ToolCallError(self.name, name, asking)
             waits = _errors.Waits()
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
 

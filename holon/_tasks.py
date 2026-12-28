@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Generic, Literal, TypeAlias, TypeVar
 
@@ -39,7 +40,7 @@ class InputRequired:
         value: The job so far, as for :class:`Working`.
     """
 
-    input_requests: types.InputRequests
+    input_requests: Mapping[str, types.InputRequest]
     message: str | None = None
     value: Any = None
 

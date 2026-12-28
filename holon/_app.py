@@ -843,7 +843,7 @@ class _Function(FuncMetadata):
             case Working(message=said):
                 return {"status": "working", **({"statusMessage": said} if said else {})}
             case InputRequired(input_requests=asked, message=said):
-                asking = InputRequiredResult(input_requests=asked).model_dump(
+                asking = InputRequiredResult(input_requests=dict(asked)).model_dump(
                     by_alias=True, mode="json", exclude_none=True
                 )
                 return {

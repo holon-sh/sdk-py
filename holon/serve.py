@@ -1,4 +1,13 @@
-"""Serves an app at the paths Holon gives it: ``python -m holon.serve server.py``."""
+"""Run an app as a plain web server, without Holon.
+
+``python -m holon.serve server.py`` does it from a shell, and this from Python::
+
+    import asyncio
+
+    from holon.serve import load, serve
+
+    asyncio.run(serve(load("server.py")))
+"""
 
 from __future__ import annotations
 
@@ -59,7 +68,12 @@ _MALFORMED = PlainTextResponse(
 
 @dataclass(frozen=True)
 class App:
-    """An app's module: its MCP server, and the directory of its page."""
+    """An app's module, from :func:`load`.
+
+    Attributes:
+        server: Its MCP server.
+        frontend: The directory of its page.
+    """
 
     server: MCPServer[Any]
     frontend: Path | None = None
@@ -105,8 +119,10 @@ async def serve(app: App) -> None:
     ``OTEL_EXPORTER_OTLP_ENDPOINT`` set (and ``OTEL_SDK_DISABLED`` not ``true``), the MCP SDK's spans for
     each request and each call to a dependency are exported there, the last of them as the server stops.
 
-    On SIGTERM it takes no new calls, releases non-task task holds immediately, and finishes calls in
-    flight for up to 50 seconds.
+    On SIGTERM it takes no new calls, answers those that wait for a task that the task goes on, and gives
+    the other calls in flight up to 50 seconds to finish.
+
+    Without Holon in front, nobody signs in: every caller is anonymous.
     """
     provider: TracerProvider | None = None
     disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"

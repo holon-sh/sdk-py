@@ -105,13 +105,13 @@ class _Problem(_Wire):
 
 @dataclass(frozen=True)
 class Event(Generic[Row_co]):
-    """Something that happened in another app.
+    """Something that happened in another app, from its :class:`Subscription`.
 
     Attributes:
         id: The same each time this event is delivered, so it tells a repeat apart.
         name: The event's name.
         timestamp: When the server saw it, as an ISO 8601 text.
-        data: What happened. For an ``@app.event``, the row it returned.
+        data (Row): What happened. For an ``@app.event``, the row it returned.
         cursor: The place after this event. Store it and pass it as ``since`` to resume here.
     """
 
@@ -255,10 +255,10 @@ async def _drive(
 
 
 class Subscription(Generic[Row]):
-    """The events of another app from one place on.
+    """The events of another app from one place on, to loop over with ``async for``.
 
-    Iterate directly with ``async for`` or wrap in ``async with`` to close immediately on exit.
-    It reconnects by itself, and ends only by raising why the server refused to go on.
+    It connects again by itself while the app is away, and ends only by raising why the app refused to
+    go on. Wrap it in ``async with`` to close it as soon as the loop is left.
     """
 
     def __init__(

@@ -56,6 +56,8 @@ def _valid_caller(app: str, session: str) -> bool:
 
 
 class AddressClaims(TypedDict, total=False):
+    """The ``address`` of :class:`IdentityClaims`."""
+
     formatted: str
     street_address: str
     locality: str
@@ -65,9 +67,8 @@ class AddressClaims(TypedDict, total=False):
 
 
 class IdentityClaims(TypedDict, total=False):
-    """Standard OpenID Connect claims.
-
-    https://openid.net/specs/openid-connect-core-1_0.html#StandardClaims
+    """The `standard claims <https://openid.net/specs/openid-connect-core-1_0.html#StandardClaims>`_ of
+    OpenID Connect. Which of them are there depends on the identity provider and the granted scopes.
     """
 
     name: str
@@ -93,7 +94,18 @@ class IdentityClaims(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class Principal:
-    """The user a request acts for."""
+    """The person a request acts for, as Holon admitted them.
+
+    Attributes:
+        issuer: The identity provider that vouches for the person.
+        subject: The person's id at ``issuer``. Another issuer may give the same id to someone else,
+            so compare both.
+        client_id: The OAuth client the person signed in through.
+        scopes: The OAuth scopes the request was granted.
+        claims: What the identity provider says of the person, such as ``claims.get("name")``.
+        actor: The ``act`` claim of RFC 8693: who acts for the person, such as an app that called
+            with ``act_as``.
+    """
 
     issuer: str
     subject: str
@@ -105,14 +117,19 @@ class Principal:
 
 @dataclass(frozen=True)
 class Caller:
-    """The app a request comes from or is bound for."""
+    """The app that made a request, within its session.
+
+    Attributes:
+        app: The app's name on its installation.
+        session: The session it runs in: ``"production"``, or the name of a development session.
+    """
 
     app: str
     session: str
 
     @property
     def identifier(self) -> str:
-        """Deterministic lowercase identifier for this caller, at most 63 characters."""
+        """A name for the two in lowercase letters, digits and underscores, at most 63 of them, such as for a database."""
         if not _valid_caller(self.app, self.session):
             raise ValueError(f"Invalid caller: {self.session!r}/{self.app!r}")
         slug = self.app.replace("-", "_")
@@ -124,14 +141,24 @@ class Caller:
 
 
 class EgressDestination(BaseModel):
-    """A host and port list that a bound app needs egress access to."""
+    """An outbound TCP destination that a bound app may reach.
+
+    Attributes:
+        host: The host.
+        ports: Its ports.
+    """
 
     host: str
     ports: list[int]
 
 
 class Binding(BaseModel):
-    """Environment variables and egress rules returned by a service binding tool."""
+    """What the ``bind`` tool of a binding provider returns.
+
+    Attributes:
+        env: The environment variables that the bound app gets.
+        egress: The destinations that it may reach.
+    """
 
     env: dict[str, str] = Field(default_factory=dict)
     egress: list[EgressDestination] = Field(default_factory=list)
@@ -139,12 +166,25 @@ class Binding(BaseModel):
 
 @dataclass(frozen=True)
 class RequestContext:
+    """Who is calling, from :func:`context`.
+
+    Attributes:
+        principal: The person the request acts for, or ``None`` when nobody is signed in.
+        caller: The app that made the request, or ``None`` when no app did. It is also ``None`` when
+            an app whose ``server.json`` says ``reach: person`` acts for the person, with ``act_as``,
+            on an app that it does not require. Then ``principal.actor`` names it.
+    """
+
     principal: Principal | None
     caller: Caller | None
 
     @property
     def owner(self) -> str:
-        """Stable key for data owned by the caller. Raises ``ToolError`` when signed out."""
+        """A stable key for data that belongs to the caller.
+
+        It is ``user:<issuer>:<subject>`` for a person, or else the calling app's ``identifier``.
+        Raises ``ToolError("Sign in first.")`` when the caller is neither.
+        """
         if self.principal is not None:
             return f"user:{self.principal.issuer}:{self.principal.subject}"
         if self.caller is not None:
@@ -153,7 +193,11 @@ class RequestContext:
 
 
 def context() -> RequestContext:
-    """Who the current MCP request comes from: the person and the calling app."""
+    """Return who is calling: the person, and the app that made the request.
+
+    It works inside a function, a task's or event's callback, a resource or a prompt, and in
+    whatever these call. Outside a request both are ``None``. ``get_context`` is another name for it.
+    """
     admitted = get_access_token()
     extra = (admitted.claims or {}) if admitted else {}
     caller: Caller | None = None

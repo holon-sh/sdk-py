@@ -67,9 +67,21 @@ def declared(
 
 
 class File:
-    """A file: a path, bytes, or an async iterator of bytes with its ``size``.
+    """A file that a function takes or returns.
 
-    Its ``name`` has no folder in it, so that it is safe to save under.
+    A function takes one as an argument that also states its :class:`MaxSize`, and returns one by
+    itself, as its whole result.
+
+    Args:
+        source: The file's path, its bytes, or an async iterator of its bytes.
+        name: Its name. A path has one already.
+        mime_type: Its media type, or else one guessed from the name.
+        size: How many bytes an async iterator will give. Only that needs one.
+
+    Attributes:
+        name (str | None): Its name, without any folder, so that it is safe to save under.
+        mime_type (str): Its media type, as the sender states it.
+        size (int): How many bytes it has.
     """
 
     def __init__(
@@ -273,7 +285,11 @@ class _Rule:
 
 
 class Accept(_Rule):
-    """The media types, such as ``image/*``, or name endings a file must claim to be taken."""
+    """Limits a :class:`File` to media types, such as ``image/*``, or to names that end as given.
+
+    ``Annotated[File, Accept("image/*", ".pdf"), MaxSize(5_000_000)]`` takes any of the two. It goes by
+    what the sender says of the file, not by its bytes.
+    """
 
     def __init__(self, *types: str) -> None:
         super().__init__("accept", [*types])
@@ -293,7 +309,7 @@ class Accept(_Rule):
 
 
 class MaxSize(_Rule):
-    """The most bytes a function takes in one file."""
+    """Limits a :class:`File` to at most ``size`` bytes. No function takes a ``File`` without it."""
 
     def __init__(self, size: int) -> None:
         super().__init__("maxSize", size)

@@ -37,13 +37,14 @@ def tool_error(text: str) -> types.CallToolResult:
 
 
 class ToolCallError(ToolError, RuntimeError):
-    """Raised when a tool call or task fails, is cancelled, or needs input.
+    """What a call to another app raises when the function refused it, with the function's own message.
 
-    Subclasses ``mcp.server.mcpserver.exceptions.ToolError`` so uncaught peer errors inside
-    an ``MCPServer`` tool surface their detail to callers instead of a generic failure.
+    A call that asked something which nobody answered raises it too, and so does the ``result()`` of a
+    task that failed or was cancelled. It is a :class:`~holon.app.ToolError`, so a function that does not
+    catch it passes the message on to its own caller.
 
     Attributes:
-        result: The error or input-required result.
+        result: The whole MCP result that said so.
     """
 
     def __init__(

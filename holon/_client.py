@@ -297,13 +297,6 @@ async def _paginate(
     raise RuntimeError(f"{method} pagination exceeded page limit")
 
 
-def _error_result(message: str) -> types.CallToolResult:
-    return types.CallToolResult(
-        content=[types.TextContent(type="text", text=message)],
-        is_error=True,
-    )
-
-
 @dataclass(frozen=True)
 class _Peer:
     link: Link
@@ -365,13 +358,12 @@ class _Peer:
                     result = (
                         task.result
                         if isinstance(task, CompletedTask)
-                        else _error_result(message)
+                        else _errors.tool_error(message)
                     )
                     raise ToolCallError(self.name, name, result)
                 case Cancelled():
-                    raise ToolCallError(
-                        self.name, name, _error_result(f"{self.name}.{name} was cancelled.")
-                    )
+                    said = f"{self.name}.{name} was cancelled."
+                    raise ToolCallError(self.name, name, _errors.tool_error(said))
             waits = _errors.Waits()
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
 
@@ -522,13 +514,11 @@ class _Peer:
             case "file":
                 [file] = extract_files(result)
                 return file
-            case "value":
+            case "value" | "text":
                 if isinstance(content, Mapping) and "result" in content:
                     return content["result"]
-                raise ValueError(f"{self.name}.{name} returned no structured value.")
-            case "text":
-                if isinstance(content, Mapping) and "result" in content:
-                    return content["result"]
+                if output == "value":
+                    raise ValueError(f"{self.name}.{name} returned no structured value.")
                 return "\n".join(
                     p.text for p in result.content if isinstance(p, types.TextContent)
                 )
@@ -577,12 +567,11 @@ class _Peer:
     async def event_poll(
         self,
         name: str,
-        arguments: Mapping[str, object],
+        arguments: dict[str, Any],
         cursor: str | None = None,
     ) -> _events.PolledEvents:
-        clean = Written(arguments).alone(f"{self.name}.{name}")
         params = _events.PollParams(
-            name=name, arguments=clean, cursor=cursor, _meta=self.link._options.meta
+            name=name, arguments=arguments, cursor=cursor, _meta=self.link._options.meta
         )
         async with self._session([advertise(_events.EVENTS)]) as client:
             return await client.session.send_request(
@@ -590,13 +579,13 @@ class _Peer:
             )
 
     async def event_now(self, name: str, arguments: Mapping[str, object]) -> str:
+        label = f"{self.name}.{name}"
+        clean = Written(arguments).alone(label)
         try:
-            return (await self.event_poll(name, arguments, cursor=None)).cursor
+            return (await self.event_poll(name, clean)).cursor
         except MCPError as error:
             if error.error.code != types.METHOD_NOT_FOUND:
                 raise
-        label = f"{self.name}.{name}"
-        clean = Written(arguments).alone(label)
         return await _events.initial_cursor(
             label,
             partial(self.events, name, clean),
@@ -629,7 +618,7 @@ class _Peer:
 
     @asynccontextmanager
     async def events(
-        self, name: str, arguments: Mapping[str, object], cursor: str | None
+        self, name: str, arguments: dict[str, Any], cursor: str | None
     ) -> AsyncIterator[_events.Frames]:
         """Open a stream of the event ``name`` after ``cursor``."""
         meta: dict[str, Any] = {
@@ -641,7 +630,7 @@ class _Peer:
         propagate.inject(meta)
         params: dict[str, Any] = {
             "name": name,
-            "arguments": Written(arguments).alone(f"{self.name}.{name}"),
+            "arguments": arguments,
             "_meta": meta,
             **({} if cursor is None else {"cursor": cursor}),
         }
@@ -1003,10 +992,6 @@ class _Events:
         return self._peer.subscribe_event(name, arguments or {}, cursor)
 
 
-def _event_attr(name: str) -> str:
-    return re.sub(r"[^0-9A-Za-z_]", "_", name)
-
-
 class App:
     """A dependency, as ``apps.<name>``: callable tool and event descriptors beside MCP's own nouns."""
 
@@ -1047,7 +1032,7 @@ class App:
             else ((str(item["name"]), item) for item in (events or ()))
         )
         for key, spec in event_pairs:
-            if (attr := _event_attr(key)) in RESERVED:
+            if (attr := re.sub(r"[^0-9A-Za-z_]", "_", key)) in RESERVED:
                 continue
             wire_name = str(spec.get("name") or key)
             payload = spec.get("payloadSchema")
@@ -1064,7 +1049,7 @@ class App:
                     setattr(self, attr, _ToolAndEvent(existing._tool, event_tool))
             elif not (isinstance(existing, _EventTool) and existing._name == attr):
                 setattr(self, attr, event_tool)
-        self._name, self._generated, self._peer = name, tools, peer
+        self._name, self._peer = name, peer
         self.tools = _Tools(peer)
         self.tasks = _Tasks(peer)
         self.events = _Events(peer)
@@ -1085,7 +1070,6 @@ class Own:
     def __init__(self, name: str, tools: type[Any]) -> None:
         for wire_name, attr in methods(tools).items():
             setattr(self, attr, _OwnTool(name, wire_name))
-        self._name, self._generated = name, tools
 
 
 class Unread:

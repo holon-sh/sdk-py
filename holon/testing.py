@@ -209,11 +209,12 @@ class Connected:
         """Return a client view answering elicitations with ``elicit``."""
         return dataclasses.replace(self, _elicit=elicit, _confirm=None)
 
-    def _prepare_args(
+    async def _begin(
         self, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[Tool, _Function, dict[str, Any]]:
+    ) -> tuple[Tool, _Function, CallToolResult | InputRequiredResult | CreateTaskResult]:
+        """Call ``fn`` over MCP HTTP, as a task if it is one, and return what it answers at once."""
         tool: Tool | None = getattr(fn, "__holon__", None)
-        if tool is None or not isinstance(tool, Tool) or self._offered.get(tool.name) is not tool:
+        if not isinstance(tool, Tool) or self._offered.get(tool.name) is not tool:
             raise TypeError(f"{fn!r} is not a function that this app declared.")
         declared: _Function = tool.fn_metadata  # type: ignore[assignment]
         names, model = declared.names, declared.arg_model
@@ -240,7 +241,10 @@ class Connected:
             explicit = _holding(files, send(exclude_unset=True))
             model.model_validate(explicit)
             arguments = explicit
-        return tool, declared, arguments
+        started = await self.tools._answering(
+            tool.name, lambda app: app.tasks.start(tool.name, arguments)
+        )
+        return tool, declared, started
 
     async def start(
         self,
@@ -250,10 +254,7 @@ class Connected:
         **kwargs: P.kwargs,
     ) -> str:
         """Start a declared task over MCP HTTP and return its wire task id."""
-        tool, _, arguments = self._prepare_args(fn, args, kwargs)
-        result = await self.tools._answering(
-            tool.name, lambda app: app.tasks.start(tool.name, arguments)
-        )
+        tool, _, result = await self._begin(fn, args, kwargs)
         if isinstance(result, CreateTaskResult):
             return result.task_id
         if isinstance(result, InputRequiredResult) or result.is_error:
@@ -294,15 +295,12 @@ class Connected:
     ) -> R: ...
     async def call(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         """Call a declared function or task over MCP HTTP and hydrate its typed return value."""
-        tool, declared, arguments = self._prepare_args(fn, args, kwargs)
-        result = await self.tools._answering(
-            tool.name, lambda app: app.tasks.start(tool.name, arguments)
-        )
-        if isinstance(result, CreateTaskResult):
-            peer = self.tools._peer(self._elicit)._peer
-            result = await peer.finished(tool.name, result.task_id)
-        if isinstance(result, InputRequiredResult) or result.is_error:
-            raise ToolCallError("app", tool.name, result)
+        tool, declared, started = await self._begin(fn, args, kwargs)
+        peer = self.tools._peer(self._elicit)._peer
+        if isinstance(started, CreateTaskResult):
+            result = await peer.finished(tool.name, started.task_id)
+        else:
+            result = peer.succeeded(tool.name, started)
         if (returns := declared.returns) is None:
             [file] = extract_files(result)
             return file

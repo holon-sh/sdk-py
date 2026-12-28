@@ -103,6 +103,7 @@ from holon._context import (
     _Running,
     context,
 )
+from holon._errors import tool_error
 from holon._events import EVENTS, PollParams
 from holon._files import (
     EXTENSION,
@@ -142,11 +143,7 @@ Out = TypeVar("Out")
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
-def _tool_error(text: str) -> CallToolResult:
-    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
-
-
-_STILL_RUNNING = _tool_error("Still running. It goes on; do not start it again.")
+_STILL_RUNNING = tool_error("Still running. It goes on; do not start it again.")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -697,13 +694,6 @@ class _Function(FuncMetadata):
     status: _Status[Any] | None = None
     cancel: _Cancel | None = None
 
-    def gives(self, name: str, shape: Any) -> str:
-        """Set that callers get ``shape``, and return how it is sent."""
-        self.returns, self.output_schema, self.wrap_output, output = _output_adapter(
-            name, shape
-        )
-        return output
-
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
     ) -> dict[str, Any]:
@@ -759,7 +749,7 @@ class _Function(FuncMetadata):
                 with _Running("status", "read"):
                     result = await self.answer(value)
             case Failed(message=message):
-                result = _tool_error(message)
+                result = tool_error(message)
             case _:
                 raise TypeError(f"status returned {state!r}, not how the task is.")
         whole = result.model_dump(by_alias=True, mode="json", exclude_none=True)
@@ -876,11 +866,12 @@ def _build(
         inline_bytes(schema)
 
     declared = _Function(arg_model=arguments, names=wire, effect=effect)
+    shape = hints["return"]
     if task is not None:
-        declared.status, declared.cancel, completed_shape = task
-        output = declared.gives(name, completed_shape)
-    else:
-        output = declared.gives(name, hints["return"])
+        declared.status, declared.cancel, shape = task
+    declared.returns, declared.output_schema, declared.wrap_output, output = (
+        _output_adapter(name, shape)
+    )
 
     ours: dict[str, Any] = {
         "sh.holon/fn": {
@@ -1140,9 +1131,9 @@ class _Tasks(Extension):
                             with _Running(name, "read"):
                                 return await declared.answer(value)
                         case Failed(message=message):
-                            return _tool_error(message)
+                            return tool_error(message)
                         case Cancelled():
-                            return _tool_error(f"{tool_name} was cancelled.")
+                            return tool_error(f"{tool_name} was cancelled.")
                         case None:
                             return _STILL_RUNNING
                         case Working(message=said):
@@ -1152,7 +1143,7 @@ class _Tasks(Extension):
                         case _:
                             raise TypeError(f"status returned {state!r}")
                 except ToolError as error:
-                    return _tool_error(str(error))
+                    return tool_error(str(error))
                 except Exception as error:
                     raise _crashed(name) from error
                 await asyncio.sleep(_HOLD_POLL)

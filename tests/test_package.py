@@ -114,7 +114,7 @@ class _Apps(_Base):
                 "export": {"sh.holon/fn": {"effect": "write", "output": "object", "task": True}},
                 "ping": {},
             },
-            events=[{"name": "placed", "payloadSchema": {"type": "object"}}],
+            events={"placed": {"name": "placed", "payloadSchema": {"type": "object"}}},
         )
 
 class _HolonApps(_Apps):

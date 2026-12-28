@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import builtins
 import os
-import re
 import time
 from collections.abc import (
     AsyncIterator,
@@ -66,7 +65,6 @@ from holon._errors import ToolCallError, error_text
 from holon._events import Event, ListedEvent, Subscription
 from holon._files import FILES, Written, extract_files, repeatable
 from holon._generated import (
-    RESERVED,
     definition,
     methods,
     validate,
@@ -122,10 +120,7 @@ Item = TypeVar("Item")
 Extra = TypeVar("Extra")
 
 _Identity: TypeAlias = tuple[str, str | None] | Literal["app"]
-_Annotations: TypeAlias = Mapping[str, types.ToolAnnotations | Mapping[str, object]]
-_EventsInput: TypeAlias = (
-    Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]]
-)
+_Annotations: TypeAlias = Mapping[str, Mapping[str, object]]
 Elicit: TypeAlias = Callable[[types.ElicitRequestParams], Awaitable[types.ElicitResult]]
 
 _PATIENCE = 10
@@ -492,10 +487,7 @@ class _Peer:
 
     def marks(self, name: str) -> Mapping[str, object]:
         """What the contract says of a function beside MCP's annotations: ``effect``, ``output``, ``task``."""
-        annotations = (self.annotations or {}).get(name, {})
-        if isinstance(annotations, types.ToolAnnotations):
-            annotations = annotations.model_extra or {}
-        marks = annotations.get("sh.holon/fn")
+        marks = (self.annotations or {}).get(name, {}).get("sh.holon/fn")
         return marks if isinstance(marks, Mapping) else {}
 
     def check(self, name: str, result: types.CallToolResult) -> None:
@@ -871,8 +863,7 @@ class _ToolAndEvent:
     """Combines a tool descriptor and an event descriptor that share a Python attribute name."""
 
     def __init__(self, tool: _Tool, event: _EventTool) -> None:
-        self._tool, self._event = tool, event
-        self.now, self.subscribe = event.now, event.subscribe
+        self._tool, self.now, self.subscribe = tool, event.now, event.subscribe
 
     async def __call__(self, /, **arguments: Any) -> Any:
         return await self._tool(**arguments)
@@ -1006,24 +997,13 @@ class _Events:
 class App:
     """A dependency, as ``apps.<name>``: callable tool and event descriptors beside MCP's own nouns."""
 
-    @overload
-    def __init__(self, link: Link, name: str) -> None: ...
-    @overload
-    def __init__(
-        self,
-        link: Link,
-        name: str,
-        tools: type[Any] | None,
-        annotations: _Annotations | None,
-        events: _EventsInput | None = None,
-    ) -> None: ...
     def __init__(
         self,
         link: Link,
         name: str,
         tools: type[Any] | None = None,
         annotations: _Annotations | None = None,
-        events: _EventsInput | None = None,
+        events: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         peer = _Peer(link, name, tools, annotations)
         if tools is not None:
@@ -1037,29 +1017,10 @@ class App:
                     else (_ReadTool if marks.get("effect") == "read" else _Tool)
                 )
                 setattr(self, attr, cls(peer, wire_name, kind))
-        event_pairs = (
-            events.items()
-            if isinstance(events, Mapping)
-            else ((str(item["name"]), item) for item in (events or ()))
-        )
-        for key, spec in event_pairs:
-            if (attr := re.sub(r"[^0-9A-Za-z_]", "_", key)) in RESERVED:
-                continue
-            wire_name = str(spec.get("name") or key)
-            payload = spec.get("payloadSchema")
-            event_tool = _EventTool(
-                peer,
-                wire_name,
-                payload if isinstance(payload, Mapping) else None,
-            )
-            existing = self.__dict__.get(attr)
-            if isinstance(existing, _Tool):
-                setattr(self, attr, _ToolAndEvent(existing, event_tool))
-            elif isinstance(existing, _ToolAndEvent):
-                if existing._event._name != attr:
-                    setattr(self, attr, _ToolAndEvent(existing._tool, event_tool))
-            elif not (isinstance(existing, _EventTool) and existing._name == attr):
-                setattr(self, attr, event_tool)
+        for attr, spec in (events or {}).items():
+            event = _EventTool(peer, spec["name"], spec.get("payloadSchema"))
+            called = self.__dict__.get(attr)
+            setattr(self, attr, _ToolAndEvent(called, event) if called else event)
         self._name, self._peer = name, peer
         self.tools = _Tools(peer)
         self.tasks = _Tasks(peer)

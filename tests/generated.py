@@ -9,7 +9,7 @@ from mcp.types import LATEST_PROTOCOL_VERSION, PaginatedRequestParams
 
 from holon._client import App, Apps
 from holon._events import EventsListRequest, EventsPage
-from holon._generated import RESERVED
+from holon._generated import RESERVED, methods
 from holon.testing import connect
 
 numbers = count()
@@ -67,18 +67,25 @@ def generated(*tools):
     return module.Generated
 
 
+def named(events):
+    """``events`` by the method that flong names after each, as the CLI passes them."""
+    if not events:
+        return None
+    asked = [{"name": e["name"], "inputSchema": {"type": "object"}} for e in events]
+    names = methods(generated(*asked))
+    return {names[each["name"]]: each for each in events}
+
+
 def index(link, servers):
     """The apps that ``holon.apps`` declares for the tools and events of ``servers``, by name."""
     made = {}
     for name, spec in servers.items():
-        if isinstance(spec, dict):
-            tools, events = list(spec.get("tools", ())), list(spec.get("events", ()))
-        else:
-            tools, events = list(spec), []
+        spec = spec if isinstance(spec, dict) else {"tools": spec}
+        tools, events = spec["tools"], spec.get("events", ())
         listed = generated(*tools) if tools else None
         client = type("Client", (App, listed), {}) if listed else App
         annotations = {tool["name"]: tool.get("annotations", {}) for tool in tools}
-        made[name] = client, listed, annotations, events or None
+        made[name] = client, listed, annotations, named(events)
 
     class Index(Apps):
         def __init__(self, link):

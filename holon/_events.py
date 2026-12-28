@@ -14,10 +14,11 @@ from collections.abc import (
 )
 from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass
-from typing import Annotated, Any, Generic, Literal, Self, TypeVar
+from typing import Annotated, Any, Generic, Self, TypeVar
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+from mcp import Method
 from mcp.shared.exceptions import MCPError, RequestTimeoutError
 from mcp.types import (
     METHOD_NOT_FOUND,
@@ -27,7 +28,6 @@ from mcp.types import (
     JSONRPCNotification,
     PaginatedRequestParams,
     PaginatedResult,
-    Request,
     RequestParams,
     Result,
 )
@@ -63,10 +63,6 @@ class ListedEvent(_Wire):
     payload_schema: dict[str, Any] | None = None
 
 
-class EventsListRequest(Request[PaginatedRequestParams, Literal["events/list"]]):
-    method: Literal["events/list"] = "events/list"
-
-
 class EventsPage(PaginatedResult):
     events: list[ListedEvent]
 
@@ -76,11 +72,6 @@ class PollParams(RequestParams):
     arguments: dict[str, Any] | None = None
     cursor: str | None = None
     max_events: Annotated[int, Field(ge=0)] | None = None
-
-
-class PollRequest(Request[PollParams, Literal["events/poll"]]):
-    method: Literal["events/poll"] = "events/poll"
-    name_param = "name"
 
 
 class _Occurrence(_Wire):
@@ -97,6 +88,10 @@ class PolledEvents(Result):
     has_more: bool = False
     truncated: bool = False
     next_poll_ms: int | None = None
+
+
+LIST = Method("events/list", PaginatedRequestParams, EventsPage)
+POLL = Method("events/poll", PollParams, PolledEvents, name_param="name")
 
 
 class _Active(_Wire):

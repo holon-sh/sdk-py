@@ -5,12 +5,12 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import httpx2
-from mcp import Client, types
+from mcp import Client, Method, types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 
-from holon._events import EventsListRequest, EventsPage
+from holon._events import LIST
 from holon._watch import CHANGES
 
 
@@ -18,14 +18,13 @@ class Happened(types.Notification[dict[str, Any], str]):
     pass
 
 
-class Poll(types.Request[dict[str, Any], str]):
-    name_param = "name"
-
-
 class Polled(types.Result):
     events: list[dict[str, Any]]
     cursor: str
     has_more: bool
+
+
+POLL = Method("events/poll", dict, Polled, name_param="name")
 
 
 class Relay:
@@ -65,10 +64,7 @@ class Relay:
         self.seen.append((ctx.method, app, dict(ctx.request.headers)))
         if ctx.method == "events/list":
             async with self._client(app, ctx.request.headers) as client:
-                page = await client.session.send_request(
-                    EventsListRequest(params=types.PaginatedRequestParams()),
-                    EventsPage,
-                )
+                page = await client.request(LIST, types.PaginatedRequestParams())
                 return page.model_dump(by_alias=True, exclude_none=True)
         if ctx.method == "events/stream":
             try:
@@ -89,11 +85,7 @@ class Relay:
             client.listen(resource_subscriptions=[CHANGES]) as notices,
         ):
 
-            async def poll():
-                asked = Poll(method="events/poll", params=params)
-                return await client.session.send_request(asked, Polled)
-
-            read = await poll()
+            read = await client.request(POLL, params)
             await tell("active", cursor=read.cursor, truncated=False, heartbeatMs=500)
             while True:
                 for event in read.events:
@@ -104,7 +96,7 @@ class Relay:
                     with suppress(TimeoutError):
                         await asyncio.wait_for(anext(notices), 0.4)
                 try:
-                    read = await poll()
+                    read = await client.request(POLL, params)
                 except MCPError as error:
                     told = error.error.model_dump(exclude_none=True)
                     await tell("terminated", error=told)

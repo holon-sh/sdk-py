@@ -92,6 +92,7 @@ from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
+from starlette.requests import ClientDisconnect
 
 from holon._context import (
     Caller,
@@ -1192,6 +1193,8 @@ class _Tasks(Extension):
         name, step = f"{tool_name}'s task", count(1)
 
         async def tell(said: str | None) -> None:
+            if ctx.request is not None and await ctx.request.is_disconnected():
+                raise ClientDisconnect
             with suppress(Exception):
                 await ctx.session.report_progress(next(step), message=said)
 
@@ -1211,6 +1214,8 @@ class _Tasks(Extension):
                         return await declared.answer(ended.value)
             except ToolError as error:
                 return tool_error(str(error))
+            except ClientDisconnect:
+                pass
             except Exception as error:
                 raise _crashed(name) from error
         return _STILL_RUNNING

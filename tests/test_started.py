@@ -6,8 +6,9 @@ import re
 import time
 
 import anyio
+import httpx2
 import pytest
-from helpers import asynchronous, behind_holon, peer_apps, tool_def
+from helpers import asynchronous, behind_holon, peer_apps, served, tool_def
 from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, LATEST_PROTOCOL_VERSION
@@ -364,6 +365,36 @@ def test_no_clock_ends_the_hold_of_a_call_without_tasks(monkeypatch):
         assert cancelled == []
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@asynchronous
+async def test_a_hold_ends_when_its_client_hangs_up(json_response):
+    app = App("com.example/reports", version="1", description="Reports")
+    asked = []
+
+    def status(id: str) -> TaskState[Export] | None:
+        asked.append(id)
+        return Working()
+
+    @app.task.read(status=status)
+    def audit() -> str:
+        """Audit the reports."""
+        return "a1"
+
+    serving = app.server.streamable_http_app(
+        stateless_http=True, json_response=json_response
+    )
+    params = {"name": "audit", "arguments": {}}
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    accept = {"accept": "application/json, text/event-stream"}
+    async with served(serving) as origin, httpx2.AsyncClient(headers=accept) as web:
+        with pytest.raises(httpx2.ReadTimeout):
+            await web.post(f"{origin}/mcp", json=call, timeout=0.5)
+        await asyncio.sleep(1)
+        before = len(asked)
+        await asyncio.sleep(2)
+        assert before == len(asked) > 0
 
 
 ID = "signed.task.id"

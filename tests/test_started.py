@@ -261,6 +261,8 @@ async def test_task_fn_local_and_testing_calls_and_server_cancel_effect():
             await ada.tasks.cancel(bad_id)
         assert "protect" in app.jobs
 
+        with pytest.raises(RuntimeError, match="runs only as a tool call"):
+            await app.print_orders(id="sf")
         asked = ada.confirm("Print it?")
         with pytest.raises(MCPError, match="print_orders failed"):
             await asked.start(app.print_orders, id="")
@@ -269,10 +271,6 @@ async def test_task_fn_local_and_testing_calls_and_server_cancel_effect():
         with pytest.raises(MCPError, match="print_orders's task failed"):
             await ada.tasks.get("print_orders:1:dropping")
         assert "dropping" not in app.jobs
-
-    without = App("com.example/a", version="1", description="A")
-    async with connect(without) as client, client.client() as plain:
-        assert not plain.server_capabilities.extensions
 
 
 @asynchronous

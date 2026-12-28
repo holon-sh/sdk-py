@@ -64,7 +64,7 @@ from holon._client import Binding, Elicit, Link, _Tasks
 from holon._context import Caller
 from holon._errors import ToolCallError
 from holon._files import File, b64url, downloads
-from holon._tasks import CreateTaskResult
+from holon._tasks import Started
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
@@ -228,7 +228,7 @@ class Connected:
 
     async def _begin(
         self, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[Tool, _Function, CallToolResult | InputRequiredResult | CreateTaskResult]:
+    ) -> tuple[Tool, _Function, Started]:
         """Call ``fn`` over MCP HTTP, as a task if it is one, and return what it answers at once."""
         tool: Tool | None = getattr(fn, "__holon__", None)
         if not isinstance(tool, Tool) or self._offered.get(tool.name) is not tool:
@@ -271,11 +271,8 @@ class Connected:
         **kwargs: P.kwargs,
     ) -> str:
         """Start one of the app's tasks and return its id, for ``tasks.get`` and ``tasks.cancel``."""
-        tool, _, result = await self._begin(fn, args, kwargs)
-        if isinstance(result, CreateTaskResult):
-            return result.task_id
-        self.tools._peer()._peer.succeeded(tool.name, result)
-        raise RuntimeError(f"{tool.name} ran, but not as a task.")
+        tool, _, reply = await self._begin(fn, args, kwargs)
+        return await self.tools._peer()._peer.started(tool.name, reply)
 
     @overload
     async def call(
@@ -315,12 +312,9 @@ class Connected:
         It takes the function itself with its own arguments, and returns what the function returned, as
         it reads back from what was sent. Raises ``ToolCallError`` when the function refuses.
         """
-        tool, declared, started = await self._begin(fn, args, kwargs)
+        tool, declared, reply = await self._begin(fn, args, kwargs)
         peer = self.tools._peer(self._elicit)._peer
-        if isinstance(started, CreateTaskResult):
-            result = await peer.finished(tool.name, started.task_id)
-        else:
-            result = peer.succeeded(tool.name, started)
+        result = await peer.settled(tool.name, reply)
         if (returns := declared.returns) is None:
             [file] = downloads(result)
             return file

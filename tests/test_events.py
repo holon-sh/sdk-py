@@ -380,9 +380,7 @@ async def test_a_row_that_the_contract_does_not_allow_is_refused():
 async def test_events_are_only_in_events_list_never_in_tools_list():
     app = shop()
     async with connect(app) as client:
-        listed = {tool.name: tool for tool in await client.tools.list()}
-        assert "order_placed" not in listed
-        assert [*listed] == ["place"]
+        assert [tool.name for tool in await client.tools.list()] == ["place"]
 
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
         asked = EventsListRequest(params=PaginatedRequestParams())

@@ -349,19 +349,13 @@ class TaskFn(Generic[P, Out]):
         start_fn: Callable[..., Any],
         status_fn: _Status[Out],
         tool: Tool,
-        *,
-        confirmed: bool,
     ) -> None:
-        self._start, self._status, self._confirmed = start_fn, status_fn, confirmed
+        self._start, self._status = start_fn, status_fn
         self.__holon__ = tool
         functools.update_wrapper(self, function)
 
     async def start(self, /, *args: P.args, **kwargs: P.kwargs) -> str:
         """Start the task and return the id that its function returned."""
-        if self._confirmed:
-            _refuse(
-                f"{self.__name__} asks its caller first, so it runs only as a tool call"
-            )
         result = self._start(*args, **kwargs)
         return _began(await result if inspect.isawaitable(result) else result)
 
@@ -381,25 +375,13 @@ class _TaskDecorator(Protocol[Out]):
 
 
 class _Fn:
-    def __init__(self, offer: Callable[..., Tool], changed: Callable[[], None]) -> None:
-        self._offer, self._changed = offer, changed
+    def __init__(self, offer: Callable[..., Any]) -> None:
+        self._offer = offer
 
     def _declare(
         self, effect: _Effect, confirm: _Confirm | None, options: _Options
     ) -> Callable[[_F], _F]:
-        def decorate(function: _F) -> _F:
-            name = function.__name__
-
-            @functools.wraps(function)
-            def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
-                _refuse(f"{name} asks its caller first, so it runs only as a tool call")
-
-            guarded = _guarded(effect, function, self._changed)
-            made: Any = refuse if confirm is not None else guarded
-            made.__holon__ = self._offer(effect, function, guarded, confirm, **options)
-            return cast(_F, made)
-
-        return decorate
+        return lambda function: self._offer(effect, function, confirm, **options)
 
     @overload
     def read(self, function: _F, /) -> _F: ...
@@ -470,8 +452,8 @@ class _Fn:
 
 
 class _Task:
-    def __init__(self, offer: Callable[..., Tool], changed: Callable[[], None]) -> None:
-        self._offer, self._changed = offer, changed
+    def __init__(self, offer: Callable[..., Any]) -> None:
+        self._offer = offer
 
     def _declare(
         self,
@@ -501,16 +483,14 @@ class _Task:
                 raise TypeError(
                     f"{function.__name__}: with task, return the id, an unguessable str."
                 )
-            guarded = _guarded(effect, function, self._changed)
-            tool = self._offer(
+            start = self._offer(
                 effect,
                 function,
-                guarded,
                 confirm,
                 task=(status, cancel, update, completed_shape),
                 **options,
             )
-            return TaskFn(function, guarded, status, tool, confirmed=bool(confirm))
+            return TaskFn(function, start, status, start.__holon__)
 
         return decorate
 
@@ -1416,12 +1396,12 @@ class App:
     @cached_property
     def fn(self) -> _Fn:
         """Declare functions offered by this app: ``@app.fn.read`` or ``@app.fn.write`` (``@app.fn`` for short)."""
-        return _Fn(self._offer, self._changes.tell)
+        return _Fn(self._offer)
 
     @cached_property
     def task(self) -> _Task:
         """Declare app-owned tasks: ``@app.task.read(status=...)`` or ``@app.task.write(status=...)`` (``@app.task`` for short)."""
-        return _Task(self._offer, self._changes.tell)
+        return _Task(self._offer)
 
     def event(self, *, now: _Now) -> Callable[[_F], _F]:
         """Declare an event source: rows that keep coming, which other apps and agents subscribe to.
@@ -1475,21 +1455,29 @@ class App:
     def _offer(
         self,
         effect: _Effect,
-        original: Callable[..., Any],
-        guarded: Callable[..., Any],
+        function: Callable[..., Any],
         confirm: _Confirm | None,
         **options: Any,
-    ) -> Tool:
-        name: str = original.__name__
-        self._check_registerable(original)
+    ) -> Any:
+        """Add a tool, and return what the app's own code calls, which has the tool as ``__holon__``."""
+        name: str = function.__name__
+        self._check_registerable(function)
+        called: Any = _guarded(effect, function, self._changes.tell)
         try:
-            tool = _build(effect, guarded, confirm, **options)
+            tool = _build(effect, called, confirm, **options)
         except Exception as error:
             raise TypeError(f"{name}: {error}") from error
         if options.get("page") and self.page is None:
             raise TypeError(f"{name} sets page=True, but its App has no page=...")
-        self._tools[name] = tool
-        return tool
+        if confirm is not None:
+
+            @functools.wraps(function)
+            def refuse(*_args: Any, **_kwargs: Any) -> NoReturn:
+                _refuse(f"{name} asks its caller first, so it runs only as a tool call")
+
+            called = refuse
+        called.__holon__ = self._tools[name] = tool
+        return called
 
     @cached_property
     def server(self) -> MCPServer[Any]:

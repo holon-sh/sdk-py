@@ -38,21 +38,11 @@ def generate(name, tools):
 
 async def contract(app):
     """The app's tools and events as the CLI reads them from ``tools/list`` and ``events/list``."""
-    extensions = [FILES, TASKS]
-    async with Client(app.server, extensions=extensions) as client:
+    async with Client(app.server, extensions=[FILES, TASKS]) as client:
         listed = (await client.list_tools()).tools
-        tasks = TASKS.identifier in (client.server_capabilities.extensions or {})
     tools = []
     for each in listed:
-        tool = each.model_dump(by_alias=True, exclude_none=True)
-        fields = tool.get("outputSchema", {}).get("properties", {})
-        marks = {"task": True} if tasks else {}
-        if [*fields] == ["result"]:
-            void = fields["result"].get("type") == "null"
-            marks["output"] = "void" if void else "value"
-        if marks:
-            tool["annotations"]["sh.holon/fn"] = marks
-        tools.append(tool)
+        tools.append(each.model_dump(by_alias=True, exclude_none=True))
     events = []
     if app._events:
         async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:

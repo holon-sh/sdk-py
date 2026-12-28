@@ -278,8 +278,9 @@ class _Peer:
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None
     ) -> types.CallToolResult:
-        extensions = [FILES, _tasks.TASKS] if self.marks(name).get("task") else [FILES]
-        reply = await self.call(name, arguments, extensions, _tasks.STARTED)
+        reply = await self.call(
+            name, arguments, [FILES, _tasks.TASKS], _tasks.STARTED
+        )
         return await self.settled(name, reply)
 
     async def settled(self, name: str, reply: _tasks.Started) -> types.CallToolResult:
@@ -319,6 +320,7 @@ class _Peer:
                     raise
                 await waits.next()
                 continue
+            waits = _errors.Waits()
             match self.task_state(name, task):
                 case TaskCompleted(value=result):
                     return result
@@ -349,7 +351,6 @@ class _Peer:
                         )
                         answered.update(new)
                         continue
-            waits = _errors.Waits()
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
 
     async def _answers(
@@ -459,9 +460,8 @@ class _Peer:
         if (effect := self.effect_of(name)) not in (None, "read"):
             _check_call(effect, label)
         written = Written(sent)
-        job = self.marks(name).get("task") and _tasks.TASKS not in extensions
         async with self._session(extensions) as client:
-            if not job and self.tools and (listed := definition(self.tools, name)):
+            if self.tools and (listed := definition(self.tools, name)):
                 client.session._absorb_tool_listing(
                     types.ListToolsResult(tools=[types.Tool.model_validate(listed)]),
                     complete=True,
@@ -469,18 +469,15 @@ class _Peer:
             result = await self._send(
                 client, name, written, decode, input_responses, request_state
             )
-        if isinstance(result, types.CallToolResult) and not (job or result.is_error):
-            self.check(name, result)
+            if isinstance(result, types.CallToolResult) and not result.is_error:
+                try:
+                    self.check(name, result)
+                except ValueError:
+                    if _tasks.TASKS in extensions or not await _keeps_tasks(client):
+                        raise
         return result
 
-    def marks(self, name: str) -> Mapping[str, object]:
-        """What the contract says of a function beside MCP's annotations: ``output``, ``task``."""
-        marks = (self.annotations or {}).get(name, {}).get("sh.holon/fn")
-        return marks if isinstance(marks, Mapping) else {}
-
     def check(self, name: str, result: types.CallToolResult) -> None:
-        if self.marks(name).get("output") == "void" and result.structured_content is None:
-            return
         validate_schema(
             self._output_schema(name),
             result.structured_content,
@@ -491,17 +488,14 @@ class _Peer:
         listed = self.tools and definition(self.tools, name)
         return listed.get("outputSchema") if listed else None
 
-    def decode(
-        self, name: str, result: types.CallToolResult, output: str | None
-    ) -> Any:
-        content = result.structured_content
-        match output:
-            case "void":
-                return None
-            case "value" if content:
-                return content["result"]
-            case _:
-                return content if self._output_schema(name) else result
+    def decode(self, name: str, result: types.CallToolResult) -> Any:
+        content, schema = result.structured_content, self._output_schema(name)
+        if schema is None or content is None:
+            return result
+        wrapped = [*schema.get("properties", {})] == ["result"]
+        if wrapped and schema.get("additionalProperties", False) is False:
+            return content.get("result")
+        return content
 
     def _task_effect(self, task_id: str, tool_name: str | None) -> _Effect:
         own = self.effect_of(tool_name) if tool_name else None
@@ -704,6 +698,13 @@ class _Peer:
                 yield client
 
 
+async def _keeps_tasks(client: Client) -> bool:
+    """Whether the server may have answered a client without tasks with a job, in place of its result."""
+    found = await client.session.send_discover(types.LATEST_PROTOCOL_VERSION)
+    server = types.DiscoverResult.model_validate(found).capabilities
+    return _tasks.TASKS.identifier in (server.extensions or {})
+
+
 class Task(Generic[Output]):
     """A task of another app, from ``.start(...)``, or from ``.task(id)`` with an id that was kept.
 
@@ -765,10 +766,9 @@ class _Finished(Task[Output]):
 class _Tool:
     _peer: _Peer
     _name: str
-    _output: str | None
 
     def _decode(self, result: types.CallToolResult) -> Any:
-        return self._peer.decode(self._name, result, self._output)
+        return self._peer.decode(self._name, result)
 
     async def __call__(self, /, **arguments: Any) -> Any:
         return self._decode(await self._peer.call_tool(self._name, arguments))
@@ -985,10 +985,8 @@ class App:
         peer = _Peer(link, name, tools, annotations)
         if tools is not None:
             for wire_name, attr in methods(tools).items():
-                output = peer.marks(wire_name).get("output")
-                kind = output if isinstance(output, str) else None
                 cls = _ReadTool if peer.effect_of(wire_name) == "read" else _Tool
-                setattr(self, attr, cls(peer, wire_name, kind))
+                setattr(self, attr, cls(peer, wire_name))
         for attr, spec in (events or {}).items():
             event = _EventTool(peer, spec["name"], spec.get("payloadSchema"))
             called = self.__dict__.get(attr)

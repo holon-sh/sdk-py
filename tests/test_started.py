@@ -266,10 +266,9 @@ async def test_task_fn_local_and_testing_calls_and_server_cancel_effect():
 
 
 @asynchronous
-async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_or_shutdown(
+async def test_non_task_tools_call_holds_emits_progress_and_releases_on_shutdown(
     monkeypatch,
 ):
-    monkeypatch.setattr(_app_mod, "_HOLD", 0.3)
     monkeypatch.setattr(_app_mod, "_HOLD_POLL", 0.03)
     app = App("com.example/hold", version="1", description="Hold")
     jobs: dict[str, TaskState[Export] | None] = {}
@@ -320,19 +319,13 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
         await t
         assert res.is_error and res.content[0].text == "run was cancelled."
 
-        # 4. Outlives hold window (including slow in-flight status) -> clean still-running error.
-        for mode in ("slow", "blocked-timeout"):
-            res = await asyncio.wait_for(
-                plain.call_tool("run", {"mode": mode}), timeout=1.0
-            )
-            assert res.is_error
-            assert (
-                res.content[0].text
-                == "Still running. It goes on; do not start it again."
-            )
+        # 4. Has a value while it works -> the value at once.
+        t = asyncio.create_task(finish("so far", Working(value={"url": "so far"})))
+        res = await plain.call_tool("run", {"mode": "so far"})
+        await t
+        assert res.structured_content == {"url": "so far"}
 
         # 5. Shutdown / draining triggers immediate release even while status is blocked in-flight.
-        monkeypatch.setattr(_app_mod, "_HOLD", 45.0)
         blocked_entered.clear()
         calling = asyncio.create_task(plain.call_tool("run", {"mode": "blocked-drain"}))
         await asyncio.wait_for(blocked_entered.wait(), timeout=1.0)
@@ -340,6 +333,37 @@ async def test_non_task_tools_call_holds_emits_progress_and_releases_on_timeout_
         res = await asyncio.wait_for(calling, timeout=0.5)
         assert res.is_error
         assert res.content[0].text == "Still running. It goes on; do not start it again."
+
+
+def test_no_clock_ends_the_hold_of_a_call_without_tasks(monkeypatch):
+    app = App("com.example/hold", version="1", description="Hold")
+    cancelled = []
+    asked = asyncio.Event()
+
+    def status(id: str) -> TaskState[Export] | None:
+        asked.set()
+        return Working()
+
+    @app.task.write(status=status, cancel=cancelled.append, destructive=False)
+    def run() -> str:
+        """Run work."""
+        return "slow"
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as plain:
+            holding = asyncio.create_task(plain.call_tool("run", {}))
+            await asyncio.wait_for(asked.wait(), 5)
+            monkeypatch.setattr(loop, "time", lambda now=loop.time: now() + 600)
+            asked.clear()
+            await asyncio.wait_for(asked.wait(), 5)
+            assert not holding.done()
+            holding.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await holding
+        assert cancelled == []
+
+    asyncio.run(exercise())
 
 
 ID = "signed.task.id"

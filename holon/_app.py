@@ -131,9 +131,8 @@ _PAGE_URI = "ui://page"
 _CONFIRMED = "sh.holon/confirmed"
 _BEGINNING = "start"
 """The cursor of an event source before its first row. Every other cursor is the ``id`` of a row."""
-_HOLD = 45.0
-"""Seconds a non-task tools/call waits for a task before releasing cleanly."""
 _HOLD_POLL = 0.25
+_HOLD_POLL_SLOWEST = 1.0
 _LOCAL_POLL = 0.05
 _logger = logging.getLogger(__name__)
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
@@ -280,9 +279,11 @@ async def _ended(
     interval: float,
     tell: Callable[[str | None], Awaitable[None]] | None = None,
     *,
+    slowest: float = 0,
     abandon_on_cancel: bool = False,
 ) -> Completed[Out] | None:
     """Poll ``status`` until the task completes, or is not there. Raises why it did not complete."""
+    pause = interval
     while True:
         running = _Running(f"{name}'s status", "read")
         match await _run(running, status, task_id, abandon_on_cancel=abandon_on_cancel):
@@ -292,10 +293,13 @@ async def _ended(
                 raise ToolError(message)
             case Cancelled():
                 raise ToolError(f"{name} was cancelled.")
-            case Working(message=said):
+            case Working(message=said, value=value):
                 if tell is not None:
+                    if value is not None:
+                        return Completed(value)
                     await tell(said)
-                await asyncio.sleep(interval)
+                await asyncio.sleep(pause)
+                pause = min(pause + interval, max(interval, slowest))
             case state:
                 raise TypeError(f"status returned {state!r}, not how the task is.")
 
@@ -1191,7 +1195,7 @@ class _Tasks(Extension):
             with suppress(Exception):
                 await ctx.session.report_progress(next(step), message=said)
 
-        async with self._draining.hold(_HOLD):
+        async with self._draining.hold():
             try:
                 ended = await _ended(
                     tool_name,
@@ -1199,6 +1203,7 @@ class _Tasks(Extension):
                     raw_id,
                     _HOLD_POLL,
                     tell,
+                    slowest=_HOLD_POLL_SLOWEST,
                     abandon_on_cancel=True,
                 )
                 if ended is not None:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Annotated, Generic, Literal, TypeAlias, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeAlias, TypeVar
 
 from mcp import types
 from mcp.client.extension import advertise
@@ -21,9 +21,13 @@ class Working:
 
     Attributes:
         message: How far it is.
+        value: The job so far, of the type that the task completes with. A client without MCP's
+            tasks gets it at once in place of waiting, so it should hold what that client needs to
+            ask again, such as the job with its id.
     """
 
     message: str | None = None
+    value: Any = None
 
 
 @dataclass(frozen=True)

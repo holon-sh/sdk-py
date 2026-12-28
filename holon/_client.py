@@ -63,7 +63,7 @@ from holon._context import (
 )
 from holon._errors import ToolCallError, error_text
 from holon._events import ListedEvent, Subscription
-from holon._files import FILES, Written, extract_files, repeatable
+from holon._files import FILES, Written, repeatable
 from holon._generated import (
     definition,
     methods,
@@ -479,21 +479,8 @@ class _Peer:
         match output:
             case "void":
                 return None
-            case "file":
-                [file] = extract_files(result)
-                return file
-            case "value" | "text":
-                if isinstance(content, Mapping) and "result" in content:
-                    return content["result"]
-                if output == "value":
-                    raise ValueError(f"{self.name}.{name} returned no structured value.")
-                return "\n".join(
-                    p.text for p in result.content if isinstance(p, types.TextContent)
-                )
-            case "object":
-                if content is None:
-                    raise ValueError(f"{self.name}.{name} returned no structured content.")
-                return content
+            case "value" if content:
+                return content["result"]
             case _:
                 return content if self._output_schema(name) else result
 

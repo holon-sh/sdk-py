@@ -42,8 +42,10 @@ async def contract(app):
     tools = []
     for each in listed:
         tool = each.model_dump(by_alias=True, exclude_none=True)
-        told = tool.pop("_meta")["sh.holon/fn"]
-        tool["annotations"]["sh.holon/fn"] = told
+        fields = tool.get("outputSchema", {}).get("properties", {})
+        if [*fields] == ["result"]:
+            output = "void" if fields["result"].get("type") == "null" else "value"
+            tool["annotations"]["sh.holon/fn"] = {"output": output}
         tools.append(tool)
     events = []
     if app._events:

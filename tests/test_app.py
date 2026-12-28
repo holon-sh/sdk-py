@@ -204,27 +204,20 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
 
     listed = {tool.name: tool for tool in await app.server.list_tools()}
     described = {
-        name: (tool.meta["sh.holon/fn"], tool.annotations.model_dump(exclude_none=True))
+        name: tool.annotations.model_dump(exclude_none=True)
         for name, tool in listed.items()
     }
     assert described == {
-        "look_up": (
-            {"output": "object"},
-            {"read_only_hint": True},
-        ),
-        "rename": (
-            {"output": "value"},
-            {
-                "read_only_hint": False,
-                "destructive_hint": False,
-                "idempotent_hint": True,
-            },
-        ),
-        "clear": (
-            {"output": "void"},
-            {"read_only_hint": False, "destructive_hint": True},
-        ),
+        "look_up": {"read_only_hint": True},
+        "rename": {
+            "read_only_hint": False,
+            "destructive_hint": False,
+            "idempotent_hint": True,
+        },
+        "clear": {"read_only_hint": False, "destructive_hint": True},
     }
+    assert listed["rename"].meta is None
+    assert listed["clear"].output_schema["properties"] == {"result": {"type": "null"}}
     shown = listed["look_up"]
     assert (shown.title, shown.description) == ("Look up", "Look an item up.")
     assert shown.meta["ui"] == {"resourceUri": "ui://page", "visibility": ["app"]}
@@ -550,7 +543,6 @@ def bad_header(
             "the function's own arguments",
         ),
         (lambda app: app.fn.write(confirm=True)(giving()), "confirm must be"),
-        (lambda app: app.fn.read(meta={"sh.holon/fn": {}})(giving()), "meta cannot"),
         (lambda app: app.fn.read(page=True)(giving()), "has no page="),
         (
             lambda app: app.task.read(status=lambda id: None)(giving()),

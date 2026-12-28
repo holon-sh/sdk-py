@@ -743,9 +743,9 @@ def _validate_args(
 
 def _output_adapter(
     name: str, shape: Any
-) -> tuple[TypeAdapter[Any] | None, JsonSchemaValue | None, bool, str]:
+) -> tuple[TypeAdapter[Any] | None, JsonSchemaValue | None, bool]:
     if shape is File:
-        return None, None, False, "file"
+        return None, None, False
     returns = TypeAdapter[Any](shape)
     result = returns.json_schema(mode="serialization", schema_generator=_Schema)
     if marks_file(result):
@@ -756,12 +756,7 @@ def _output_adapter(
         result = returns.json_schema(mode="serialization", schema_generator=_Schema)
         result.pop("title")
     _stated(result, "returns")
-    output = (
-        "void"
-        if shape in (None, type(None))
-        else ("value" if wrap_output else "object")
-    )
-    return returns, result, wrap_output, output
+    return returns, result, wrap_output
 
 
 def _dump_output(adapter: TypeAdapter[Any], wrap: bool, result: Any) -> dict[str, Any]:
@@ -960,20 +955,13 @@ def _build(
     shape = hints["return"]
     if task is not None:
         declared.status, declared.cancel, declared.update, shape = task
-    declared.returns, declared.output_schema, declared.wrap_output, output = (
-        _output_adapter(name, shape)
+    declared.returns, declared.output_schema, declared.wrap_output = _output_adapter(
+        name, shape
     )
 
-    ours: dict[str, Any] = {
-        "sh.holon/fn": {
-            "output": output,
-            **({"task": True} if task is not None else {}),
-        }
-    }
-    if "sh.holon/fn" in (own := meta or {}):
-        raise TypeError("meta cannot set 'sh.holon/fn'.")
     if page:
-        ours["ui"] = {**own.get("ui", {}), "resourceUri": _PAGE_URI}
+        meta = meta or {}
+        meta = {**meta, "ui": {**meta.get("ui", {}), "resourceUri": _PAGE_URI}}
     return Tool(
         fn=function,
         name=name,
@@ -990,7 +978,7 @@ def _build(
             destructive_hint=None if effect == "read" else effect == "destructive",
             idempotent_hint=idempotent,
         ),
-        meta={**own, **ours},
+        meta=dict(meta) if meta else None,
     )
 
 
@@ -1029,7 +1017,7 @@ class _EventSource:
             raise TypeError(
                 f"now takes the event's own arguments by the same names, without since: {wire}."
             )
-        returns, result_schema, wrap_output, _ = _output_adapter(name, hints["return"])
+        returns, result_schema, wrap_output = _output_adapter(name, hints["return"])
         if returns is None or result_schema is None:
             raise TypeError("an event cannot return a File.")
         lists = rows(result_schema)

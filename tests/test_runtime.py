@@ -10,7 +10,7 @@ from typing_extensions import TypedDict
 
 from holon._client import App, Link
 from holon.app import App as ServerApp
-from holon.app import File, ToolCallError
+from holon.app import File, ToolCallError, downloads
 
 READ = {
     "name": "read",
@@ -84,7 +84,7 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
 
 
 @asynchronous
-async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
+async def test_client_unwraps_value_and_void_outputs(monkeypatch):
     class Order(TypedDict):
         id: int
         item: str
@@ -108,20 +108,15 @@ async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
     async with behind_holon(monkeypatch, shop=app) as (apps, _):
         assert await apps.shop.orders() == [{"id": 1, "item": "tea"}]
         assert await apps.shop.note(text="ok") is None
-        got = await apps.shop.receipt()
-        assert isinstance(got, File)
+        [got] = downloads(await apps.shop.receipt())
         assert (got.name, got.mime_type, await got.read()) == (
             "receipt.pdf",
             "application/pdf",
             b"Paid",
         )
 
-    # Also verify a server sending output="text" and output="void" with no structuredContent.
+    # Also verify a server sending output="void" with no structuredContent.
     plain = MCPServer("plain")
-
-    @plain.tool()
-    def say() -> CallToolResult:
-        return CallToolResult(content=[TextContent(type="text", text="hello")])
 
     @plain.tool()
     def noop() -> CallToolResult:
@@ -129,19 +124,13 @@ async def test_client_unwraps_value_void_text_and_file_outputs(monkeypatch):
 
     tools = [
         {
-            "name": "say",
-            "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"sh.holon/fn": {"effect": "read", "output": "text"}},
-        },
-        {
             "name": "noop",
             "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"sh.holon/fn": {"effect": "write", "output": "void"}},
+            "annotations": {"sh.holon/fn": {"output": "void"}},
         },
     ]
     serving = plain.streamable_http_app(stateless_http=True)
     async with served_apps(serving, {"plain": tools}) as apps:
-        assert await apps.plain.say() == "hello"
         assert await apps.plain.noop() is None
 
 

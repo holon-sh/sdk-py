@@ -215,6 +215,8 @@ class _HolonAuth(httpx2.Auth):
                 request.headers["X-Holon-Actor"] = self._override[1]
         elif self._override is None and (context_token := self._context_token()):
             request.headers["Txn-Token"] = context_token
+        # Holon reads the trace from the headers, not from the _meta where the MCP SDK puts it.
+        propagate.inject(request.headers)
         yield request
 
 

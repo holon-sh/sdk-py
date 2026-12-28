@@ -17,21 +17,33 @@ Output_co = TypeVar("Output_co", covariant=True)
 
 @dataclass(frozen=True)
 class Working:
-    """The task is still running. ``message`` says how far it is."""
+    """The task is still running.
+
+    Attributes:
+        message: How far it is.
+    """
 
     message: str | None = None
 
 
 @dataclass(frozen=True)
 class Completed(Generic[Output_co]):
-    """The task has finished, and ``value`` is what its callers get."""
+    """The task has finished.
+
+    Attributes:
+        value (Output): What its callers get.
+    """
 
     value: Output_co
 
 
 @dataclass(frozen=True)
 class Failed:
-    """The task has ended without a value. Its callers get ``message``, as from ``ToolError``."""
+    """The task has ended without a value.
+
+    Attributes:
+        message: Why. Its callers get it, as they get that of a ``ToolError``.
+    """
 
     message: str
 

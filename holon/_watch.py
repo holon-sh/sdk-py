@@ -79,9 +79,11 @@ async def _watching(
 
 
 class WatchStream(Generic[Output]):
-    """Yields what another app's read returns, at once and again each time the answer changes.
+    """The answers of another app's read, to loop over with ``async for``.
 
-    Iterate directly with ``async for`` or wrap in ``async with`` to close immediately on exit.
+    The first comes at once, and then each one that differs from the last. It asks again when the app
+    says that something changed, and at least once a minute. While the app is away the loop waits, and it
+    raises when the function refuses. Wrap it in ``async with`` to close it as soon as the loop is left.
     """
 
     def __init__(
@@ -99,6 +101,7 @@ class WatchStream(Generic[Output]):
         return await self._gen.__anext__()
 
     async def aclose(self) -> None:
+        """Stop watching."""
         await self._gen.aclose()
 
     async def __aenter__(self) -> Self:

@@ -133,7 +133,7 @@ _PATIENCE = 10
 
 
 class Binding(TypedDict):
-    """Connection settings for an MCP dependency."""
+    """Where an app is, for ``create_apps``."""
 
     endpoint: str
     http_client: NotRequired[Callable[[], httpx2.AsyncClient]]
@@ -173,7 +173,12 @@ ToolResult: TypeAlias = CompleteResult[Output_co] | ErrorResult | types.InputReq
 
 
 class ToolCall(dict[str, object], Generic[Output_co]):
-    """A tool call as data, ``{"app", "name", "arguments"}``, from ``.prepare(...)``."""
+    """A call as data, ``{"app": ..., "name": ..., "arguments": {...}}``, from ``.prepare(...)``.
+
+    Hand it to another app that makes it later, such as a scheduler. That app takes it as a
+    ``dict[str, JsonValue]``, and runs it as ``ToolCall(call)`` with ``tools.call`` or ``tasks.start`` of its
+    client for ``app``.
+    """
 
 
 @dataclass(frozen=True)
@@ -738,7 +743,13 @@ class _Peer:
 
 
 class Task(Generic[Output]):
-    """A task started on another app, from ``<tool>.start(...)`` or ``<tool>.task(id)``."""
+    """A task of another app, from ``.start(...)``, or from ``.task(id)`` with an id that was kept.
+
+    The work goes on whoever holds this.
+
+    Attributes:
+        id (str): Its id, to keep and come back with.
+    """
 
     def __init__(
         self,
@@ -751,7 +762,7 @@ class Task(Generic[Output]):
         self._peer, self._name, self._decode = peer, name, decode
 
     async def status(self) -> TaskState[Output]:
-        """Ask once how the task is."""
+        """Ask once where the task is."""
         state = self._peer.task_state(
             self._name, await _Tasks(self._peer).get(self.id)
         )
@@ -762,7 +773,7 @@ class Task(Generic[Output]):
         )
 
     async def result(self) -> Output:
-        """Wait for the task to end, and return what it came to. Cancelling this ends only the wait."""
+        """Wait for the task to end, and return its value. Cancelling this ends only the wait."""
         return self._decode(await self._peer.finished(self._name, self.id))
 
     async def cancel(self) -> None:
@@ -1098,7 +1109,16 @@ class Apps:
         meta: Mapping[str, object] | None = None,
         elicit: Elicit | None = None,
     ) -> Self:
-        """Return the same apps with these options on every call. An option left out stays as it is."""
+        """Return the same apps with these options on every call. An option left out stays as it is.
+
+        Args:
+            timeout: The most seconds to wait for an answer from the app. Without one, a call waits as long
+                as it takes. A call of a task asks again until the task ends, so to limit all of that,
+                put the call in ``asyncio.timeout``. A subscription that can't begin in this time raises.
+            meta: MCP request metadata to send along.
+            elicit: Answers the questions that functions ask, such as that of ``confirm``. Without one,
+                a call that asks raises ``ToolCallError``.
+        """
         now = self._link._options
         options = replace(
             now,

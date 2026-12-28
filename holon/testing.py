@@ -1,11 +1,24 @@
-"""Test a Holon app over the same ASGI and streamable HTTP MCP path Holon serves.
+"""Call an app's functions in a test the way Holon does.
 
-Connect as someone, and call the app's functions with their own types::
+The calls go over MCP, with the types, checks, questions and errors that a caller meets, as whichever
+person or app the test names::
 
-    async with connect(app, principal={"subject": "ada"}) as ada:
-        assert await ada.call(price_of, item="tea") == {"cents": 450}
-        await ada.confirm("Stop selling tea?", typed="tea").call(remove, item="tea")
-        refused = await ada.as_(None).tools.call("price_of", {"item": 1})
+    import asyncio
+
+    import pytest
+
+    from holon.testing import ToolCallError, connect
+    from server import app, price_of, remove
+
+    async def sell_and_remove() -> None:
+        async with connect(app, principal={"subject": "ada"}) as ada:
+            assert await ada.call(price_of, item="tea") == {"cents": 450}
+            await ada.confirm("Stop selling tea?", typed="tea").call(remove, item="tea")
+            with pytest.raises(ToolCallError, match="tea is not on sale"):
+                await ada.call(price_of, item="tea")
+
+    def test_shop() -> None:
+        asyncio.run(sell_and_remove())
 """
 
 from __future__ import annotations
@@ -71,7 +84,7 @@ _IDENTITY = {"name": "holon-testing", "version": "0"}
 
 
 class Who(TypedDict):
-    """Caller identity for a test request, matching what Holon admits."""
+    """The person a test calls as: a ``subject``, and any other field of ``holon.app.Principal``."""
 
     subject: str
     issuer: NotRequired[str]
@@ -82,12 +95,12 @@ class Who(TypedDict):
 
 
 async def accept(asked: ElicitRequestParams) -> ElicitResult:
-    """Answer accept to any elicitation prompt."""
+    """Accept any question, for :meth:`Connected.using`."""
     return ElicitResult(action="accept", content={})
 
 
 async def decline(asked: ElicitRequestParams) -> ElicitResult:
-    """Answer decline to any elicitation prompt."""
+    """Decline any question, for :meth:`Connected.using`."""
     return ElicitResult(action="decline")
 
 
@@ -183,7 +196,7 @@ class _Tools:
 
 @dataclasses.dataclass(frozen=True)
 class Connected:
-    """A test client connected to a Holon app as one identity."""
+    """An app under test, called as one person and one app. Get one from :func:`connect`."""
 
     _app: ASGIApp
     _offered: Mapping[str, Tool]
@@ -195,18 +208,21 @@ class Connected:
     def as_(
         self, principal: Who | None, *, caller: Caller | None | EllipsisType = ...
     ) -> Connected:
-        """Return a client view calling as ``principal``, preserving ``caller`` unless overridden."""
+        """Return the same app called as someone else, or as nobody with ``None``. ``caller`` stays unless given."""
         next_caller = self._caller if caller is ... else caller
         return dataclasses.replace(self, _principal=principal, _caller=next_caller)
 
     def confirm(self, expected_question: str, *, typed: str | None = None) -> Connected:
-        """Return a client view asserting that the next call asks ``expected_question`` and accepting it, by typing ``typed`` if given."""
+        """Return the same app, with ``expected_question`` accepted by typing ``typed`` if given.
+
+        A call then fails if it asks another question, or none.
+        """
         return dataclasses.replace(
             self, _elicit=None, _confirm=(expected_question, typed)
         )
 
     def using(self, *, elicit: Elicit) -> Connected:
-        """Return a client view answering elicitations with ``elicit``."""
+        """Return the same app, with ``elicit`` answering what its functions ask."""
         return dataclasses.replace(self, _elicit=elicit, _confirm=None)
 
     async def _begin(
@@ -253,7 +269,7 @@ class Connected:
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> str:
-        """Start a declared task over MCP HTTP and return its wire task id."""
+        """Start one of the app's tasks and return its id, for ``tasks.get`` and ``tasks.cancel``."""
         tool, _, result = await self._begin(fn, args, kwargs)
         if isinstance(result, CreateTaskResult):
             return result.task_id
@@ -294,7 +310,11 @@ class Connected:
         **kwargs: P.kwargs,
     ) -> R: ...
     async def call(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        """Call a declared function or task over MCP HTTP and hydrate its typed return value."""
+        """Call one of the app's functions over MCP, or run one of its tasks to its end.
+
+        It takes the function itself with its own arguments, and returns what the function returned, as
+        it reads back from what was sent. Raises ``ToolCallError`` when the function refuses.
+        """
         tool, declared, started = await self._begin(fn, args, kwargs)
         peer = self.tools._peer(self._elicit)._peer
         if isinstance(started, CreateTaskResult):
@@ -326,12 +346,15 @@ class Connected:
 
     @property
     def binding(self) -> Binding:
-        """Connection settings that reach this app as this identity, for a client's ``bindings``."""
+        """This app, called as this person or app, for the clients of another.
+
+        Pass it as ``create_apps({"shop": connected.binding})``, from the other app's ``holon.apps``.
+        """
         return {"endpoint": _ENDPOINT, "http_client": self._http}
 
     @asynccontextmanager
     async def client(self) -> AsyncIterator[Client]:
-        """Connect the MCP SDK's own client as this identity, to read resources and get prompts."""
+        """Connect the MCP SDK's own client as this caller, to read resources and get prompts."""
         async with (
             self._http() as http,
             Client(streamable_http_client(_ENDPOINT, http_client=http)) as client,
@@ -340,17 +363,33 @@ class Connected:
 
     @property
     def tools(self) -> _Tools:
-        """The app's tools by name: ``tools.call`` returns the whole result, and ``tools.list`` every tool."""
+        """The app's tools by name.
+
+        ``tools.call(name, arguments)`` returns the whole result, also of arguments that a type checker
+        would refuse, and ``tools.list()`` returns every tool.
+        """
         return _Tools(self)
 
     @property
     def tasks(self) -> _Tasks:
-        """The app's tasks by id: ``tasks.get`` returns how one is, with its result or error."""
+        """The app's tasks by id.
+
+        ``tasks.get(id)`` returns how one is, with its result or error, and ``tasks.cancel(id)`` stops it.
+        """
         return self.tools._peer(self._elicit).tasks
 
 
 def waypoint(app: App | MCPServer[Any], *, caller: Caller | None = None) -> ASGIApp:
-    """Serve ``app`` behind a test ASGI layer that simulates Holon's waypoint."""
+    """Return ``app`` as an ASGI application that takes a request's caller from headers, as Holon states them.
+
+    Run it on a local port with uvicorn, and set ``<NAME>_MCP_URL`` to its address, to try the clients of
+    ``holon.apps`` with ``act_as`` and ``as_app`` without Holon. Never serve it to anyone: it believes
+    whoever a request says it comes from.
+
+    Args:
+        app: The app, or an ``MCPServer`` of the MCP SDK's own.
+        caller: The app that every request comes from, unless a request names one.
+    """
     server = app.server if isinstance(app, App) else app
     inner = _asgi(ServeApp(server), platform=True)
     caller_header = (
@@ -386,7 +425,13 @@ async def connect(
     principal: Who | None = None,
     caller: Caller | None = None,
 ) -> AsyncIterator[Connected]:
-    """Serve ``app`` over Holon's ASGI stack and yield a connected test client."""
+    """Serve ``app`` in memory as Holon does, and call it as someone.
+
+    Args:
+        app: The app, or an ``MCPServer`` of the MCP SDK's own.
+        principal: The person the calls act for. Without one, they are anonymous.
+        caller: The app the calls come from. Without one, no app made them.
+    """
     server, offered = (app.server, app._tools) if isinstance(app, App) else (app, {})
     asgi = _asgi(ServeApp(server), platform=True)
     failure: BaseException | None = None

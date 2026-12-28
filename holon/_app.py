@@ -148,7 +148,12 @@ _STILL_RUNNING = tool_error("Still running. It goes on; do not start it again.")
 
 @dataclasses.dataclass(frozen=True)
 class Question:
-    """The question ``confirm`` asks, and the text its caller has to type to accept it, if any."""
+    """The question that ``confirm`` asks, made by :func:`ask`.
+
+    Attributes:
+        question: What the caller is asked.
+        typed: The text that the caller has to type to accept, if any.
+    """
 
     question: str
     typed: str | None = None
@@ -160,7 +165,12 @@ class Question:
 
 
 def ask(question: str, *, typed: str | None = None) -> Question:
-    """Ask the caller ``question`` before the function runs. With ``typed``, the caller accepts by typing that text."""
+    """Build the question that ``confirm`` asks the caller before the function runs.
+
+    Args:
+        question: What to ask, such as ``"Stop selling tea?"``.
+        typed: A text that the caller has to type to accept.
+    """
     return Question(question, typed)
 
 
@@ -273,10 +283,10 @@ def _check_id_callback(label: str, fn: Callable[..., Any]) -> None:
 
 
 class TaskFn(Generic[P, Out]):
-    """A declared task function.
+    """A task declared with ``app.task``.
 
-    Await it directly to start the task and wait for its completed ``Out`` value, or call
-    ``.start(...)`` to start it locally and get its raw task id.
+    The app's own code can await it like a function, which starts the task and waits for its
+    result, or call its :meth:`start`.
     """
 
     __name__: str
@@ -296,7 +306,7 @@ class TaskFn(Generic[P, Out]):
         functools.update_wrapper(self, function)
 
     async def start(self, /, *args: P.args, **kwargs: P.kwargs) -> str:
-        """Start the task locally and return its raw id."""
+        """Start the task and return the id that its function returned."""
         if self._confirmed:
             _refuse(
                 f"{self.__name__} asks its caller first, so it runs only as a tool call"
@@ -365,7 +375,17 @@ class _Fn:
         /,
         **options: Unpack[_Options],
     ) -> Any:
-        """Declare a function that changes nothing."""
+        """Declare a function that changes nothing, as ``@app.fn.read`` or ``@app.fn.read(...)``.
+
+        Callers can also watch it, which gives them its answer again whenever that changes. A read
+        that calls a write of the app, or of another app, fails.
+
+        Args:
+            title (str): A name for people, which clients may show in place of the function's own.
+            page (bool): Shows the app's page with the result, in hosts that have MCP Apps. The app
+                needs a ``page``.
+            meta (Mapping[str, Any]): The tool's ``_meta``, for clients that read keys of their own.
+        """
         decorate = self._declare("read", None, options)
         return decorate if function is None else decorate(function)
 
@@ -387,7 +407,26 @@ class _Fn:
         confirm: _Confirm | None = None,
         **options: Unpack[_WriteOptions],
     ) -> Any:
-        """Declare a function that changes something, and asks first if it has ``confirm``."""
+        """Declare a function that may change something, as ``@app.fn.write`` or ``@app.fn.write(...)``.
+
+        ``@app.fn`` is short for it. When the function ends, whoever watches one of the app's reads
+        reads again.
+
+        Args:
+            confirm: Asks the caller before the function runs. It takes any of the function's own
+                arguments, by the same names, and returns the question, as text or from
+                :func:`ask`, or ``None`` to ask nothing. It may only read, and it runs again once
+                the caller has answered. A client that cannot ask the person gets an error, and the
+                function does not run. The app's own code cannot call a function that asks.
+            destructive (bool): Whether the function may delete or overwrite something, which is
+                what callers assume by default. Clients may ask the person first, and a function
+                declared with ``destructive=False`` cannot call it.
+            idempotent (bool): Whether calling the function again with the same arguments changes
+                nothing more.
+            title (str): As for :meth:`~App.fn.read`.
+            page (bool): As for :meth:`~App.fn.read`.
+            meta (Mapping[str, Any]): As for :meth:`~App.fn.read`.
+        """
         decorate = self._declare(_write_effect(options), confirm, options)
         return decorate if function is None else decorate(function)
 
@@ -443,7 +482,9 @@ class _Task:
         cancel: _Cancel | None = None,
         **options: Unpack[_Options],
     ) -> _TaskDecorator[Out]:
-        """Declare a read-only task whose start function returns an unguessable id."""
+        """Declare a task that changes nothing. It takes what :meth:`~App.task.write` takes, without
+        ``confirm``, ``destructive`` and ``idempotent``.
+        """
         return self._declare("read", status, cancel, None, options)
 
     def write(
@@ -454,7 +495,25 @@ class _Task:
         confirm: _Confirm | None = None,
         **options: Unpack[_WriteOptions],
     ) -> _TaskDecorator[Out]:
-        """Declare a write task whose start function returns an unguessable id."""
+        """Declare a task that may change something, on the function that starts its work.
+
+        ``@app.task(...)`` is short for it. The function returns an id for the work that nobody can
+        guess, such as ``str(uuid4())``.
+
+        Args:
+            status: Says where the work with an id is, or ``None`` if there is none, or none that is
+                the caller's. Anyone who may call the task can ask about any id, so compare
+                ``context().owner``. It runs often, so it should only look. The type in its
+                ``TaskState[...]`` is what callers get.
+            cancel: Stops the work with an id. It runs only while ``status`` says that the caller's
+                task is working.
+            confirm: Asks the caller before the task starts, as for :meth:`~App.fn.write`.
+            destructive (bool): As for :meth:`~App.fn.write`.
+            idempotent (bool): As for :meth:`~App.fn.write`.
+            title (str): As for :meth:`~App.fn.read`.
+            page (bool): As for :meth:`~App.fn.read`.
+            meta (Mapping[str, Any]): As for :meth:`~App.fn.read`.
+        """
         return self._declare(_write_effect(options), status, cancel, confirm, options)
 
     __call__ = write
@@ -1263,12 +1322,24 @@ def _server_json(directory: Path) -> Mapping[str, Any]:
 
 
 class App:
-    """An app offering the functions, tasks, and events declared with ``fn``, ``task``, and ``event``.
+    """An app: an MCP server made of the functions, tasks and events declared on it.
 
-    ``page`` is the directory of the app's built page, which functions declared with ``page=True``
-    show. ``lifespan`` runs around the time the app is served. Omitted ``name``, ``version``,
-    ``description``, ``title``, and ``website_url`` come from the nearest ``server.json``, in the
-    caller's directory or one above it.
+    A ``name``, ``version``, ``description``, ``title`` or ``website_url`` that is left out comes
+    from the nearest ``server.json``, in the directory of the module that makes the app or one above
+    it.
+
+    Args:
+        name: The app's name, such as ``"com.example/shop"``.
+        version: The app's version. A site keeps what it ran under one, so raise it with each release.
+        description: What the app is for, in a sentence.
+        page: The directory of the app's built page, which functions declared with ``page=True``
+            show. Its files are served on the app's own address too.
+        title: A name for people.
+        instructions: What an agent should know before it uses any of the app's functions.
+        website_url: The app's own website.
+        icons: Pictures of the app.
+        lifespan: A context manager that runs around the time the app is served, such as one that
+            opens a database. It takes the app.
     """
 
     def __init__(
@@ -1336,7 +1407,19 @@ class App:
         return _Task(self._offer, self._changes.tell)
 
     def event(self, *, now: _Now) -> Callable[[_F], _F]:
-        """Declare an event source served on ``events/list`` and ``events/poll`` (not ``tools/list``)."""
+        """Declare an event source: rows that keep coming, which other apps and agents subscribe to.
+
+        The function returns the rows after ``since``, oldest first, and all of them from the first
+        when ``since`` is ``None``. It may return them in parts, because subscribers ask again. Each
+        row has an ``id``, a string or a whole number, and that id is also the cursor to go on from.
+
+        Callers find an event in MCP's ``events/list``, and not among the tools.
+
+        Args:
+            now: Returns the id of the newest row, where a new subscriber starts, or ``None`` if
+                there is none yet. It takes any of the event's own arguments, by the same names,
+                without ``since``.
+        """
 
         def decorate(function: _F) -> _F:
             name = function.__name__
@@ -1353,7 +1436,11 @@ class App:
         return decorate
 
     async def changed(self) -> None:
-        """Tell watchers and subscribers that something in this app changed."""
+        """Tell whoever watches one of the app's reads, or subscribes to its events, that something changed.
+
+        Every write does so when it ends, so call this only after another change, such as one from a
+        webhook.
+        """
         self._changes.tell()
 
     def _check_registerable(self, function: Callable[..., Any]) -> None:

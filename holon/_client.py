@@ -278,10 +278,7 @@ class _Peer:
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None
     ) -> types.CallToolResult:
-        reply = await self.call(
-            name, arguments, [FILES, _tasks.TASKS], _tasks.STARTED
-        )
-        return await self.settled(name, reply)
+        return await self.settled(name, await _Tasks(self).start(name, arguments))
 
     async def settled(self, name: str, reply: _tasks.Started) -> types.CallToolResult:
         """The result of a call, once the task that it may have started ends. A refusal is raised."""
@@ -750,9 +747,7 @@ class _Tool:
         return ToolCall(app=self._peer.name, name=self._name, arguments=arguments)
 
     async def start(self, /, **arguments: Any) -> Task[Any]:
-        reply = await self._peer.call(
-            self._name, arguments, [FILES, _tasks.TASKS], _tasks.STARTED
-        )
+        reply = await _Tasks(self._peer).start(self._name, arguments)
         if isinstance(reply, CreateTaskResult):
             return self.task(reply.task_id)
         return _Finished(self._decode(await self._peer.settled(self._name, reply)))

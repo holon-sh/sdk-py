@@ -72,6 +72,7 @@ class Address(TypedDict):
 class Audit(BaseModel):
     audit_id: TaskId
     state: TaskState = Working()
+    before: "Audit | None" = None
 
 
 def reports():

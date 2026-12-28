@@ -1099,7 +1099,8 @@ class TaskFn(Generic[P, Out, Job]):
         found.returns, found.output_schema, found.wrap_output = _output_adapter(
             reads.name, shape
         )
-        if not {id, "state"} <= {*(found.output_schema or {})["properties"]}:
+        described = found.output_schema or {}
+        if not {id, "state"} <= {*resolved(described, described)["properties"]}:
             raise TypeError(f"{name}: {id} and state keep their names in JSON.")
         inspect.unwrap(get)._reads_jobs = True
 

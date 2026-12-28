@@ -34,11 +34,8 @@ include = ["holon", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-[tool.ruff]
-target-version = "py311"
-
 [dependency-groups]
-dev = ["mypy==2.4.1", "pytest==9.2.0", "ruff==0.17.8", "types-jsonschema", "flong==0.0.2"]
+dev = ["mypy==2.5.0", "pytest==9.2.0", "ruff==0.17.8", "types-jsonschema", "flong==0.0.2"]
 docs = ["sphinx>=9,<10"]
 
 [tool.mypy]

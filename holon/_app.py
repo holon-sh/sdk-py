@@ -961,7 +961,8 @@ class _Answer:
         if given.action == "decline":
             return {self.name: None}
         content = given.content or {}
-        return {self.name: content} if self._whole else {**content}
+        value = content if self._whole else content.get(self.name)
+        return {} if value is None else {self.name: value}
 
 
 class _Job:

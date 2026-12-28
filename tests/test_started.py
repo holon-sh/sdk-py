@@ -404,6 +404,7 @@ async def test_a_person_answers_what_a_task_asks():
         await update(run.id, {key: said("cancel")})
         for wrong, why in (
             ({}, "drive: Field required"),
+            ({"drive": None}, "drive: Field required"),
             ({"drive": "too long"}, "5 char"),
         ):
             with pytest.raises(MCPError, match=why) as refused:

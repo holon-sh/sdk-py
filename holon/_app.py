@@ -293,11 +293,13 @@ async def _ended(
         match await _run(running, status, task_id, abandon_on_cancel=abandon_on_cancel):
             case Completed() | None as ended:
                 return ended
-            case InputRequired(message=said, value=value):
+            case Working(value=value) | InputRequired(value=value) if (
+                tell is not None and value is not None
+            ):
+                return Completed(value)
+            case InputRequired(message=said):
                 if tell is None:
                     await asyncio.sleep(interval)
-                elif value is not None:
-                    return Completed(value)
                 else:
                     waits = "Waiting for an answer that this client cannot give"
                     raise ToolError(
@@ -308,8 +310,6 @@ async def _ended(
                 raise ToolError(message)
             case Cancelled():
                 raise ToolError(f"{name} was cancelled.")
-            case Working(value=value) if tell is not None and value is not None:
-                return Completed(value)
             case Working(message=said):
                 if tell is not None:
                     await tell(said)

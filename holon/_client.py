@@ -290,13 +290,6 @@ class _Peer:
             raise ToolCallError(self.name, name, reply)
         return reply
 
-    async def started(self, name: str, reply: _tasks.Started) -> str:
-        """The id of the task that a call started. A refusal is raised."""
-        if isinstance(reply, CreateTaskResult):
-            return reply.task_id
-        await self.settled(name, reply)
-        raise RuntimeError(f"{self.name}.{name} ran, but not as a task.")
-
     def task_state(
         self, name: str, task: DetailedTask
     ) -> TaskState[types.CallToolResult]:
@@ -420,8 +413,6 @@ class _Peer:
             state = result.request_state
 
     def effect_of(self, name: str) -> _Effect | None:
-        if (effect := self.marks(name).get("effect")) in _RANK:
-            return effect
         hints = types.ToolAnnotations.model_validate(
             (self.annotations or {}).get(name, {})
         )
@@ -464,7 +455,7 @@ class _Peer:
         return result
 
     def marks(self, name: str) -> Mapping[str, object]:
-        """What the contract says of a function beside MCP's annotations: ``effect``, ``output``, ``task``."""
+        """What the contract says of a function beside MCP's annotations: ``output``, ``task``."""
         marks = (self.annotations or {}).get(name, {}).get("sh.holon/fn")
         return marks if isinstance(marks, Mapping) else {}
 
@@ -753,6 +744,21 @@ class Task(Generic[Output]):
         )
 
 
+@dataclass
+class _Finished(Task[Output]):
+    _value: Output
+    id: str = ""
+
+    async def status(self) -> TaskState[Output]:
+        return Completed(self._value)
+
+    async def result(self) -> Output:
+        return self._value
+
+    async def cancel(self) -> None:
+        pass
+
+
 @dataclass(frozen=True)
 class _Tool:
     _peer: _Peer
@@ -768,6 +774,17 @@ class _Tool:
     def prepare(self, /, **arguments: Any) -> ToolCall[Any]:
         return ToolCall(app=self._peer.name, name=self._name, arguments=arguments)
 
+    async def start(self, /, **arguments: Any) -> Task[Any]:
+        reply = await self._peer.call(
+            self._name, arguments, [FILES, _tasks.TASKS], _tasks.STARTED
+        )
+        if isinstance(reply, CreateTaskResult):
+            return self.task(reply.task_id)
+        return _Finished(self._decode(await self._peer.settled(self._name, reply)))
+
+    def task(self, id: str, /) -> Task[Any]:
+        return Task(self._peer, self._name, id, self._decode)
+
 
 @dataclass(frozen=True)
 class _ReadTool(_Tool):
@@ -778,18 +795,6 @@ class _ReadTool(_Tool):
             self._peer.changes,
             self._decode,
         )
-
-
-@dataclass(frozen=True)
-class _TaskTool(_Tool):
-    async def start(self, /, **arguments: Any) -> Task[Any]:
-        reply = await self._peer.call(
-            self._name, arguments, [FILES, _tasks.TASKS], _tasks.STARTED
-        )
-        return self.task(await self._peer.started(self._name, reply))
-
-    def task(self, id: str, /) -> Task[Any]:
-        return Task(self._peer, self._name, id, self._decode)
 
 
 @dataclass(frozen=True)
@@ -980,14 +985,9 @@ class App:
         peer = _Peer(link, name, tools, annotations)
         if tools is not None:
             for wire_name, attr in methods(tools).items():
-                marks = peer.marks(wire_name)
-                output = marks.get("output")
+                output = peer.marks(wire_name).get("output")
                 kind = output if isinstance(output, str) else None
-                cls = (
-                    _TaskTool
-                    if marks.get("task")
-                    else (_ReadTool if marks.get("effect") == "read" else _Tool)
-                )
+                cls = _ReadTool if peer.effect_of(wire_name) == "read" else _Tool
                 setattr(self, attr, cls(peer, wire_name, kind))
         for attr, spec in (events or {}).items():
             event = _EventTool(peer, spec["name"], spec.get("payloadSchema"))

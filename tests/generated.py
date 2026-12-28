@@ -43,10 +43,7 @@ async def contract(app):
     for each in listed:
         tool = each.model_dump(by_alias=True, exclude_none=True)
         told = tool.pop("_meta")["sh.holon/fn"]
-        marks = {key: told[key] for key in ("output", "task") if key in told}
-        if tool["annotations"]["readOnlyHint"]:
-            marks["effect"] = "read"
-        tool["annotations"]["sh.holon/fn"] = marks
+        tool["annotations"]["sh.holon/fn"] = told
         tools.append(tool)
     events = []
     if app._events:

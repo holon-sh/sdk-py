@@ -331,12 +331,12 @@ async def test_stream_only_events_initialize_cursor_via_now_and_preserve_tool_co
             "get-order",
             {"id": {"type": "string"}},
             outputSchema={"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"]},
-            annotations={"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value"}},
+            annotations={"readOnlyHint": True, "sh.holon/fn": {"output": "value"}},
         ),
         tool_def(
             "status",
             outputSchema={"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"]},
-            annotations={"sh.holon/fn": {"effect": "write", "output": "value"}},
+            annotations={"sh.holon/fn": {"output": "value"}},
         ),
     ]
 

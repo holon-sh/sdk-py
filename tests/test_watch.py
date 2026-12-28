@@ -176,7 +176,7 @@ async def test_a_watch_reads_again_when_its_stream_is_lost_and_works_without_one
     read = tool_def(
         "clock",
         outputSchema={"type": "object"},
-        annotations={"readOnlyHint": True, "sh.holon/fn": {"effect": "read"}},
+        annotations={"readOnlyHint": True},
     )
     # This server ends each stream as it begins, as one that is stopping does.
     ending = Server("shop", on_subscriptions_listen=_ended)

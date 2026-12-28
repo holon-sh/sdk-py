@@ -10,7 +10,6 @@ import os
 import re
 import sys
 import time
-import types
 import typing
 from collections.abc import (
     AsyncIterator,
@@ -989,13 +988,9 @@ def _since_accepts_none(hint: Any) -> bool:
     while typing.get_origin(hint) is Annotated:
         hint = get_args(hint)[0]
     hint = getattr(hint, "__value__", hint)
-    if hint is str:
-        return False
-    if typing.get_origin(hint) in (types.UnionType, typing.Union) and set(
-        get_args(hint)
-    ) == {str, type(None)}:
-        return True
-    raise TypeError("an event needs a since: str | None (or since: str) parameter.")
+    if hint is not str and hint != str | None:
+        raise TypeError("an event needs a since: str | None (or since: str) parameter.")
+    return hint is not str
 
 
 class _EventSource:
@@ -1005,11 +1000,9 @@ class _EventSource:
         if not callable(now):
             raise TypeError("event: now must be callable.")
         name, description, parameters, hints = _check_declaration_basics(function)
-        if "since" not in parameters:
-            raise TypeError(
-                "an event needs a since: str | None (or since: str) parameter."
-            )
-        accepts_none = _since_accepts_none(hints["since"])
+        # A function can carry the annotation of a parameter that it lacks.
+        since = hints["since"] if "since" in parameters else None
+        accepts_none = _since_accepts_none(since)
         if find_resolved_parameters(function) or find_context_parameter(function):
             raise TypeError(
                 "an event takes only its wire arguments and since; use context()."
@@ -1075,13 +1068,7 @@ class _EventSource:
                 if isinstance(newest, bool) or not isinstance(newest, _Newest):
                     raise TypeError(f"now returned {newest!r}, not a cursor or None.")
                 cursor = _BEGINNING if newest in (None, "") else str(newest)
-                return {
-                    "events": [],
-                    "cursor": cursor,
-                    "truncated": False,
-                    "hasMore": False,
-                    "nextPollMs": 10_000,
-                }
+                return self._polled(cursor)
             since: str | None = (
                 (None if self._accepts_none else "")
                 if poll.cursor in (_BEGINNING, "")
@@ -1100,14 +1087,19 @@ class _EventSource:
         all_rows: list[dict[str, Any]] = sent.get(self._rows_field, [])
         chosen = all_rows[: poll.max_events]
         last = str(chosen[-1]["id"]) if chosen else poll.cursor
+        return self._polled(last, chosen, more=len(chosen) < len(all_rows))
+
+    def _polled(
+        self, cursor: str, chosen: Sequence[dict[str, Any]] = (), *, more: bool = False
+    ) -> dict[str, Any]:
         told = {"name": self.name, "timestamp": datetime.now(UTC).isoformat()}
         return {
             "events": [
                 {**told, "eventId": str(row["id"]), "data": row} for row in chosen
             ],
-            "cursor": last,
+            "cursor": cursor,
             "truncated": False,
-            "hasMore": len(chosen) < len(all_rows),
+            "hasMore": more,
             "nextPollMs": 10_000,
         }
 

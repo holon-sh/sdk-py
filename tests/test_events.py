@@ -544,3 +544,13 @@ def test_an_event_source_that_cannot_work_is_refused(said, declared):
     hint, returns, options = declared
     with pytest.raises(TypeError, match=f"source: .*{said}"):
         declare(app, hint, returns, **options)
+
+
+def test_an_event_source_whose_since_is_only_an_annotation_is_refused():
+    def source(store: str):
+        """Rows."""
+
+    source.__annotations__ |= {"since": str | None, "return": ROWS}
+    app = App("com.example/shop", version="1", description="Shop")
+    with pytest.raises(TypeError, match="source: an event needs a since: str"):
+        app.event(now=lambda store: 1)(source)

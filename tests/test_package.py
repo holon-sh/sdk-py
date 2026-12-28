@@ -148,7 +148,8 @@ from holon.app import (
     WatchStream,
     Working,
 )
-from holon._client import App, CreateTaskResult, DetailedTask, Link, ToolResult
+from holon._client import App, Link, ToolResult
+from holon._tasks import CreateTaskResult, DetailedTask
 from holon.apps import apps, create_apps, shop
 
 async def ask(asked: ElicitRequestParams) -> ElicitResult:

@@ -279,17 +279,23 @@ class _Peer:
         self, name: str, arguments: dict[str, Any] | None = None
     ) -> types.CallToolResult:
         extensions = [FILES, _tasks.TASKS] if self.marks(name).get("task") else [FILES]
-        result = await self.call(name, arguments, extensions, _tasks.STARTED)
-        if isinstance(result, CreateTaskResult):
-            return await self.finished(name, result.task_id)
-        return self.succeeded(name, result)
+        reply = await self.call(name, arguments, extensions, _tasks.STARTED)
+        return await self.settled(name, reply)
 
-    def succeeded(
-        self, name: str, result: types.CallToolResult | types.InputRequiredResult
-    ) -> types.CallToolResult:
-        if isinstance(result, types.InputRequiredResult) or result.is_error:
-            raise ToolCallError(self.name, name, result)
-        return result
+    async def settled(self, name: str, reply: _tasks.Started) -> types.CallToolResult:
+        """The result of a call, once the task that it may have started ends. A refusal is raised."""
+        if isinstance(reply, CreateTaskResult):
+            return await self.finished(name, reply.task_id)
+        if isinstance(reply, types.InputRequiredResult) or reply.is_error:
+            raise ToolCallError(self.name, name, reply)
+        return reply
+
+    async def started(self, name: str, reply: _tasks.Started) -> str:
+        """The id of the task that a call started. A refusal is raised."""
+        if isinstance(reply, CreateTaskResult):
+            return reply.task_id
+        await self.settled(name, reply)
+        raise RuntimeError(f"{self.name}.{name} ran, but not as a task.")
 
     def task_state(
         self, name: str, task: DetailedTask
@@ -777,13 +783,10 @@ class _ReadTool(_Tool):
 @dataclass(frozen=True)
 class _TaskTool(_Tool):
     async def start(self, /, **arguments: Any) -> Task[Any]:
-        started = await self._peer.call(
+        reply = await self._peer.call(
             self._name, arguments, [FILES, _tasks.TASKS], _tasks.STARTED
         )
-        if isinstance(started, CreateTaskResult):
-            return Task(self._peer, self._name, started.task_id, self._decode)
-        self._peer.succeeded(self._name, started)
-        raise RuntimeError(f"{self._peer.name}.{self._name} ran, but not as a task.")
+        return self.task(await self._peer.started(self._name, reply))
 
     def task(self, id: str, /) -> Task[Any]:
         return Task(self._peer, self._name, id, self._decode)

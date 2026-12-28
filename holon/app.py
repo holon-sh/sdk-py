@@ -64,7 +64,14 @@ from holon._context import (
 from holon._errors import ToolCallError
 from holon._events import Event, Subscription
 from holon._files import Accept, File, MaxSize
-from holon._tasks import Cancelled, Completed, Failed, TaskState, Working
+from holon._tasks import (
+    Cancelled,
+    Completed,
+    Failed,
+    InputRequired,
+    TaskState,
+    Working,
+)
 from holon._watch import WatchStream
 
 __all__ = [
@@ -80,6 +87,7 @@ __all__ = [
     "Failed",
     "File",
     "IdentityClaims",
+    "InputRequired",
     "MaxSize",
     "Principal",
     "Question",

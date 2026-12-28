@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Generic, Literal, TypeAlias, TypeVar
 
@@ -41,6 +42,22 @@ class Completed(Generic[Output_co]):
 
 
 @dataclass(frozen=True)
+class InputRequired:
+    """The task waits for a person.
+
+    Attributes:
+        input_requests: What it asks, as MCP writes it.
+        message: What it waits for.
+        value: The job so far, of the type that the task completes with, for a client without MCP's
+            tasks. Without it that client gets an error.
+    """
+
+    input_requests: Mapping[str, types.InputRequest]
+    message: str | None = None
+    value: Any = None
+
+
+@dataclass(frozen=True)
 class Failed:
     """The task has ended without a value.
 
@@ -56,7 +73,9 @@ class Cancelled:
     """The task was cancelled."""
 
 
-TaskState: TypeAlias = Working | Completed[Output_co] | Failed | Cancelled
+TaskState: TypeAlias = (
+    Working | InputRequired | Completed[Output_co] | Failed | Cancelled
+)
 
 
 class _Task(types.Result):

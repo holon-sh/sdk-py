@@ -561,6 +561,10 @@ def bad_header(
             "one positional argument",
         ),
         (
+            lambda app: app.task.read(status=exported, update=lambda id: None),
+            "the task id and the answers",
+        ),
+        (
             lambda app: app.task.read(status=exported)(giving(int)),
             "return the id",
         ),
@@ -859,8 +863,9 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
                 partial(catalog.tools.call, catalog.clear.prepare()),
                 partial(catalog.tasks.start, "clear"),
                 partial(catalog.tasks.cancel, "clear:1:a"),
+                partial(catalog.tasks.update, "clear:1:a", {}),
             ]:
-                refusal = r"declared read and called catalog.(clear|tasks/cancel), which may be d"
+                refusal = r"declared read and called catalog.(clear|tasks/\w+), which may be d"
                 with pytest.raises(RuntimeError, match=refusal):
                     await order(read, call)
         reserve = partial(apps.catalog.reserve, quantity=1)

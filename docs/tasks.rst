@@ -31,6 +31,10 @@ for the result.
        await add_export(id, context().owner)
        return id
 
+A task that needs a person returns :class:`InputRequired` with what it asks, and gets the answers through ``update``. A
+client without MCP's tasks cannot answer. Its call ends with the ``value`` that goes with the state, or with an error
+that says what the task waits for.
+
 The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends
 it, so keep what must survive in a database.
 
@@ -38,9 +42,9 @@ A client that knows MCP's tasks gets the id at once. For any other client the ca
 slow function does. For work that outlasts a call, let ``status`` return the job so far as the ``value`` of
 :class:`Working`: such a client then gets it at once, and asks again through a function that the app declares.
 
-.. autodecorator:: holon.app::App.task.read(*, status, cancel=None, title=None, page=False, meta=None)
+.. autodecorator:: holon.app::App.task.read(*, status, cancel=None, update=None, title=None, page=False, meta=None)
 
-.. autodecorator:: holon.app::App.task.write(*, status, cancel=None, confirm=None, destructive=True, idempotent=None, title=None, page=False, meta=None)
+.. autodecorator:: holon.app::App.task.write(*, status, cancel=None, update=None, confirm=None, destructive=True, idempotent=None, title=None, page=False, meta=None)
 
 .. autoclass:: holon._app.TaskFn()
    :members: start
@@ -49,11 +53,12 @@ Where a task is
 ---------------
 
 .. py:type:: TaskState
-   :canonical: Working | Completed[Output] | Failed | Cancelled
+   :canonical: Working | InputRequired | Completed[Output] | Failed | Cancelled
 
    What the ``status`` of a task returns, and what :meth:`Task.status` gives to callers.
 
 .. autoclass:: Working
+.. autoclass:: InputRequired
 .. autoclass:: Completed
 .. autoclass:: Failed
 .. autoclass:: Cancelled

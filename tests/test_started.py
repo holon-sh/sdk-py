@@ -4,6 +4,7 @@ import asyncio
 import random
 import re
 import time
+from dataclasses import replace
 
 import anyio
 import httpx2
@@ -12,7 +13,15 @@ from helpers import asynchronous, behind_holon, peer_apps, served, tool_def
 from mcp import Client, ClientSession
 from mcp.client.sse import sse_client
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, LATEST_PROTOCOL_VERSION
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    LATEST_PROTOCOL_VERSION,
+    ElicitRequest,
+    ElicitRequestFormParams,
+    ElicitResult,
+    InputResponses,
+)
 from typing_extensions import TypeAliasType, TypedDict
 
 import holon._app as _app_mod
@@ -22,6 +31,7 @@ from holon.app import (
     Completed,
     Failed,
     File,
+    InputRequired,
     TaskState,
     ToolCallError,
     ToolError,
@@ -41,7 +51,7 @@ def reports():
     app = App("com.example/reports", version="1", description="Reports")
     app.jobs = {}
     Exported = TypeAliasType("Exported", Completed[Export])
-    States = TypeAliasType("States", Working | Exported | Failed | Cancelled)
+    States = TypeAliasType("States", Working | InputRequired | Exported | Failed | Cancelled)
 
     async def export_state(id: str) -> States | None:
         if id == "locked":
@@ -59,7 +69,12 @@ def reports():
     def destructive_cancel(id: str) -> None:
         wipe()
 
-    @app.task.write(status=export_state, cancel=stop_export, destructive=False)
+    def answer_export(id: str, answers: InputResponses) -> None:
+        app.jobs[id] = Completed(answers["drive"].content)
+
+    @app.task.write(
+        status=export_state, cancel=stop_export, update=answer_export, destructive=False
+    )
     async def export_orders(store: str) -> str:
         """Export a store's orders."""
         if store == "none":
@@ -512,3 +527,58 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
         with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
             await cancel_opaque_write("audit:7")
     assert cancelled == ["jobs:7", "urn:task:7"]
+
+
+QUESTION = ElicitRequestFormParams(message="Which drive?", requested_schema={"type": "object"})
+ASKS = InputRequired({"drive": ElicitRequest(params=QUESTION)}, "Pick a drive")
+ANSWER = ElicitResult(action="accept", content={"url": "drive"})
+
+
+@asynchronous
+async def test_a_client_without_tasks_gets_the_value_of_a_waiting_task_or_an_error():
+    app = App("com.example/asking", version="1", description="Asks")
+
+    def status(id: str) -> TaskState[Export]:
+        return replace(ASKS, value={"url": id}) if id == "so far" else ASKS
+
+    @app.task.read(status=status)
+    def export(store: str) -> str:
+        """Export."""
+        return store
+
+    async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as plain:
+        held = await plain.call_tool("export", {"store": "so far"})
+        assert held.structured_content == {"url": "so far"}
+        held = await plain.call_tool("export", {"store": "sf"})
+        assert held.is_error and held.content[0].text == (
+            "Waiting for an answer that this client cannot give: Pick a drive\n"
+            "It goes on; do not start it again."
+        )
+
+
+@asynchronous
+async def test_a_task_that_waits_for_a_person_takes_the_answers_to_what_it_asks(monkeypatch):
+    app = reports()
+    async with behind_holon(monkeypatch, reports=app) as (apps, _):
+        update = apps.reports.tasks.update
+        run = await apps.reports.export_orders.start(store="sf")
+        await update(run.id, {"drive": ANSWER})
+        assert await run.status() == Working()
+
+        app.jobs["sf"] = ASKS
+        assert await run.status() == ASKS
+        await update(run.id, {"earlier": ANSWER})
+        with pytest.raises(ToolCallError) as asking:
+            await run.result()
+        assert asking.value.result.input_requests == ASKS.input_requests
+        await update(run.id, {"drive": ANSWER})
+        assert await run.result() == {"url": "drive"}
+
+        app.jobs["sf"] = ASKS
+        await run.cancel()
+        assert await run.status() == Cancelled()
+
+        audit = await apps.reports.audit.start(store="la")
+        app.jobs["la"] = ASKS
+        with pytest.raises(MCPError, match="audit takes no answers"):
+            await update(audit.id, {"drive": ANSWER})

@@ -213,6 +213,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
     monkeypatch.setenv("PEER_MCP_TOKEN", "secret")
     answering, serving = MCPServer("peer"), MCPServer("caller")
     received, background, ended, job = set(), [], asyncio.Event(), None
+    traces = []
 
     @answering.tool()
     def ping() -> str:
@@ -235,6 +236,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             sent = Headers(scope=scope)
             names = ("x-holon-subject", "x-holon-actor", TOKEN, "authorization")
             received.add(tuple(sent.get(name) for name in names))
+            traces.append(sent.get("traceparent"))
         await answer(scope, receive, send)
 
     async def during(context, act):
@@ -242,7 +244,8 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         nonlocal job
         job = act
         received.clear()
-        result = await call(origin + "/mcp", "run", {TOKEN: context})
+        headers = {TOKEN: context, "traceparent": TRACEPARENT}
+        result = await call(origin + "/mcp", "run", headers)
         return result, set(received)
 
     async def after(context, act):
@@ -278,6 +281,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
                 unset.setenv("PEER_MCP_TOKEN", "")
                 _, reached = await during(ann, apps.peer.ping)
                 assert reached == {(None, None, ann, None)}
+            assert traces[-1] == TRACEPARENT
 
             # A peer's error keeps its detail through a tool that does not catch it.
             errored, _ = await during(ann, apps.peer.fail)

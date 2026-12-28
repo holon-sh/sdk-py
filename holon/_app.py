@@ -24,6 +24,7 @@ from contextlib import AbstractAsyncContextManager, suppress
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
+from itertools import count
 from math import ceil
 from pathlib import Path
 from typing import (
@@ -273,6 +274,39 @@ def _values(states: Any) -> list[Any]:
     return [value for part in get_args(states) for value in _values(part)]
 
 
+async def _ended(
+    name: str,
+    status: _Status[Out],
+    task_id: str,
+    interval: float,
+    tell: Callable[[str | None], Awaitable[None]] | None = None,
+    *,
+    abandon_on_cancel: bool = False,
+) -> Completed[Out] | None:
+    """Poll ``status`` until the task completes, or is not there. Raises why it did not complete."""
+    while True:
+        running = _Running(f"{name}'s status", "read")
+        match await _run(running, status, task_id, abandon_on_cancel=abandon_on_cancel):
+            case Completed() | None as ended:
+                return ended
+            case Failed(message=message):
+                raise ToolError(message)
+            case Cancelled():
+                raise ToolError(f"{name} was cancelled.")
+            case Working(message=said):
+                if tell is not None:
+                    await tell(said)
+                await asyncio.sleep(interval)
+            case state:
+                raise TypeError(f"status returned {state!r}, not how the task is.")
+
+
+def _began(task_id: Any) -> str:
+    if not isinstance(task_id, str) or not task_id:
+        raise TypeError("with task, return the id of the task that began.")
+    return task_id
+
+
 def _check_id_callback(label: str, fn: Callable[..., Any]) -> None:
     try:
         inspect.signature(fn).bind("")
@@ -312,30 +346,15 @@ class TaskFn(Generic[P, Out]):
                 f"{self.__name__} asks its caller first, so it runs only as a tool call"
             )
         result = self._start(*args, **kwargs)
-        raw_id = await result if inspect.isawaitable(result) else result
-        if not isinstance(raw_id, str) or not raw_id:
-            raise TypeError("with task, return the id of the task that began.")
-        return raw_id
+        return _began(await result if inspect.isawaitable(result) else result)
 
     async def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> Out:
         """Start the task and poll ``status`` until it finishes, returning its completed value."""
-        raw_id = await self.start(*args, **kwargs)
-        running_name = f"{self.__name__}'s status"
-        while True:
-            state = await _run(_Running(running_name, "read"), self._status, raw_id)
-            match state:
-                case Completed(value=value):
-                    return cast(Out, value)
-                case Failed(message=message):
-                    raise ToolError(message)
-                case Cancelled():
-                    raise ToolError(f"{self.__name__} was cancelled.")
-                case Working():
-                    await asyncio.sleep(_LOCAL_POLL)
-                case None:
-                    raise ToolError("Task not found")
-                case _:
-                    raise TypeError(f"status returned {state!r}, not how the task is.")
+        task_id = await self.start(*args, **kwargs)
+        ended = await _ended(self.__name__, self._status, task_id, _LOCAL_POLL)
+        if ended is None:
+            raise ToolError("Task not found")
+        return ended.value
 
 
 class _TaskDecorator(Protocol[Out]):
@@ -775,11 +794,9 @@ class _Function(FuncMetadata):
             fn, fn_is_async, arguments, arguments_to_pass_directly
         )
         if self.status is not None:
-            if not isinstance(result, str) or not result:
-                raise TypeError("with task, return the id of the task that began.")
             # _Tasks reads the function and the time in it, and Holon checks access rules by the prefix.
             began = time.time_ns() // 1_000_000
-            task_id = f"{fn.__name__}:{began}:{result}"
+            task_id = f"{fn.__name__}:{began}:{_began(result)}"
             return _task(task_id, began, status="working", resultType="task")
         if isinstance(result, InputRequiredResult):
             return result
@@ -1176,59 +1193,30 @@ class _Tasks(Extension):
         raw_id: str,
     ) -> CallToolResult:
         assert declared.status is not None
-        status_fn = declared.status
-        name = f"{tool_name}'s task"
+        name, step = f"{tool_name}'s task", count(1)
 
-        async def poll_until_done() -> CallToolResult:
-            step = 0
-            while True:
-                try:
-                    state = await _run(
-                        _Running(name, "read"),
-                        status_fn,
-                        raw_id,
-                        abandon_on_cancel=True,
-                    )
-                    match state:
-                        case Completed(value=value):
-                            with _Running(name, "read"):
-                                return await declared.answer(value)
-                        case Failed(message=message):
-                            return tool_error(message)
-                        case Cancelled():
-                            return tool_error(f"{tool_name} was cancelled.")
-                        case None:
-                            return _STILL_RUNNING
-                        case Working(message=said):
-                            step += 1
-                            with suppress(Exception):
-                                await ctx.session.report_progress(step, message=said)
-                        case _:
-                            raise TypeError(f"status returned {state!r}")
-                except ToolError as error:
-                    return tool_error(str(error))
-                except Exception as error:
-                    raise _crashed(name) from error
-                await asyncio.sleep(_HOLD_POLL)
+        async def tell(said: str | None) -> None:
+            with suppress(Exception):
+                await ctx.session.report_progress(next(step), message=said)
 
-        with self._draining.watch() as stopping:
-            if stopping.is_set():
-                return _STILL_RUNNING
-            polling = asyncio.create_task(poll_until_done())
-            waiting = asyncio.create_task(stopping.wait())
+        with self._draining.hold(_HOLD):
             try:
-                done, _ = await asyncio.wait(
-                    {polling, waiting},
-                    timeout=_HOLD,
-                    return_when=asyncio.FIRST_COMPLETED,
+                ended = await _ended(
+                    tool_name,
+                    declared.status,
+                    raw_id,
+                    _HOLD_POLL,
+                    tell,
+                    abandon_on_cancel=True,
                 )
-            finally:
-                pending = [t for t in (polling, waiting) if not t.done()]
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.wait(pending)
-            return polling.result() if polling in done else _STILL_RUNNING
+                if ended is not None:
+                    with _Running(name, "read"):
+                        return await declared.answer(ended.value)
+            except ToolError as error:
+                return tool_error(str(error))
+            except Exception as error:
+                raise _crashed(name) from error
+        return _STILL_RUNNING
 
     async def _answer(
         self, ctx: ServerRequestContext[Any, Any], params: TaskParams

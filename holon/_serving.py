@@ -58,27 +58,26 @@ async def until_the_caller_expires(
 
 
 class Draining:
-    """Signals in-flight task holds to release cleanly when server shutdown begins."""
+    """Ends the holds of in-flight tasks cleanly when server shutdown begins."""
 
     def __init__(self) -> None:
         self._stopping = False
-        self._waiters: set[asyncio.Event] = set()
+        self._holds: set[anyio.CancelScope] = set()
 
     def begin(self) -> None:
         self._stopping = True
-        for event in list(self._waiters):
-            event.set()
+        for hold in self._holds:
+            hold.cancel()
 
     @contextmanager
-    def watch(self) -> Iterator[asyncio.Event]:
-        event = asyncio.Event()
-        if self._stopping:
-            event.set()
-        self._waiters.add(event)
-        try:
-            yield event
-        finally:
-            self._waiters.discard(event)
+    def hold(self, longest: float) -> Iterator[None]:
+        """Cancel what runs inside after ``longest`` seconds, or once shutdown begins."""
+        with anyio.move_on_after(0 if self._stopping else longest) as hold:
+            self._holds.add(hold)
+            try:
+                yield
+            finally:
+                self._holds.remove(hold)
 
 
 class Changes(InMemorySubscriptionBus):

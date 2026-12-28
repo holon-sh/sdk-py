@@ -4,6 +4,7 @@ import asyncio
 import random
 import re
 import time
+from dataclasses import replace
 
 import anyio
 import pytest
@@ -48,7 +49,7 @@ def reports():
     app = App("com.example/reports", version="1", description="Reports")
     app.jobs = {}
     Exported = TypeAliasType("Exported", Completed[Export])
-    States = TypeAliasType("States", Working | Exported | Failed | Cancelled)
+    States = TypeAliasType("States", Working | InputRequired | Exported | Failed | Cancelled)
 
     async def export_state(id: str) -> States | None:
         if id == "locked":
@@ -66,7 +67,12 @@ def reports():
     def destructive_cancel(id: str) -> None:
         wipe()
 
-    @app.task.write(status=export_state, cancel=stop_export, destructive=False)
+    def answer_export(id: str, answers: InputResponses) -> None:
+        app.jobs[id] = Completed(answers["drive"].content)
+
+    @app.task.write(
+        status=export_state, cancel=stop_export, update=answer_export, destructive=False
+    )
     async def export_orders(store: str) -> str:
         """Export a store's orders."""
         if store == "none":
@@ -182,9 +188,6 @@ async def test_what_a_task_does_not_come_to_is_raised(monkeypatch):
         with pytest.raises(ToolCallError, match="No such store"):
             await export.start(store="none")
         run = await export.start(store="sf")
-        app.jobs["sf"] = InputRequired(APPROVAL)
-        with pytest.raises(MCPError, match="export_orders takes no answers"):
-            await apps.reports.tasks.update(run.id, APPROVE)
         app.jobs["sf"] = Failed("The store closed.")
         assert await run.status() == Failed("The store closed.")
         with pytest.raises(ToolCallError, match="The store closed"):
@@ -448,107 +451,56 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
     assert cancelled == ["jobs:7", "urn:task:7"]
 
 
-class Run(TypedDict):
-    run_id: str
-    status: str
-
-
-APPROVAL = {
-    "approve": ElicitRequest(
-        params=ElicitRequestFormParams(
-            message="Ship it?",
-            requested_schema={
-                "type": "object",
-                "properties": {"approved": {"type": "boolean"}},
-                "required": ["approved"],
-            },
-        )
-    )
-}
-APPROVE: InputResponses = {
-    "approve": ElicitResult(action="accept", content={"approved": True})
-}
-
-
-def runner():
-    app = App("com.example/runner", version="1", description="Runs")
-    app.runs = {}
-
-    def run_status(id: str) -> TaskState[Run] | None:
-        if (run := app.runs.get(id)) is None:
-            return None
-        if run["status"] == "running":
-            return Working("Step 1 of 2")
-        if run["status"] == "waiting":
-            return InputRequired(APPROVAL, "Waiting for approval", value=run)
-        return Completed(run) if run["status"] == "completed" else Cancelled()
-
-    def answer_run(id: str, input_responses: InputResponses) -> None:
-        approved = input_responses["approve"].content["approved"]
-        app.runs[id] = {"run_id": id, "status": "completed" if approved else "cancelled"}
-
-    def cancel_run(id: str) -> None:
-        app.runs[id] = {"run_id": id, "status": "cancelled"}
-
-    @app.task.write(
-        status=run_status, cancel=cancel_run, update=answer_run, destructive=False
-    )
-    def run_workflow(workflow: str) -> str:
-        """Run a workflow."""
-        status = "waiting" if workflow == "gated" else "running"
-        app.runs[workflow] = {"run_id": workflow, "status": status}
-        return workflow
-
-    return app
+QUESTION = ElicitRequestFormParams(message="Which drive?", requested_schema={"type": "object"})
+ASKS = InputRequired({"drive": ElicitRequest(params=QUESTION)}, "Pick a drive")
+ANSWER = ElicitResult(action="accept", content={"url": "drive"})
 
 
 @asynchronous
 async def test_a_client_without_tasks_gets_the_value_of_a_waiting_task_or_an_error():
-    app = runner()
+    app = App("com.example/asking", version="1", description="Asks")
 
-    def audit_status(id: str) -> TaskState[Run]:
-        return InputRequired(APPROVAL, "Which year?")
+    def status(id: str) -> TaskState[Export]:
+        return replace(ASKS, value={"url": id}) if id == "so far" else ASKS
 
-    @app.task.read(status=audit_status)
-    def audit() -> str:
-        """Audit."""
-        return "a1"
+    @app.task.read(status=status)
+    def export(store: str) -> str:
+        """Export."""
+        return store
 
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as plain:
-        gated = await plain.call_tool("run_workflow", {"workflow": "gated"})
-        assert gated.structured_content == {"run_id": "gated", "status": "waiting"}
-        audited = await plain.call_tool("audit", {})
-        assert audited.is_error and audited.content[0].text == (
-            "Waiting for an answer that this client cannot give: Which year?\n"
+        held = await plain.call_tool("export", {"store": "so far"})
+        assert held.structured_content == {"url": "so far"}
+        held = await plain.call_tool("export", {"store": "sf"})
+        assert held.is_error and held.content[0].text == (
+            "Waiting for an answer that this client cannot give: Pick a drive\n"
             "It goes on; do not start it again."
         )
 
 
 @asynchronous
-async def test_a_task_that_waits_for_a_person_asks_takes_the_answers_and_can_be_cancelled(
-    monkeypatch,
-):
-    app = runner()
-    async with behind_holon(monkeypatch, runner=app) as (apps, _):
-        run = await apps.runner.run_workflow.start(workflow="release")
-        assert await run.status() == Working("Step 1 of 2")
-        await apps.runner.tasks.update(run.id, APPROVE)
-        assert app.runs["release"]["status"] == "running"
+async def test_a_task_that_waits_for_a_person_takes_the_answers_to_what_it_asks(monkeypatch):
+    app = reports()
+    async with behind_holon(monkeypatch, reports=app) as (apps, _):
+        update = apps.reports.tasks.update
+        run = await apps.reports.export_orders.start(store="sf")
+        await update(run.id, {"drive": ANSWER})
+        assert await run.status() == Working()
 
-        app.runs["release"]["status"] = "waiting"
-        assert await run.status() == InputRequired(APPROVAL, "Waiting for approval")
-        await apps.runner.tasks.update(run.id, {"earlier": APPROVE["approve"]})
-        assert app.runs["release"]["status"] == "waiting"
+        app.jobs["sf"] = ASKS
+        assert await run.status() == ASKS
+        await update(run.id, {"earlier": ANSWER})
         with pytest.raises(ToolCallError) as asking:
             await run.result()
-        assert asking.value.result.input_requests == APPROVAL
+        assert asking.value.result.input_requests == ASKS.input_requests
+        await update(run.id, {"drive": ANSWER})
+        assert await run.result() == {"url": "drive"}
 
-        await apps.runner.tasks.update(run.id, APPROVE)
-        assert await run.result() == {"run_id": "release", "status": "completed"}
+        app.jobs["sf"] = ASKS
+        await run.cancel()
+        assert await run.status() == Cancelled()
 
-        waiting = await apps.runner.run_workflow.start(workflow="gated")
-        await waiting.cancel()
-        assert await waiting.status() == Cancelled()
-
-    with pytest.raises(TypeError, match="update takes the task id and the answers"):
-        app.task.write(status=lambda id: None, update=lambda id: None)
+        audit = await apps.reports.audit.start(store="la")
+        app.jobs["la"] = ASKS
+        with pytest.raises(MCPError, match="audit takes no answers"):
+            await update(audit.id, {"drive": ANSWER})

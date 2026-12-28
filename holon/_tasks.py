@@ -45,9 +45,8 @@ class InputRequired:
     Attributes:
         input_requests: What it asks, as MCP writes it.
         message: What it waits for.
-        value: The job so far, of the type that the task completes with. A client without MCP's
-            tasks cannot answer and gets this in place of an error, so it should hold what that
-            client needs to ask again, such as the job with its id.
+        value: The job so far, of the type that the task completes with, for a client without MCP's
+            tasks. Without it that client gets an error.
     """
 
     input_requests: Mapping[str, types.InputRequest]

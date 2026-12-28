@@ -561,6 +561,10 @@ def bad_header(
             "one positional argument",
         ),
         (
+            lambda app: app.task.read(status=exported, update=lambda id: None),
+            "the task id and the answers",
+        ),
+        (
             lambda app: app.task.read(status=exported)(giving(int)),
             "return the id",
         ),

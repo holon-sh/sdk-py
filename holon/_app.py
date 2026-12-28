@@ -847,14 +847,8 @@ class _Function(FuncMetadata):
             case Working(message=said):
                 return {"status": "working", **({"statusMessage": said} if said else {})}
             case InputRequired(input_requests=asked, message=said):
-                asking = InputRequiredResult(input_requests=dict(asked)).model_dump(
-                    by_alias=True, mode="json", exclude_none=True
-                )
-                return {
-                    "status": "input_required",
-                    "inputRequests": asking["inputRequests"],
-                    **({"statusMessage": said} if said else {}),
-                }
+                more = {"statusMessage": said} if said else {}
+                return {"status": "input_required", "inputRequests": dict(asked), **more}
             case Cancelled():
                 return {"status": "cancelled"}
             case Completed(value=value):
@@ -1267,16 +1261,14 @@ class _Tasks(Extension):
             after = self._changed if declared.effect != "read" else None
             if isinstance(params, UpdateParams):
                 asked = state.input_requests if isinstance(state, InputRequired) else {}
-                answers = {
-                    key: answer
-                    for key, answer in params.input_responses.items()
-                    if key in asked
-                }
-                if answers:
-                    if (update := declared.update) is None:
-                        raise ToolError(f"{told[1]} takes no answers.")
-                    running = _Running("update", declared.effect, after)
-                    await _run(running, update, raw_id, answers)
+                given = params.input_responses
+                answers = {key: given[key] for key in given if key in asked}
+                if not answers:
+                    return {}
+                if declared.update is None:
+                    raise ToolError(f"{told[1]} takes no answers.")
+                running = _Running("update", declared.effect, after)
+                await _run(running, declared.update, raw_id, answers)
             elif isinstance(state, Working | InputRequired) and (
                 cancel := declared.cancel
             ):

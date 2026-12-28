@@ -83,6 +83,7 @@ from mcp.types import (
     ElicitResult,
     Icon,
     InputRequiredResult,
+    InputResponses,
     PaginatedRequestParams,
     TextContent,
     ToolAnnotations,
@@ -122,8 +123,10 @@ from holon._tasks import (
     Cancelled,
     Completed,
     Failed,
+    InputRequired,
     TaskParams,
     TaskState,
+    UpdateParams,
     Working,
 )
 
@@ -182,6 +185,7 @@ _Status: TypeAlias = Callable[
     [str], TaskState[Out] | None | Awaitable[TaskState[Out] | None]
 ]
 _Cancel: TypeAlias = Callable[[str], Awaitable[None] | None]
+_Update: TypeAlias = Callable[[str, InputResponses], Awaitable[None] | None]
 
 
 class _Options(TypedDict, total=False):
@@ -288,6 +292,17 @@ async def _ended(
         match await _run(running, status, task_id, abandon_on_cancel=abandon_on_cancel):
             case Completed() | None as ended:
                 return ended
+            case InputRequired(message=said, value=value):
+                if tell is None:
+                    await asyncio.sleep(interval)
+                elif value is not None:
+                    return Completed(value)
+                else:
+                    waits = "Waiting for an answer that this client cannot give"
+                    raise ToolError(
+                        f"{waits}{f': {said}' if said else '.'}\n"
+                        "It goes on; do not start it again."
+                    )
             case Failed(message=message):
                 raise ToolError(message)
             case Cancelled():
@@ -306,13 +321,12 @@ def _began(task_id: Any) -> str:
     return task_id
 
 
-def _check_id_callback(label: str, fn: Callable[..., Any]) -> None:
+def _check_id_callback(label: str, fn: Callable[..., Any], *more: Any) -> None:
     try:
-        inspect.signature(fn).bind("")
+        inspect.signature(fn).bind("", *more)
     except (TypeError, ValueError) as error:
-        raise TypeError(
-            f"{label} takes one positional argument, the task id."
-        ) from error
+        takes = "the task id and the answers" if more else "one positional argument, the task id"
+        raise TypeError(f"{label} takes {takes}.") from error
 
 
 class TaskFn(Generic[P, Out]):
@@ -460,12 +474,15 @@ class _Task:
         effect: _Effect,
         status: _Status[Out],
         cancel: _Cancel | None,
+        update: _Update | None,
         confirm: _Confirm | None,
         options: _Options,
     ) -> _TaskDecorator[Out]:
         _check_id_callback("task: status", status)
         if cancel is not None:
             _check_id_callback("task: cancel", cancel)
+        if update is not None:
+            _check_id_callback("task: update", update, {})
         values = _values(
             typing.get_type_hints(status, include_extras=True).get("return")
         )
@@ -486,7 +503,7 @@ class _Task:
                 function,
                 guarded,
                 confirm,
-                task=(status, cancel, completed_shape),
+                task=(status, cancel, update, completed_shape),
                 **options,
             )
             return TaskFn(function, guarded, status, tool, confirmed=bool(confirm))
@@ -498,18 +515,20 @@ class _Task:
         *,
         status: _Status[Out],
         cancel: _Cancel | None = None,
+        update: _Update | None = None,
         **options: Unpack[_Options],
     ) -> _TaskDecorator[Out]:
         """Declare a task that changes nothing. It takes what :meth:`~App.task.write` takes, without
         ``confirm``, ``destructive`` and ``idempotent``.
         """
-        return self._declare("read", status, cancel, None, options)
+        return self._declare("read", status, cancel, update, None, options)
 
     def write(
         self,
         *,
         status: _Status[Out],
         cancel: _Cancel | None = None,
+        update: _Update | None = None,
         confirm: _Confirm | None = None,
         **options: Unpack[_WriteOptions],
     ) -> _TaskDecorator[Out]:
@@ -524,7 +543,9 @@ class _Task:
                 ``context().owner``. It runs often, so it should only look. The type in its
                 ``TaskState[...]`` is what callers get.
             cancel: Stops the work with an id. It runs only while ``status`` says that the caller's
-                task is working.
+                task is not at its end.
+            update: Gets the answers to what a task asked with :class:`InputRequired`, with its id.
+                It runs only while ``status`` says that the caller's task waits for them.
             confirm: Asks the caller before the task starts, as for :meth:`~App.fn.write`.
             destructive (bool): As for :meth:`~App.fn.write`.
             idempotent (bool): As for :meth:`~App.fn.write`.
@@ -532,7 +553,9 @@ class _Task:
             page (bool): As for :meth:`~App.fn.read`.
             meta (Mapping[str, Any]): As for :meth:`~App.fn.read`.
         """
-        return self._declare(_write_effect(options), status, cancel, confirm, options)
+        return self._declare(
+            _write_effect(options), status, cancel, update, confirm, options
+        )
 
     __call__ = write
 
@@ -774,6 +797,7 @@ class _Function(FuncMetadata):
     returns: TypeAdapter[Any] | None = None
     status: _Status[Any] | None = None
     cancel: _Cancel | None = None
+    update: _Update | None = None
 
     def validate_arguments(
         self, arguments_to_validate: dict[str, Any]
@@ -822,6 +846,9 @@ class _Function(FuncMetadata):
         match state:
             case Working(message=said):
                 return {"status": "working", **({"statusMessage": said} if said else {})}
+            case InputRequired(input_requests=asked, message=said):
+                more = {"statusMessage": said} if said else {}
+                return {"status": "input_required", "inputRequests": dict(asked), **more}
             case Cancelled():
                 return {"status": "cancelled"}
             case Completed(value=value):
@@ -907,7 +934,7 @@ def _build(
     page: bool = False,
     meta: Mapping[str, Any] | None = None,
     idempotent: bool | None = None,
-    task: tuple[_Status[Any], _Cancel | None, Any] | None = None,
+    task: tuple[_Status[Any], _Cancel | None, _Update | None, Any] | None = None,
 ) -> Tool:
     if confirm is not None and not callable(confirm):
         raise TypeError(
@@ -947,7 +974,7 @@ def _build(
     declared = _Function(arg_model=arguments, names=wire, effect=effect)
     shape = hints["return"]
     if task is not None:
-        declared.status, declared.cancel, shape = task
+        declared.status, declared.cancel, declared.update, shape = task
     declared.returns, declared.output_schema, declared.wrap_output, output = (
         _output_adapter(name, shape)
     )
@@ -1156,7 +1183,10 @@ class _Tasks(Extension):
 
     def methods(self) -> Sequence[MethodBinding]:
         methods = ("tasks/get", "tasks/cancel")
-        return [named(each, TaskParams, "taskId", self._answer) for each in methods]
+        return [
+            *(named(each, TaskParams, "taskId", self._answer) for each in methods),
+            named("tasks/update", UpdateParams, "taskId", self._answer),
+        ]
 
     async def intercept_tool_call(
         self,
@@ -1228,8 +1258,20 @@ class _Tasks(Extension):
                 raise ToolError("Task not found")
             if ctx.method == "tasks/get":
                 return _task(told[0], began, **await declared.told(state))
-            if isinstance(state, Working) and (cancel := declared.cancel):
-                after = self._changed if declared.effect != "read" else None
+            after = self._changed if declared.effect != "read" else None
+            if isinstance(params, UpdateParams):
+                asked = state.input_requests if isinstance(state, InputRequired) else {}
+                given = params.input_responses
+                answers = {key: given[key] for key in given if key in asked}
+                if not answers:
+                    return {}
+                if declared.update is None:
+                    raise ToolError(f"{told[1]} takes no answers.")
+                running = _Running("update", declared.effect, after)
+                await _run(running, declared.update, raw_id, answers)
+            elif isinstance(state, Working | InputRequired) and (
+                cancel := declared.cancel
+            ):
                 await _run(_Running("cancel", declared.effect, after), cancel, raw_id)
             return {}
         except ToolError as error:

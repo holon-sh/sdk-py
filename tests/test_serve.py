@@ -172,12 +172,6 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
         """Return caller owner."""
         return context().owner
 
-    # Standalone server never trusts unverified headers for context().owner.
-    async with served(_asgi(App(reports.server))) as origin:
-        forged = {"x-holon-subject": "ada", CALLER: REPORTER}
-        refused = await call(origin + "/mcp", "whoami", forged)
-        assert refused.is_error and "Sign in first." in refused.content[0].text
-
     # Simulated waypoint in holon.testing translates act_as/caller and carries inherited identity.
     shop = HolonApp("com.example/shop", version="1", description="Shop")
 

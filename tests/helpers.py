@@ -104,12 +104,11 @@ async def behind_holon(monkeypatch, **apps):
         yield index(Link(IDENTITY), contracts), relay
 
 
-def asgi_binding(app, **client_kwargs):
+def asgi_binding(app):
+    transport = httpx2.ASGITransport(app=app)
     return {
         "endpoint": ENDPOINT,
-        "http_client": lambda: httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app), **client_kwargs
-        ),
+        "http_client": lambda: httpx2.AsyncClient(transport=transport),
     }
 
 

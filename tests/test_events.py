@@ -26,10 +26,10 @@ from mcp.types import (
     PaginatedRequestParams,
 )
 from pydantic import BaseModel, computed_field
-from relay import Happened, Poll, Polled
+from relay import POLL, Happened
 from typing_extensions import TypedDict
 
-from holon._events import EventsListRequest, EventsPage
+from holon._events import LIST
 from holon._tasks import TASKS
 from holon._watch import CHANGES
 from holon.app import App, Completed, Event, File, MaxSize, ToolError, context
@@ -383,8 +383,7 @@ async def test_events_are_only_in_events_list_never_in_tools_list():
         assert [tool.name for tool in await client.tools.list()] == ["place"]
 
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
-        asked = EventsListRequest(params=PaginatedRequestParams())
-        [event] = (await client.session.send_request(asked, EventsPage)).events
+        [event] = (await client.request(LIST, PaginatedRequestParams())).events
         assert (event.name, event.delivery) == ("order_placed", ["poll"])
         assert event.description == "Orders placed in a store, oldest first."
         assert event.input_schema["properties"] == {"store": {"type": "string"}}
@@ -433,8 +432,7 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
 
         async def poll(name="order_placed", **params):
             params = {"name": name, "arguments": {"store": "sf"}, **params}
-            asked = Poll(method="events/poll", params=params)
-            read = await client.session.send_request(asked, Polled)
+            read = await client.request(POLL, params)
             return [each["eventId"] for each in read.events], read.cursor, read.has_more
 
         async def refused(**params):

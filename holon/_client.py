@@ -538,9 +538,7 @@ class _Peer:
             name=name, arguments=arguments, cursor=cursor, _meta=self.link.meta
         )
         async with self._session([advertise(_events.EVENTS)]) as client:
-            return await client.session.send_request(
-                _events.PollRequest(params=params), _events.PolledEvents
-            )
+            return await client.request(_events.POLL, params)
 
     async def event_now(self, name: str, arguments: Mapping[str, object]) -> str:
         label = f"{self.name}.{name}"
@@ -947,9 +945,7 @@ class _Events:
             pages = _paginate(
                 "events/list",
                 self._peer.link.meta,
-                lambda p: client.session.send_request(
-                    _events.EventsListRequest(params=p), _events.EventsPage
-                ),
+                lambda p: client.request(_events.LIST, p),
                 lambda p: p.events,
             )
             return [event async for event in pages]

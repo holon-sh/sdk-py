@@ -262,7 +262,8 @@ from holon.app import (
     Working,
     context,
 )
-from holon._client import App, CreateTaskResult, DetailedTask, Link, ToolResult
+from holon._client import App, Link, ToolResult
+from holon._tasks import CreateTaskResult, DetailedTask
 from holon.apps import apps, create_apps, shop
 from holon.apps.orders import Inputs, Outputs
 

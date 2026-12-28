@@ -6,9 +6,7 @@ import inspect
 import json
 import logging
 import os
-import re
 import sys
-import time
 import typing
 from collections.abc import (
     AsyncIterator,
@@ -19,7 +17,6 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager
-from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
@@ -72,6 +69,7 @@ from mcp.server.mcpserver.utilities.func_metadata import (
     func_metadata,
 )
 from mcp.server.request_state import RequestStateSecurity
+from mcp.server.session import ServerSession
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import MCPError, NoBackChannelError
 from mcp.shared.inbound import find_invalid_x_mcp_header
@@ -82,6 +80,7 @@ from mcp.types import (
     CallToolRequestParams,
     CallToolResult,
     ClientCapabilities,
+    ElicitationCapability,
     ElicitRequest,
     ElicitRequestFormParams,
     ElicitRequestURLParams,
@@ -203,10 +202,6 @@ def _is_async(function: Callable[..., Any]) -> bool:
     )
 
 
-def _write_effect(options: _WriteOptions) -> _Effect:
-    return "write" if options.pop("destructive", True) is False else "destructive"
-
-
 def _guarded(
     effect: _Effect, function: Callable[..., Any], changed: Callable[[], None]
 ) -> Callable[..., Any]:
@@ -239,19 +234,12 @@ def _guarded(
 
 
 async def _run(
-    running: _Running,
-    fn: Callable[..., Any],
-    /,
-    *args: Any,
-    abandon_on_cancel: bool = False,
-    **kwargs: Any,
+    running: _Running, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
 ) -> Any:
     with running:
         if _is_async(fn):
             return await fn(*args, **kwargs)
-        result = await anyio.to_thread.run_sync(
-            partial(fn, *args, **kwargs), abandon_on_cancel=abandon_on_cancel
-        )
+        result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
         return await result if inspect.isawaitable(result) else result
 
 
@@ -338,7 +326,9 @@ class _Fn:
             page (bool): As for :meth:`~App.fn.read`.
             meta (Mapping[str, Any]): As for :meth:`~App.fn.read`.
         """
-        decorate = self._declare(_write_effect(options), confirm, options)
+        only_adds = options.pop("destructive", True) is False
+        effect: _Effect = "write" if only_adds else "destructive"
+        decorate = self._declare(effect, confirm, options)
         return decorate if function is None else decorate(function)
 
     __call__ = write
@@ -354,6 +344,11 @@ def _who(_: Any) -> str:
         ],
         sort_keys=True,
     )
+
+
+def _shows(session: ServerSession, mode: str) -> bool:
+    modes = ElicitationCapability.model_validate({mode: {}})
+    return session.check_client_capability(ClientCapabilities(elicitation=modes))
 
 
 class _Unfilled(BaseModel, extra="forbid"):
@@ -382,13 +377,11 @@ def _confirmation(
     ) -> Elicit[Any] | None:
         if asked is None:
             return None
-        declared = ctx.client_capabilities
-        if declared and f"confirm:{name}" not in (ctx.input_responses or {}):
-            modes = declared.elicitation
-            if modes is None or (modes.url and not modes.form):
-                raise ToolError(
-                    f"{name} asks its caller to confirm first, which this client cannot do."
-                )
+        asks = f"confirm:{name}" not in (ctx.input_responses or {})
+        if asks and ctx.client_capabilities and not _shows(ctx.session, "form"):
+            raise ToolError(
+                f"{name} asks its caller to confirm first, which this client cannot do."
+            )
         if asked.typed is None:
             return Elicit(asked.question, _Unfilled)
         label = Field(title=f"Type {asked.typed} to confirm")
@@ -900,35 +893,22 @@ class _Events(Extension):
         return await source.poll(poll)
 
 
-def _task(task_id: str, began: int, **state: object) -> dict[str, Any]:
-    at = datetime.fromtimestamp(began / 1000, UTC).isoformat()
-    now = datetime.now(UTC).isoformat()
+def _task(start: str, id: TaskId, **state: object) -> dict[str, Any]:
     return {
-        "taskId": task_id,
-        "createdAt": at,
-        "lastUpdatedAt": now,
+        "taskId": f"{start}:{id}",
+        "createdAt": id._made_at.isoformat(),
+        "lastUpdatedAt": datetime.now(UTC).isoformat(),
         "ttlMs": None,
         **state,
     }
-
-
-def _of(job: Any, name: str) -> Any:
-    return job[name] if isinstance(job, Mapping) else getattr(job, name)
-
-
-_declined: ContextVar[InputRequired | None] = ContextVar("declined", default=None)
 
 
 class _NoTask(ToolError):
     pass
 
 
-class _MovedOn(ToolError):
-    """The job is no longer where its caller believed it to be."""
-
-
 class _Answer:
-    """How a person gives the answer that an ``update`` takes as ``name``."""
+    tool: Tool
 
     def __init__(self, name: str, hint: Any) -> None:
         self.name, takes = name, TypeAdapter[Any](hint)
@@ -957,7 +937,6 @@ class _Answer:
         return ElicitRequestFormParams(message=question, requested_schema=self.schema)
 
     def read(self, given: ElicitResult) -> dict[str, Any] | None:
-        """The argument that ``given`` makes, or ``None`` if nobody answered."""
         if given.action == "cancel":
             return None
         if self._yes_or_no:
@@ -970,39 +949,25 @@ class _Answer:
 
 
 class _Job:
-    """A kind of job: the read that finds one by its id, and the functions that belong to its tasks."""
-
     def __init__(self, get: Tool, id: str) -> None:
         self.get, self.id = get, id
-        self.starts: dict[str, _Function] = {}
         self.updates: dict[str, _Answer] = {}
         self.cancel: Tool | None = None
         self.result: Tool | None = None
 
     def state(self, job: Any) -> TaskState:
-        """How ``job`` is, once it is clear who takes the answer if it waits for one."""
-        state: TaskState = _of(job, "state")
-        if not isinstance(
-            state, Working | InputRequired | Completed | Failed | Cancelled
-        ):
-            raise TypeError(f"The state of a job is {state!r}, not a TaskState.")
-        if isinstance(state, InputRequired) and not state.url:
-            self.update_for(state)
-        elif isinstance(state, InputRequired) and self.cancel is None:
+        state: TaskState = job["state"] if isinstance(job, Mapping) else job.state
+        if isinstance(state, InputRequired) and state.url and self.cancel is None:
             raise TypeError(
                 f"{state.question!r} has a url, and nothing runs when the person says no: the task needs a cancel."
             )
         return state
 
-    def update_for(self, state: InputRequired) -> str:
-        """The function that takes the answer to a question."""
-        if state.update is None and len(self.updates) == 1:
-            return next(iter(self.updates))
-        if state.update not in self.updates:
-            raise TypeError(
-                f"{state.question!r} names {state.update} as its update, and the task has {[*self.updates]}."
-            )
-        return state.update
+    def update_for(self, state: InputRequired) -> _Answer:
+        if state.update is None:
+            [only] = self.updates.values()
+            return only
+        return self.updates[state.update]
 
     def waits(self, state: TaskState) -> str | None:
         """What a client reads that can't show its person the question."""
@@ -1010,36 +975,27 @@ class _Job:
             case InputRequired(question=question, url=str(url)):
                 return f"It waits for a person: {question} They do that at {url}"
             case InputRequired(question=question):
-                update = self.update_for(state)
+                update = self.update_for(state).tool.name
                 return f"It waits for a person's answer: {question} Ask them, then call {update}."
         return None
 
     async def look(self, id: str) -> tuple[Any, TaskState]:
-        """The caller's job with an id, and how it is."""
-        get, job = self.get, None
+        job = None
         if TaskId(id)._is_for(context().owner):
-            running = _Running(get.name, "read")
-            job = await _run(running, get.fn, TaskId(id))
+            running = _Running(self.get.name, "read")
+            job = await _run(running, self.get.fn, **{self.id: TaskId(id)})
         if job is None:
             raise _NoTask(f"You have no such {self.id}.")
         return job, self.state(job)
 
-    async def asked(self, update: str, id: str, question_id: str, question: str) -> Any:
-        """The job, if it still waits for ``update`` to take the answer to this question."""
-        job, state = await self.look(id)
+    def check(self, update: str, state: TaskState, asked: str, question: str) -> None:
         if not isinstance(state, InputRequired) or state.url:
-            raise _MovedOn("It waits for no answer.")
-        asks = (self.update_for(state), state.id, state.question)
-        if asks != (update, question_id, question):
-            raise _MovedOn(
+            raise ToolError("It waits for no answer.")
+        asks = (self.update_for(state).tool.name, state.id, state.question)
+        if asks != (update, asked, question):
+            raise ToolError(
                 f"It asks another question now. Look at it with {self.get.name}."
             )
-        return job
-
-
-def _job_of(tool: Tool | None) -> _Job | None:
-    job: _Job | None = getattr(tool and tool.fn_metadata, "job", None)
-    return job
 
 
 class TaskFn(Generic[P, Out, Job]):
@@ -1055,53 +1011,33 @@ class TaskFn(Generic[P, Out, Job]):
     __holon__: Tool
 
     def __init__(
-        self,
-        offer: Callable[..., Any],
-        tools: Mapping[str, Tool],
-        start: Callable[P, Out],
-        get: Callable[..., Any],
+        self, app: "App", start: Callable[P, Out], get: Callable[..., Any]
     ) -> None:
-        def declared(function: Callable[..., Any], how: str) -> tuple[Tool, _Function]:
-            tool: Tool | None = getattr(function, "__holon__", None)
-            made = tool and tool.fn_metadata
-            if (
-                tool is None
-                or tools.get(tool.name) is not tool
-                or not isinstance(made, _Function)
-            ):
-                raise TypeError(f"app.task: {function!r} is not declared with {how}.")
-            return tool, made
-
-        tool, starts = declared(start, "app.fn")
-        reads, found = declared(get, "app.fn.read")
-        name = tool.name
+        tool, reads = (
+            cast(Any, getattr(each, "__holon__", None)) for each in (start, get)
+        )
+        if not (tool in app._tools.values() and reads in app._tools.values()):
+            raise TypeError("app.task takes functions that this app has as app.fn.")
+        starts, found = tool.fn_metadata, reads.fn_metadata
         takes = typing.get_type_hints(get, include_extras=True)
         shape = takes.pop("return")
-        if type(None) in get_args(shape):
-            shape = typing.Union[  # noqa: UP007
-                tuple(each for each in get_args(shape) if each is not type(None))
-            ]
         if found.effect != "read" or [*takes.values()] != [TaskId]:
-            raise TypeError(f"{name}: get is an app.fn.read that takes only a TaskId.")
+            raise TypeError(f"{reads.name} is no app.fn.read that takes only a TaskId.")
         [id] = takes
-        made = typing.get_type_hints(start, include_extras=True)["return"]
-        held = typing.get_type_hints(shape, include_extras=True)
-        if made != shape or (held.get(id), held.get("state")) != (TaskId, TaskState):
+        job = typing.get_type_hints(start, include_extras=True)["return"]
+        held = typing.get_type_hints(job, include_extras=True)
+        if shape not in (job, job | None) or (
+            (held.get(id), held.get("state")) != (TaskId, TaskState)
+        ):
             raise TypeError(
-                f"{name} and {reads.name} return the same type, with {id}: TaskId and state: TaskState."
+                f"{tool.name} and {reads.name} return the same type, with {id}: TaskId and state: TaskState."
             )
         functools.update_wrapper(self, start)
-        self._offer, self._start = offer, start
-        self._effect = starts.effect
+        self._offer, self._start, self._effect = app._offer, start, starts.effect
         self._job: _Job = found.job or _Job(reads, id)
-        self._job.starts[name] = starts
-        starts.job = found.job = self._job
-        found.returns, found.output_schema, found.wrap_output = _output_adapter(
-            reads.name, shape
-        )
-        described = found.output_schema or {}
-        if not {id, "state"} <= {*resolved(described, described)["properties"]}:
-            raise TypeError(f"{name}: {id} and state keep their names in JSON.")
+        app._starts[tool.name] = starts.job = found.job = self._job
+        found.returns, found.wrap_output = starts.returns, starts.wrap_output
+        found.output_schema = starts.output_schema
         inspect.unwrap(get)._reads_jobs = True
 
     def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> Out:
@@ -1115,15 +1051,15 @@ class TaskFn(Generic[P, Out, Job]):
         run: Callable[..., Awaitable[Any]],
         *takes: inspect.Parameter,
     ) -> Tool:
-        """Offer ``run`` under the name and docstring of ``function``. It takes the id of a job, and ``takes``."""
         by_name = inspect.Parameter.KEYWORD_ONLY
         params = [
             inspect.Parameter(self._job.id, by_name, annotation=TaskId),
-            *(each.replace(kind=by_name) for each in takes),
+            *(each.replace(kind=by_name, default=each.empty) for each in takes),
         ]
 
-        async def called(**given: Any) -> Any:
-            return await run(given.pop(self._job.id), **given)
+        async def called(*found: Any, **given: Any) -> Any:
+            id = given.pop(self._job.id, None)
+            return await run(*(found or await self._job.look(id)), **given)
 
         functools.update_wrapper(called, function)
         called.__annotations__ = {each.name: each.annotation for each in params}
@@ -1131,22 +1067,6 @@ class TaskFn(Generic[P, Out, Job]):
         called.__signature__ = inspect.Signature(params, return_annotation=returns)  # type: ignore[attr-defined]
         tool: Tool = self._offer(effect, called, None).__holon__
         return tool
-
-    def _takes(
-        self, function: Callable[..., Any], only: str, count: int = 0
-    ) -> list[inspect.Parameter]:
-        """What ``function`` takes beside the job."""
-        params = [*inspect.signature(function, eval_str=True).parameters.values()][1:]
-        if len(params) != count:
-            raise TypeError(f"{function.__name__} takes {only}.")
-        return params
-
-    def _changes(self, function: Callable[..., Any]) -> None:
-        hints = typing.get_type_hints(function)
-        if hints.get("return", type(None)) is not type(None):
-            raise TypeError(
-                f"{function.__name__} returns None: callers look at the job with {self._job.get.name}."
-            )
 
     @property
     def _taken(self) -> str:
@@ -1162,24 +1082,12 @@ class TaskFn(Generic[P, Out, Job]):
         answer, and the agent can't. A task may have several, for questions of several kinds.
         """
         name, job = function.__name__, self._job
-        [takes] = self._takes(function, "the job and one answer, as ship: bool", 1)
-        self._changes(function)
-        if takes.name in (job.id, "question_id", "question") or (
-            takes.default is not takes.empty
-        ):
-            raise TypeError(
-                f"{name}: {takes.name} needs another name, or no default, which nobody answered."
-            )
-        try:
-            answer = _Answer(takes.name, takes.annotation)
-        except TypeError as error:
-            raise TypeError(f"{name}: {error}") from error
+        [_, takes] = inspect.signature(function, eval_str=True).parameters.values()
+        answer = _Answer(takes.name, takes.annotation)
 
-        async def run(
-            id: TaskId, /, question_id: str, question: str, **given: Any
-        ) -> str:
-            asked = await job.asked(name, id, question_id, question)
-            await _run(_Running(name, self._effect), function, asked, **given)
+        async def run(held: Any, state: TaskState, /, **given: Any) -> str:
+            job.check(name, state, given.pop("question_id"), given.pop("question"))
+            await _run(_Running(name, self._effect), function, held, **given)
             return self._taken
 
         about = {
@@ -1190,8 +1098,8 @@ class TaskFn(Generic[P, Out, Job]):
             takes.replace(name=each, annotation=Annotated[str, Field(description=told)])
             for each, told in about.items()
         ]
-        tool = self._add(function, self._effect, str, run, *asks, takes)
-        [*_, answer.name] = tool.parameters["properties"]
+        answer.tool = self._add(function, self._effect, str, run, *asks, takes)
+        [*_, answer.name] = answer.tool.parameters["properties"]
         job.updates[name] = answer
         return function
 
@@ -1200,17 +1108,12 @@ class TaskFn(Generic[P, Out, Job]):
     ) -> Callable[[Job], _Nothing]:
         """Declare the function that stops the work of a job. It runs only for a job that has not ended."""
         name, job = function.__name__, self._job
-        self._takes(function, "only the job")
-        self._changes(function)
         if job.cancel is not None:
             raise TypeError(f"{name}: the task has a cancel, {job.cancel.name}.")
 
-        async def run(id: TaskId) -> str:
-            held, state = await job.look(id)
+        async def run(held: Any, state: TaskState) -> str:
             if not isinstance(state, Working | InputRequired):
-                raise _MovedOn("It has already ended.")
-            if (declined := _declined.get()) and state != declined:
-                raise _MovedOn("It waits for no answer.")
+                raise ToolError("It has already ended.")
             await _run(_Running(name, self._effect), function, held)
             return self._taken
 
@@ -1220,25 +1123,16 @@ class TaskFn(Generic[P, Out, Job]):
     def result(self, function: Callable[[Job], Made], /) -> Callable[[Job], Made]:
         """Declare the function that returns what a completed job made, where that is not the job itself."""
         name, job = function.__name__, self._job
-        self._takes(function, "only the job")
         returns = typing.get_type_hints(function, include_extras=True)["return"]
         if job.result is not None:
             raise TypeError(f"{name}: the task has a result, {job.result.name}.")
 
-        async def run(id: TaskId) -> Any:
-            held, state = await job.look(id)
-            match state:
-                case Completed():
-                    return await _run(_Running(name, "read"), function, held)
-                case Working(message=said):
-                    raise ToolError(
-                        f"It is still running{f': {said}' if said else '.'}"
-                    )
-                case Failed(message=said):
-                    raise ToolError(said)
-                case Cancelled():
-                    raise ToolError("It was cancelled.")
-            raise ToolError(job.waits(state) or "")
+        async def run(held: Any, state: TaskState) -> Any:
+            if isinstance(state, Completed):
+                return await _run(_Running(name, "read"), function, held)
+            said = getattr(state, "message", None)
+            ended = f"It is {state.status}{f': {said}' if said else '.'}"
+            raise ToolError(job.waits(state) or ended)
 
         job.result = self._add(function, "read", returns, run)
         return function
@@ -1257,11 +1151,10 @@ class _Tasks(Extension):
     """Offers ``app.task`` functions as MCP's tasks, https://tasks.extensions.modelcontextprotocol.io."""
 
     identifier = TASKS.identifier
-    call: Callable[[str, dict[str, Any]], Awaitable[Any]]
 
-    def __init__(self, jobs: Sequence[_Job]) -> None:
-        self._starts = {name: job for job in jobs for name in job.starts}
-        self._updates = {name: job for job in jobs for name in job.updates}
+    def __init__(self, starts: Mapping[str, _Job]) -> None:
+        self._starts = starts
+        self._updates = {name: job for job in starts.values() for name in job.updates}
 
     def methods(self) -> Sequence[MethodBinding]:
         methods = ("tasks/get", "tasks/cancel")
@@ -1274,19 +1167,11 @@ class _Tasks(Extension):
         tasks = ClientCapabilities(extensions={self.identifier: {}})
         return ctx.session.check_client_capability(tasks)
 
-    def _shows(self, ctx: ServerRequestContext[Any, Any], mode: str) -> bool:
-        """Whether the client can show its person a form, or open a url for them."""
-        declared = ctx.session.client_capabilities
-        modes = declared and declared.elicitation
-        if not modes:
-            return False
-        return bool(modes.url if mode == "url" else modes.form or not modes.url)
-
     async def fit(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
     ) -> HandlerResult:
         """Has the person answer in place of the agent, and lists each function as this client gets it."""
-        asks = self._shows(ctx, "form") and (
+        asks = _shows(ctx.session, "form") and (
             ctx.protocol_version in MODERN_PROTOCOL_VERSIONS
             or ctx.session.can_send_request
         )
@@ -1333,7 +1218,7 @@ class _Tasks(Extension):
                 given = (params.get("inputResponses") or {}).get(asked)
                 if given is None:
                     try:
-                        await job.asked(name, id, asked, question)
+                        job.check(name, (await job.look(id))[1], asked, question)
                     except ToolError as error:
                         return tool_error(str(error))
                     except Exception as error:
@@ -1365,74 +1250,67 @@ class _Tasks(Extension):
             or not self._has(ctx)
         ):
             return result
-        id = (result.structured_content or {})[job.id]
+        id = TaskId((result.structured_content or {})[job.id])
         try:
             await job.look(id)
         except Exception as error:
             raise _crashed(params.name) from error
-        # _answer reads the function and the time in it, and Holon checks access rules by the prefix.
-        began = time.time_ns() // 1_000_000
-        task_id = f"{params.name}:{began}:{id}"
-        return _task(task_id, began, status="working", resultType="task")
+        return _task(params.name, id, status="working", resultType="task")
 
     async def _answer(
         self, ctx: ServerRequestContext[Any, Any], params: TaskParams
     ) -> HandlerResult:
         require_client_extension(ctx, self.identifier)
-        told = re.fullmatch(r"([^:]+):(\d{1,14}):(.+)", params.task_id, re.DOTALL)
-        if told is None or (job := self._starts.get(told[1])) is None:
-            raise MCPError(INVALID_PARAMS, "Task not found")
-        began, id = int(told[2]), told[3]
-        if not (0 < began <= (time.time_ns() // 1_000_000) + 60_000):
+        start, _, id = params.task_id.partition(":")
+        if (job := self._starts.get(start)) is None:
             raise MCPError(INVALID_PARAMS, "Task not found")
         try:
-            held, state = await job.look(id)
+            held, state = found = await job.look(id)
             if ctx.method == "tasks/get":
-                now = await self._state(ctx, told[1], id, held, state)
-                return _task(told[0], began, **now)
-            if not isinstance(params, UpdateParams):
-                if job.cancel is not None:
-                    await self.call(job.cancel.name, {job.id: id})
-            elif isinstance(state, InputRequired) and isinstance(
-                given := params.input_responses.get(state._key()), ElicitResult
-            ):
-                await self._update(job, id, state, given)
+                return _task(start, TaskId(id), **await self._state(ctx, job, *found))
+            stops = isinstance(state, Working | InputRequired)
+            if isinstance(params, UpdateParams):
+                stops = isinstance(state, InputRequired) and await self._update(
+                    job, id, held, state, params.input_responses.get(state._key())
+                )
+            if stops and job.cancel is not None:
+                await job.cancel.fn(*found)
             return {}
+        except _NoTask as error:
+            raise MCPError(INVALID_PARAMS, "Task not found") from error
         except ToolError as error:
-            match error.__cause__ or error:
-                case _MovedOn():
-                    return {}
-                case _NoTask():
-                    raise MCPError(INVALID_PARAMS, "Task not found") from error
             raise MCPError(INVALID_PARAMS, str(error)) from error
         except MCPError:
             raise
         except Exception as error:
-            raise _crashed(f"{told[1]}'s task") from error
+            raise _crashed(f"{start}'s task") from error
 
     async def _update(
-        self, job: _Job, id: str, state: InputRequired, given: ElicitResult
-    ) -> None:
+        self, job: _Job, id: str, held: Any, state: InputRequired, given: Any
+    ) -> bool:
+        """Saves an answer, and says whether it is a no to a page, which stops the work."""
+        if not isinstance(given, ElicitResult):
+            return False
         if state.url:
-            if given.action == "decline" and job.cancel is not None:
-                _declined.set(state)
-                await self.call(job.cancel.name, {job.id: id})
-            return
+            return given.action == "decline"
         update = job.update_for(state)
-        if (answer := job.updates[update].read(given)) is not None:
+        if (answer := update.read(given)) is not None:
             asked = {job.id: id, "question_id": state.id, "question": state.question}
-            await self.call(update, {**asked, **answer})
+            tool = update.tool
+            try:
+                takes = tool.fn_metadata.validate_arguments({**asked, **answer})
+            except ValidationError as error:
+                raise ToolError(_validation_message(error)) from error
+            await tool.fn(held, state, **takes)
+        return False
 
     async def _state(
         self,
         ctx: ServerRequestContext[Any, Any],
-        start: str,
-        id: str,
+        job: _Job,
         held: Any,
         state: TaskState,
     ) -> dict[str, Any]:
-        """How a task is, as ``tasks/get`` answers with it."""
-        job = self._starts[start]
         match state:
             case Working(message=said):
                 return {
@@ -1440,13 +1318,13 @@ class _Tasks(Extension):
                     **({"statusMessage": said} if said else {}),
                 }
             case InputRequired(question=question, url=url):
-                if not self._shows(ctx, "url" if url else "form"):
+                if not _shows(ctx.session, "url" if url else "form"):
                     return {"status": "working", "statusMessage": job.waits(state)}
                 asks: ElicitRequestURLParams | ElicitRequestFormParams
                 if url:
                     asks = ElicitRequestURLParams(message=question, url=url)
                 else:
-                    asks = job.updates[job.update_for(state)].asks(question)
+                    asks = job.update_for(state).asks(question)
                 return {
                     "status": "input_required",
                     "inputRequests": {state._key(): ElicitRequest(params=asks)},
@@ -1456,12 +1334,13 @@ class _Tasks(Extension):
                 return {"status": "cancelled"}
             case Failed(message=said):
                 result = tool_error(said)
-            case Completed() if job.result is None:
-                with _Running(job.get.name, "read"):
-                    result = await job.starts[start].answer(held)
             case Completed():
+                gives = job.result or job.get
                 try:
-                    result = await self.call(job.result.name, {job.id: id})
+                    if job.result is not None:
+                        held = await job.result.fn(held, state)
+                    with _Running(gives.name, "read"):
+                        result = await cast(_Function, gives.fn_metadata).answer(held)
                 except ToolError as error:
                     result = tool_error(str(error))
         whole = result.model_dump(by_alias=True, mode="json", exclude_none=True)
@@ -1600,6 +1479,7 @@ class App:
         }
         self._lifespan = lifespan
         self._tools: dict[str, Tool] = {}
+        self._starts: dict[str, _Job] = {}
         self._events: dict[str, _EventSource] = {}
         self._changes = Changes()
         self.page = page
@@ -1629,7 +1509,7 @@ class App:
                 :data:`TaskState`. Tasks with the same ``get`` share their ``update``, ``cancel`` and
                 ``result``.
         """
-        return lambda start: TaskFn(self._offer, self._tools, start, get)
+        return lambda start: TaskFn(self, start, get)
 
     def event(self, *, now: _Now) -> Callable[[_F], _F]:
         """Declare an event source: rows that keep coming, which other apps and agents subscribe to.
@@ -1738,8 +1618,8 @@ class App:
             middleware.append(files.list_tools)
         if self._events:
             extensions.append(_Events(self._events))
-        if jobs := {id(job): job for job in map(_job_of, tools) if job is not None}:
-            extensions.append(tasks := _Tasks([*jobs.values()]))
+        if self._starts:
+            extensions.append(tasks := _Tasks(self._starts))
             middleware.append(tasks.fit)
         server = _Server(
             **self._options,
@@ -1753,6 +1633,4 @@ class App:
             ),
         )
         server.page = page
-        if jobs:
-            tasks.call = server.call_tool
         return server

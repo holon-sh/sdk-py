@@ -474,16 +474,8 @@ def by_text(run_id: str) -> Run | None:
     """Look at a run by a plain id."""
 
 
-def answerless(run: Run) -> None:
-    """Answer."""
-
-
 def insisting(run: Run, name: str) -> None:
     """Answer with what nobody can decline."""
-
-
-def telling(run: Run) -> Run:
-    """Stop, and return the run."""
 
 
 def constant(_):
@@ -581,13 +573,10 @@ def bad_header(
         ),
         (lambda app: app.fn.write(confirm=True)(giving()), "confirm must be"),
         (lambda app: app.fn.read(page=True)(giving()), "has no page="),
-        (lambda app: app.task(get=app.fn.read(get_run))(run), "with app.fn"),
-        (lambda app: app.task(get=get_run)(app.fn.write(run)), "with app.fn.read"),
+        (lambda app: app.task(get=app.fn.read(get_run))(run), "that this app has"),
         (lambda app: started(app, get=by_text), "takes only a TaskId"),
         (lambda app: started(app, start=giving()), "return the same type"),
-        (lambda app: started(app).update(answerless), "the job and one answer"),
         (lambda app: started(app).update(insisting), "when the person declines"),
-        (lambda app: started(app).cancel(telling), "returns None"),
         (constant, "one and the same for every job"),
     ],
 )

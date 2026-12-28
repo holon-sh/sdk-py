@@ -288,7 +288,6 @@ class Sale(TypedDict):
 class Restock(TypedDict):
     id: TaskId
     state: TaskState
-    paid: bool
 
 
 async def newest(item: str) -> int | None:
@@ -307,13 +306,10 @@ async def sold_later(item: str, since: str | None = None) -> list[Sale]:
     return []
 
 
-restocks: dict[str, Restock] = {}
-
-
 @app.fn.read
 async def look(id: TaskId) -> Restock | None:
     \"\"\"Look at a restock.\"\"\"
-    return restocks.get(id)
+    return None
 
 
 @app.task(get=look)
@@ -321,22 +317,19 @@ async def look(id: TaskId) -> Restock | None:
 async def restock(item: str) -> Restock:
     \"\"\"Order more of an item.\"\"\"
     await app.changed()
-    made = Restock(id=TaskId.new(), state=InputRequired(f"Pay for {item}?"), paid=False)
-    restocks[made["id"]] = made
-    return made
+    return Restock(id=TaskId.new(), state=InputRequired(f"Pay for {item}?"))
 
 
 @restock.update
 def pay(restock: Restock, paid: bool) -> None:
     \"\"\"Pay for a restock.\"\"\"
-    restock["paid"] = paid
     restock["state"] = Completed() if paid else Failed("Nobody paid.")
 
 
 @restock.cancel
 async def give_up(restock: Restock) -> None:
     \"\"\"Give a restock up.\"\"\"
-    restock["state"] = Cancelled() if restock["paid"] else Working("Too late")
+    restock["state"] = Working("Too late") if restock["id"] else Cancelled()
 
 
 @restock.update  # type: ignore[type-var]

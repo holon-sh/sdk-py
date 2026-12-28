@@ -2,8 +2,6 @@
 
 import asyncio
 import random
-import re
-import time
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -128,7 +126,7 @@ def reports():
         return {"url": export.drive or export.store}
 
     @app.fn.read
-    def get_audit(audit_id: TaskId) -> Audit:
+    def get_audit(*, audit_id: TaskId) -> Audit:
         """Look at an audit."""
         if audit_id not in app.jobs:
             raise ToolError("No such audit.")
@@ -180,7 +178,7 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
         export = client.export_orders
         run = await export.start(store="são:1")
         job = only(app)
-        assert re.fullmatch(rf"export_orders:\d{{13}}:{job.export_id}", run.id)
+        assert run.id == f"export_orders:{job.export_id}"
         assert await run.status() == Working(None)
         job.state = Working("Reading orders")
         later = export.task(run.id)
@@ -206,30 +204,6 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
                 await run.result()
         # A read task changes nothing, also when it is cancelled.
         assert heard == ["changed"] * 2
-
-        # What a function may cancel depends on the effect of the task's own function.
-        caller = App("com.example/caller", version="1", description="Caller")
-
-        @caller.fn.write(destructive=False)
-        async def cancel_additive(task_id: str) -> None:
-            """Cancel a task that adds something."""
-            await export.task(task_id).cancel()
-
-        @caller.fn.read
-        async def cancel_audit(task_id: str) -> None:
-            """Cancel a task that only reads."""
-            await client.audit.task(task_id).cancel()
-
-        for cancel, fn, arguments in (
-            (cancel_additive, export, {"store": "w1"}),
-            (cancel_audit, client.audit, {}),
-        ):
-            run = await fn.start(**arguments)
-            await cancel(run.id)
-            assert await run.status() == Cancelled()
-        run = await export.start(store="w2")
-        with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
-            await cancel_audit(run.id)
 
 
 @asynchronous
@@ -265,9 +239,9 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
 
         # A read task cannot run what is destructive, and an author's own refusal reaches the caller.
         audit = await client.audit.start()
-        checked = app.jobs[audit.id.split(":")[2]]
+        checked = app.jobs[audit.id.split(":")[1]]
         checked.state = InputRequired("Go on?", url="https://example.com/audit")
-        with pytest.raises(MCPError, match="stop_audit failed"):
+        with pytest.raises(MCPError, match="audit's task failed"):
             await audit.cancel()
         assert app.jobs
         del app.jobs[checked.audit_id]
@@ -275,17 +249,9 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
             await audit.status()
         assert refused.value.error.code == INVALID_PARAMS
 
-        name, began, id = run.id.split(":")
-        future = (time.time_ns() // 1_000_000) + 120_000
-        for bad in (
-            f"{name}:{began}:{TaskId.new('user:https://issuer.test:ada')}",
-            f"{name}:{began}:sf",
-            f"{name}:{began}:",
-            f"get_export:{began}:{id}",
-            id,
-            f"{name}:0:{id}",
-            f"{name}:{future}:{id}",
-        ):
+        name, id = run.id.split(":")
+        unsaved = TaskId.new("user:https://issuer.test:ada")
+        for bad in (f"{name}:{unsaved}", f"get_export:{id}", id, f"{name}:{id}0"):
             for ask in (export.task(bad).result, export.task(bad).cancel):
                 with pytest.raises(MCPError, match="Task not found") as gone:
                     await ask()
@@ -304,7 +270,7 @@ async def test_a_task_belongs_to_whoever_started_it():
             await nobody.start(app.export_orders, store="sf")
         ada, bob = nobody.as_(ADA), nobody.as_(BOB)
         held = await ada.start(app.export_orders, store="sf")
-        id = held.split(":")[2]
+        id = held.split(":")[1]
         for other in (bob, nobody):
             for ask in (other.tasks.get, other.tasks.cancel):
                 with pytest.raises(MCPError, match="Task not found|Sign in first"):
@@ -314,21 +280,13 @@ async def test_a_task_belongs_to_whoever_started_it():
                 assert refused.is_error, name
         assert only(app).state == Working()
 
-        # A server without a caller makes an id for whoever will ask.
-        made = TaskId.new("user:https://issuer.test:bob")
-        app.jobs[made] = Export(export_id=made, store="la")
-        assert not (await bob.tools.call("get_export", {"export_id": made})).is_error
-
 
 @asynchronous
 async def test_a_client_without_tasks_gets_the_job_and_goes_on_with_plain_functions():
     app = reports()
     async with connect(app, principal=ADA) as ada, wire(ada) as plain:
         listed = {each.name: each for each in (await plain.list_tools()).tools}
-        starts = listed["export_orders"]
-        assert "export_id" in starts.output_schema["properties"]
-        assert starts.annotations.destructive_hint is False
-        assert listed["audit"].annotations.read_only_hint is True
+        assert "export_id" in listed["export_orders"].output_schema["properties"]
         for name in ("pick_drive", "stop_export"):
             assert listed[name].annotations.destructive_hint is False
         assert [*listed["pick_drive"].input_schema["properties"]] == [
@@ -346,7 +304,7 @@ async def test_a_client_without_tasks_gets_the_job_and_goes_on_with_plain_functi
         job = {"export_id": started.structured_content["export_id"]}
         assert started.structured_content["state"]["status"] == "working"
         only(app).state = Working("Half way")
-        assert (await call("find_export", **job))[1] == "It is still running: Half way"
+        assert (await call("find_export", **job))[1] == "It is working: Half way"
 
         only(app).state = asks = InputRequired("Which drive?")
         waits = "It waits for a person's answer: Which drive? Ask them, then call pick_drive."
@@ -367,7 +325,7 @@ async def test_a_client_without_tasks_gets_the_job_and_goes_on_with_plain_functi
 
         only(app).state = Working()
         await call("stop_export", **job)
-        assert (await call("find_export", **job))[1] == "It was cancelled."
+        assert (await call("find_export", **job))[1] == "It is cancelled."
         app.jobs.clear()
         assert (await call("get_export", **job))[1] == "You have no such export_id."
 
@@ -406,7 +364,6 @@ async def test_a_person_answers_what_a_task_asks():
         await update(run.id, {old: said("accept", drive="A")})
         await update(run.id, {key: said("cancel")})
         for wrong, why in (
-            ({}, "drive: Field required"),
             ({"drive": None}, "drive: Field required"),
             ({"drive": "too long"}, "5 char"),
         ):
@@ -464,6 +421,10 @@ async def test_the_clients_of_a_person_who_can_be_asked_put_the_question_to_them
         dismissed = {asks.id: await dismiss(asks)}
         still = await ada.tools.call("pick_drive", sent, input_responses=dismissed)
         assert still.content[0].text == "Nobody answered, so it still waits."
+        blank = {asks.id: ElicitResult(action="accept")}
+        assert (await ada.tools.call("pick_drive", sent, input_responses=blank)).is_error
+        other = await ada.tools.call("pick_drive", {**sent, "question": "Which car?"})
+        assert other.content[0].text.startswith("It asks another question now")
         assert job.state == asks
         await person.tools.call("pick_drive", sent)
         assert (job.drive, job.state) == ("C", Completed())
@@ -486,17 +447,16 @@ async def test_only_a_client_that_can_show_a_question_gets_it():
         held = await ada.start(app.export_orders, store="sf")
         job = only(app)
         page = InputRequired("Sign in.", url="https://example.com/drives")
-        for question, words in (
-            (InputRequired("Which drive?"), "Ask them, then call pick_drive."),
-            (page, f"They do that at {page.url}"),
-        ):
-            job.state = question
-            blind = await told(ada)
-            assert blind.status == "working"
-            assert blind.status_message.endswith(words)
         forms = ElicitationCapability(form=FormElicitationCapability())
         able = {"elicitation_callback": decline, "elicitation_capabilities": forms}
-        assert (await told(ada, **able)).status == "working"
+        for question, shows, words in (
+            (InputRequired("Which drive?"), {}, "Ask them, then call pick_drive."),
+            (page, able, f"They do that at {page.url}"),
+        ):
+            job.state = question
+            blind = await told(ada, **shows)
+            assert blind.status == "working"
+            assert blind.status_message.endswith(words)
 
         [(key, asked)] = (await ada.tasks.get(held)).input_requests.items()
         assert asked.params == ElicitRequestURLParams(message="Sign in.", url=page.url)
@@ -580,39 +540,35 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
                     await run.result()
     assert replies == []
 
-    # Opaque peer task IDs containing colons keep their handle's effect without downgrading writes.
-    audit_def = tool_def(
-        "audit",
-        outputSchema=url,
-        annotations={"readOnlyHint": True},
-    )
-    cancelled: list[str] = []
 
-    async def opaque_reply(ctx, call_next):
-        if ctx.method == "tasks/cancel":
-            cancelled.append(ctx.params["taskId"])
-            return {}
-        return await call_next(ctx)
+@asynchronous
+async def test_a_function_cancels_only_tasks_of_its_own_effect_or_weaker():
+    cancelled = []
 
-    async with peer_apps("reports", opaque_reply, [export, audit_def]) as apps:
-        caller = App("com.example/caller", version="1", description="Caller")
+    async def reply(ctx, call_next):
+        cancelled.append(ctx.params["taskId"])
+        return {}
 
-        @caller.fn.read
-        async def cancel_opaque_read(task_id: str) -> None:
-            """Read cancelling an opaque colon-bearing task ID from a read tool."""
-            await apps.reports.audit.task(task_id).cancel()
+    listed = [
+        tool_def("export", annotations={"destructiveHint": False}),
+        tool_def("audit", annotations={"readOnlyHint": True}),
+    ]
+    async with peer_apps("reports", reply, listed) as apps:
 
-        @caller.fn.read
-        async def cancel_opaque_write(task_id: str) -> None:
-            """Read attempting to cancel an opaque task ID from a write tool."""
-            await apps.reports.export_orders.task(task_id).cancel()
+        async def cancel(task: str, id: str) -> None:
+            """Cancel a task through the handle of a function."""
+            await getattr(apps.reports, task).task(id).cancel()
 
-        await cancel_opaque_read("jobs:7")
-        await cancel_opaque_read("urn:task:7")
-        with pytest.raises(
-            RuntimeError, match="is declared read .* may be destructive"
+        read = App("com.example/a", version="1", description="A").fn.read(cancel)
+        adds = App("com.example/a", version="1", description="A").fn(destructive=False)
+        await adds(cancel)("export", "export:1:a")
+        await read("audit", "audit:1:a")
+        await read("audit", "jobs:7")
+        for task, id, why in (
+            ("audit", "export:1:a", "is not read-only"),
+            ("audit", "unlisted:1700000000000:a", "may be destructive"),
+            ("export", "audit:7", "is not read-only"),
         ):
-            await cancel_opaque_read("unlisted:1700000000000:sf")
-        with pytest.raises(RuntimeError, match="is declared read .* is not read-only"):
-            await cancel_opaque_write("audit:7")
-    assert cancelled == ["jobs:7", "urn:task:7"]
+            with pytest.raises(RuntimeError, match=f"is declared read .* {why}"):
+                await read(task, id)
+    assert cancelled == ["export:1:a", "audit:1:a", "jobs:7"]

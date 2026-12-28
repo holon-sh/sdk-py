@@ -34,7 +34,6 @@ from holon._tasks import TASKS
 from holon._watch import CHANGES
 from holon.app import (
     App,
-    Completed,
     Event,
     File,
     MaxSize,
@@ -502,7 +501,7 @@ class Two(TypedDict):
 
 class Pack(BaseModel):
     id: TaskId
-    state: TaskState = Completed()
+    state: TaskState
 
 
 @asynchronous
@@ -513,13 +512,11 @@ async def test_a_request_whose_header_names_another_function_is_refused():
     @app.fn.read
     def get_pack(id: TaskId) -> Pack:
         """Look at a pack."""
-        return Pack(id=id)
 
     @app.task(get=get_pack)
     @app.fn.write
     def pack() -> Pack:
         """Pack."""
-        return Pack(id=TaskId.new())
 
     poll = {"name": "order_placed", "arguments": {"store": "sf"}}
     able, held = {"extensions": {TASKS.identifier: {}}}, {"taskId": "pack:1:a"}

@@ -7,9 +7,11 @@ import inspect
 import json
 import secrets
 import sys
+import time
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Annotated, Generic, Literal, TypeAlias, TypeVar
 
 from mcp import types
@@ -43,15 +45,19 @@ class TaskId(str):
             owner: Whose task it is, as :attr:`RequestContext.owner` said when they called. Without
                 it, the task is the caller's.
         """
-        made = secrets.token_hex(12)
+        made = f"{time.time_ns() // 1_000_000:012x}{secrets.token_hex(12)}"
         return cls(made + cls._mark(made, owner or context().owner))
+
+    @property
+    def _made_at(self) -> datetime:
+        return datetime.fromtimestamp(int(self[:12], 16) / 1000, UTC)
 
     @staticmethod
     def _mark(made: str, owner: str) -> str:
         return hashlib.sha256(f"{made}:{owner}".encode()).hexdigest()[:16]
 
     def _is_for(self, owner: str) -> bool:
-        return self[24:] == self._mark(self[:24], owner)
+        return self[36:] == self._mark(self[:36], owner)
 
     @classmethod
     def __get_pydantic_core_schema__(

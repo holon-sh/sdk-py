@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -713,10 +714,29 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                     workers.append(w1["pid"])
                     assert await read_version(w1["port"]) == "v1:h1:inherited"
 
+                    child_pid_path = tmp_path / "child.pid"
+                    child_code = (
+                        "import os, pathlib, signal, time; "
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                        f"pathlib.Path({str(child_pid_path)!r}).write_text(str(os.getpid())); "
+                        "time.sleep(30)"
+                    )
+                    spawn_child = (
+                        "import subprocess, sys\n"
+                        f"subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+                        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                        "stderr=subprocess.DEVNULL)\n"
+                    )
                     (tmp_path / "helper.py").write_text('VALUE = "h2-updated"\n')
-                    (tmp_path / "server.py").write_text('TAG = "v2-reloaded"\n' + body)
+                    (tmp_path / "server.py").write_text(
+                        'TAG = "v2-reloaded"\n' + spawn_child + body
+                    )
                     w2 = (await reload(port=0, env={"GREETING": "warm"})).json()
                     workers.append(w2["pid"])
+                    while not (
+                        child_pid_path.exists() and child_pid_path.read_text().isdigit()
+                    ):
+                        await asyncio.sleep(0.02)
                     assert w2["pid"] != w1["pid"] and w2["port"] != w1["port"]
                     assert (
                         await read_version(w2["port"])
@@ -762,7 +782,23 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                 assert not sock.exists()
                 with pytest.raises(httpx2.ConnectError):
                     httpx2.get(f"http://127.0.0.1:{worker2_port}/")
+                child_pid = int((tmp_path / "child.pid").read_text())
+                if sys.platform != "darwin" or sys.version_info >= (3, 13):
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        try:
+                            os.kill(child_pid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.02)
+                    else:
+                        pytest.fail(
+                            f"worker child {child_pid} survived zygote shutdown"
+                        )
             finally:
+                if (child_pid_file := tmp_path / "child.pid").exists():
+                    with suppress(ValueError, ProcessLookupError, PermissionError):
+                        os.kill(int(child_pid_file.read_text()), signal.SIGKILL)
                 for pid in workers:
                     with suppress(ProcessLookupError, PermissionError):
                         os.killpg(pid, signal.SIGKILL)

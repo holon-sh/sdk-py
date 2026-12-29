@@ -51,14 +51,6 @@ def _signal_group(pid: int, sig: int) -> bool:
     return True
 
 
-def _group_alive(pid: int) -> bool:
-    try:
-        os.killpg(pid, 0)
-    except (ProcessLookupError, PermissionError):
-        return False
-    return True
-
-
 def _writable(stream: Any) -> bool:
     with suppress(AttributeError, OSError, ValueError):
         poller = select.poll()
@@ -160,16 +152,25 @@ class _Zygote:
         self._load, self._serve, self._timeout = load, serve, timeout
         self._wake_r, self._wake_w = wake_r, wake_w
         self._stopping = False
-        self._children: set[int] = set()
         self._workers: set[int] = set()
 
     def _reap(self) -> None:
-        with suppress(ChildProcessError):
-            while (pid := os.waitpid(-1, os.WNOHANG)[0]) != 0:
-                self._children.discard(pid)
-        self._workers = {
-            pid for pid in self._workers if pid in self._children or _group_alive(pid)
-        }
+        for pid in tuple(self._workers):
+            try:
+                if sys.platform != "darwin" or sys.version_info >= (3, 13):
+                    if (
+                        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                        is None
+                    ):
+                        continue
+                    _signal_group(pid, signal.SIGKILL)
+                    with suppress(ChildProcessError):
+                        os.waitpid(pid, 0)
+                elif os.waitpid(pid, os.WNOHANG)[0] == 0:
+                    continue
+            except ChildProcessError:
+                pass
+            self._workers.discard(pid)
 
     def _wait(self, fd: int | None = None, *, timeout: float | None = None) -> bool:
         fds = [self._wake_r] if fd is None else [fd, self._wake_r]
@@ -188,16 +189,12 @@ class _Zygote:
         while live := (pids & self._workers):
             if (remaining := deadline - time.monotonic()) <= 0:
                 for pid in live:
-                    killed = _signal_group(pid, signal.SIGKILL)
-                    if pid in self._children:
-                        flags = 0 if killed else os.WNOHANG
-                        with suppress(ChildProcessError):
-                            os.waitpid(pid, flags)
-                        self._children.discard(pid)
+                    flags = 0 if _signal_group(pid, signal.SIGKILL) else os.WNOHANG
+                    with suppress(ChildProcessError):
+                        os.waitpid(pid, flags)
                     self._workers.discard(pid)
                 return
-            wait = min(remaining, 0.05) if live - self._children else remaining
-            self._wait(timeout=wait)
+            self._wait(timeout=remaining)
 
     def _read_ready(self, pipe_r: int) -> dict[str, Any]:
         deadline = time.monotonic() + self._timeout
@@ -241,7 +238,6 @@ class _Zygote:
         try:
             with suppress(OSError):
                 os.setpgid(pid, pid)
-            self._children.add(pid)
             self._workers.add(pid)
             result = self._read_ready(pipe_r)
         finally:

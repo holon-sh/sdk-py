@@ -53,41 +53,31 @@ def resolved(schema: dict[str, Any], within: dict[str, Any]) -> dict[str, Any]:
 
 def rows(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """The schema of the items of each list that an object with the schema ``result`` holds, by property."""
-    members = {
-        name: resolved(member, result)
-        for name, member in resolved(result, result).get("properties", {}).items()
-    }
     return {
-        name: member.get("items", {})
-        for name, member in members.items()
-        if member.get("type") == "array"
+        name: prop.get("items", {})
+        for name, member in resolved(result, result).get("properties", {}).items()
+        if (prop := resolved(member, result)).get("type") == "array"
     }
 
 
 @cache
 def _compile_validator(serialized: str) -> Validator:
-    from jsonschema import Draft202012Validator, FormatChecker
+    from jsonschema import FormatChecker
     from jsonschema.validators import extend, validator_for
     from referencing import Registry
 
     schema: dict[str, Any] = json.loads(serialized)
     stock = validator_for(schema)
     stock.check_schema(schema)
-    inexact = Draft202012Validator.VALIDATORS["multipleOf"]
     exact: type[Validator] = extend(
         stock,
-        {
-            keyword: _multiple_of
-            for keyword, check in stock.VALIDATORS.items()
-            if check is inexact
-        },
+        dict.fromkeys(
+            stock.VALIDATORS.keys() & {"multipleOf", "divisibleBy"}, _multiple_of
+        ),
     )
     # A subschema's validator is looked up by $schema again, which would undo the extension.
-    return exact(
-        {key: value for key, value in schema.items() if key != "$schema"},
-        registry=Registry(),
-        format_checker=FormatChecker(),
-    )
+    schema.pop("$schema", None)
+    return exact(schema, registry=Registry(), format_checker=FormatChecker())
 
 
 def validate_schema(schema: Mapping[str, Any] | None, value: Any, label: str) -> None:

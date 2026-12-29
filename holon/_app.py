@@ -12,6 +12,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -38,9 +39,11 @@ from typing import (
     get_args,
     overload,
 )
+from urllib.parse import parse_qsl, urlencode
 from uuid import uuid4
 
 import anyio.to_thread
+import httpx2
 from mcp.server import (
     CallNext,
     HandlerResult,
@@ -53,6 +56,7 @@ from mcp.server.apps import Apps
 from mcp.server.context import ServerMiddleware
 from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.extension import Extension, MethodBinding
+from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Elicit, Resolve, require_client_extension
 from mcp.server.mcpserver.exceptions import (
@@ -98,11 +102,21 @@ from mcp.types import (
     InputResponse,
     ListToolsResult,
     PaginatedRequestParams,
+    ReadResourceRequestParams,
+    ReadResourceResult,
     TextContent,
+    TextResourceContents,
     ToolAnnotations,
 )
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
+from pydantic import (
+    AnyUrl,
+    BaseModel,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+)
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
@@ -143,6 +157,7 @@ from holon._tasks import (
 )
 
 _PAGE_URI = "ui://page"
+_PAGE_QUERY_PREFIX = f"{_PAGE_URI}?"
 _CONFIRMED = "sh.holon/confirmed"
 _MODERN = frozenset(MODERN_PROTOCOL_VERSIONS)
 _BEGINNING = "start"
@@ -1344,8 +1359,96 @@ class _Tasks(Extension, MethodMiddleware):
         return {"status": "completed", "result": result}
 
 
+def _dev_page_socket() -> str | None:
+    if not os.environ.get("HOLON_PAGE_DEV_URL", "").strip():
+        return None
+    return os.environ.get("HOLON_PAGE_SOCKET", "").strip() or None
+
+
+def _dev_page_view_target(uri: str) -> str | None:
+    if not uri.startswith(_PAGE_QUERY_PREFIX):
+        return None
+    raw_query = uri.removeprefix(_PAGE_QUERY_PREFIX)
+    encoded = urlencode(parse_qsl(raw_query, keep_blank_values=True))
+    return f"/view?{encoded}"
+
+
+async def _read_dev_page_view(socket_path: str, target: str) -> str:
+    transport = httpx2.AsyncHTTPTransport(uds=socket_path)
+    try:
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://page",
+            timeout=None,
+            trust_env=False,
+        ) as client:
+            response = await client.get(target)
+    except (httpx2.HTTPError, OSError) as error:
+        _logger.warning("Development page view request failed: %s", error)
+        raise MCPError(
+            INTERNAL_ERROR, "The development page server is unavailable."
+        ) from None
+    if not response.is_success:
+        _logger.warning(
+            "Development page view request returned HTTP %d",
+            response.status_code,
+        )
+        raise MCPError(
+            INTERNAL_ERROR,
+            f"The development page server returned HTTP {response.status_code}.",
+        )
+    try:
+        return response.content.decode("utf-8")
+    except UnicodeDecodeError:
+        _logger.warning("Development page view response was not valid UTF-8")
+        raise MCPError(
+            INTERNAL_ERROR,
+            "The development page server returned invalid UTF-8.",
+        ) from None
+
+
 class _Server(MCPServer[Any]):
     page: Path | None = None
+
+    def _dev_page_target(self, uri: str) -> tuple[str, str] | None:
+        if self.page is None:
+            return None
+        if (target := _dev_page_view_target(uri)) is None:
+            return None
+        if (socket_path := _dev_page_socket()) is None:
+            return None
+        return socket_path, target
+
+    async def _handle_read_resource(
+        self,
+        ctx: ServerRequestContext[Any],
+        params: ReadResourceRequestParams,
+    ) -> ReadResourceResult | InputRequiredResult:
+        if (dev := self._dev_page_target(params.uri)) is not None:
+            text = await _read_dev_page_view(*dev)
+            return ReadResourceResult(
+                contents=[
+                    TextResourceContents(
+                        uri=params.uri,
+                        mime_type="application/json",
+                        text=text,
+                    )
+                ],
+                ttl_ms=0,
+                cache_scope="private",
+                result_type="complete",
+            )
+        return await super()._handle_read_resource(ctx, params)
+
+    async def read_resource(
+        self,
+        uri: AnyUrl | str,
+        context: McpContext[Any, Any] | None = None,
+    ) -> Iterable[ReadResourceContents] | InputRequiredResult:
+        if (dev := self._dev_page_target(str(uri))) is not None:
+            text = await _read_dev_page_view(*dev)
+            return [ReadResourceContents(content=text, mime_type="application/json")]
+        return await super().read_resource(uri, context)
 
     def _fitting(self, options: dict[str, Any]) -> dict[str, Any]:
         inline = self.extensions.get(EXTENSION, {}).get("maxInlineBytes", 0)

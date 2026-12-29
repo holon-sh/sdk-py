@@ -4,6 +4,7 @@ import functools
 import importlib
 import json
 import re
+import socket
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from typing import Annotated, Any, Literal
 import httpx2
 import pytest
 from generated import index
-from helpers import asynchronous, served
+from helpers import asynchronous, mcp_request, served, txn_token
 from jsonschema import validate
 from mcp import Client
 from mcp.server.apps import APP_MIME_TYPE
@@ -27,6 +28,7 @@ from mcp.server.mcpserver import Resolve
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     INTERNAL_ERROR,
+    INVALID_PARAMS,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     ElicitationCapability,
     ElicitResult,
@@ -1198,6 +1200,319 @@ async def test_the_page_is_served_once_it_is_built(tmp_path):
         [page] = (await client.read_resource("ui://page")).contents
         assert page.text == "<h1>MCP</h1>"
         assert (await http.get("/")).text == "<h1>Web</h1>"
+
+
+@contextlib.asynccontextmanager
+async def _dev_page_server(responder):
+    with tempfile.TemporaryDirectory(prefix="hpg-", dir="/tmp") as directory:
+        socket_path = str(Path(directory) / "page.sock")
+        seen: list[tuple[str, dict[str, str]]] = []
+
+        async def handle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+            except (asyncio.IncompleteReadError, ConnectionError):
+                writer.close()
+                return
+            lines = head.decode("latin-1").split("\r\n")
+            request_line = lines[0]
+            headers = {
+                name.strip().lower(): value.strip()
+                for line in lines[1:]
+                if ":" in line
+                for name, value in [line.split(":", 1)]
+            }
+            seen.append((request_line, headers))
+            try:
+                outcome = await responder(request_line, headers, reader)
+                if outcome is None:
+                    return
+                status, body = outcome
+                payload = body.encode("utf-8") if isinstance(body, str) else body
+                writer.write(
+                    f"HTTP/1.1 {status}\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    "Connection: close\r\n\r\n".encode("ascii")
+                    + payload
+                )
+                await writer.drain()
+            finally:
+                writer.close()
+                with contextlib.suppress(ConnectionError):
+                    await writer.wait_closed()
+
+        server = await asyncio.start_unix_server(handle, path=socket_path)
+        async with server:
+            yield socket_path, seen
+
+
+@asynchronous
+async def test_dev_page_view_queries_round_trip_and_sanitize_over_unix_socket(
+    tmp_path, monkeypatch
+):
+    dist = tmp_path / "dist"
+    (dist / "mcp").mkdir(parents=True)
+    (dist / "mcp/index.html").write_text("<h1>MCP</h1>")
+    app = offering(page=dist)
+
+    async def responder(request_line, headers, _reader):
+        target = request_line.split(" ", 2)[1]
+        return "200 OK", json.dumps({"target": target, "host": headers.get("host")})
+
+    async with _dev_page_server(responder) as (socket_path, seen):
+        monkeypatch.setenv("HOLON_PAGE_DEV_URL", "http://unix")
+        monkeypatch.setenv("HOLON_PAGE_SOCKET", socket_path)
+
+        async with Client(app.server) as client:
+            [bare] = (await client.read_resource("ui://page")).contents
+            assert (bare.text, bare.mime_type) == ("<h1>MCP</h1>", APP_MIME_TYPE)
+            assert seen == []
+
+            for uri, expected_target in [
+                ("ui://page?at=", "/view?at="),
+                (
+                    "ui://page?send=%7B%22kind%22%3A%22click%22%7D",
+                    "/view?send=%7B%22kind%22%3A%22click%22%7D",
+                ),
+                (
+                    "ui://page?send=hello world&note=a#b&u=café",
+                    "/view?send=hello+world&note=a%23b&u=caf%C3%A9",
+                ),
+                (
+                    "ui://page?send=ok\r\nX-Injected: yes\r\n\r\nGET /pwn HTTP/1.1",
+                    "/view?send=ok%0D%0AX-Injected%3A+yes%0D%0A%0D%0AGET+%2Fpwn+HTTP%2F1.1",
+                ),
+            ]:
+                seen.clear()
+                result = await client.read_resource(uri)
+                assert result.ttl_ms == 0
+                assert result.cache_scope == "private"
+                assert result.result_type == "complete"
+                [content] = result.contents
+                assert (content.uri, content.mime_type) == (uri, "application/json")
+                assert json.loads(content.text) == {
+                    "target": expected_target,
+                    "host": "page",
+                }
+                assert len(seen) == 1
+                request_line, headers = seen[0]
+                assert request_line == f"GET {expected_target} HTTP/1.1"
+                assert headers["host"] == "page"
+                assert "x-injected" not in headers
+
+        direct = list(await app.server.read_resource("ui://page?at=direct"))
+        assert len(direct) == 1
+        assert direct[0].mime_type == "application/json"
+        assert json.loads(direct[0].content) == {
+            "target": "/view?at=direct",
+            "host": "page",
+        }
+
+        async with Client(app.server, mode="legacy") as legacy:
+            [content] = (await legacy.read_resource("ui://page?at=legacy")).contents
+            assert (content.uri, content.mime_type) == (
+                "ui://page?at=legacy",
+                "application/json",
+            )
+            assert json.loads(content.text)["target"] == "/view?at=legacy"
+
+
+@asynchronous
+async def test_dev_page_view_requires_auth_middleware_and_handles_large_meta(
+    tmp_path, monkeypatch
+):
+    dist = tmp_path / "dist"
+    app = offering(page=dist)
+    admitted: list[str] = []
+
+    async def require_principal(ctx, call_next):
+        if ctx.method == "resources/read":
+            principal = context().principal
+            if principal is None:
+                raise MCPError(-32001, "Authentication required.")
+            admitted.append(principal.subject)
+        return await call_next(ctx)
+
+    app.server.middleware.append(require_principal)
+
+    async def responder(request_line, _headers, _reader):
+        return "200 OK", json.dumps({"target": request_line.split(" ", 2)[1]})
+
+    async with (
+        _dev_page_server(responder) as (socket_path, seen),
+        served(_asgi(Served(app.server, app.page), platform=True)) as origin,
+        httpx2.AsyncClient() as http,
+    ):
+        monkeypatch.setenv("HOLON_PAGE_DEV_URL", "http://unix")
+        monkeypatch.setenv("HOLON_PAGE_SOCKET", socket_path)
+
+        malformed = mcp_request("resources/read", {"uri": "ui://page?at="})
+        malformed["headers"]["mcp-name"] = "ui://page?at="
+        malformed["headers"]["txn-token"] = "not-a-jwt"
+        bad = await http.post(f"{origin}/mcp", **malformed)
+        assert bad.status_code == 400
+        assert seen == []
+
+        async with Client(f"{origin}/mcp") as anon:
+            with pytest.raises(MCPError) as denied:
+                await anon.read_resource("ui://page?at=")
+            assert denied.value.error.code == -32001
+            assert denied.value.error.message == "Authentication required."
+            assert seen == []
+
+        def decode_mcp(response):
+            if response.headers.get("content-type", "").startswith("application/json"):
+                return response.json()
+            events = [
+                json.loads(line.removeprefix("data: "))
+                for line in response.text.splitlines()
+                if line.startswith("data: ") and line != "data: "
+            ]
+            return events[-1]
+
+        ada_token = txn_token(
+            sub_id={"format": "iss_sub", "iss": "https://id.example", "sub": "ada"},
+            client_id="web",
+        )
+        large = mcp_request("resources/read", {"uri": "ui://page?at=7"})
+        large["headers"]["mcp-name"] = "ui://page?at=7"
+        large["headers"]["txn-token"] = ada_token
+        large["json"]["params"]["_meta"]["pad"] = "x" * 70_000
+        allowed = await http.post(f"{origin}/mcp", **large)
+        assert allowed.status_code == 200
+        body = decode_mcp(allowed)["result"]
+        assert body["cacheScope"] == "private"
+        assert body["ttlMs"] == 0
+        assert body["resultType"] == "complete"
+        assert body["contents"] == [
+            {
+                "uri": "ui://page?at=7",
+                "mimeType": "application/json",
+                "text": json.dumps({"target": "/view?at=7"}),
+            }
+        ]
+        assert admitted == ["ada"]
+        assert len(seen) == 1
+
+        legacy_response = await http.post(
+            f"{origin}/mcp",
+            headers={
+                "accept": "application/json, text/event-stream",
+                "txn-token": ada_token,
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {"uri": "ui://page?at=8", "_meta": {"pad": "y" * 70_000}},
+            },
+        )
+        assert legacy_response.status_code == 200
+        assert decode_mcp(legacy_response)["result"]["contents"] == [
+            {
+                "uri": "ui://page?at=8",
+                "mimeType": "application/json",
+                "text": json.dumps({"target": "/view?at=8"}),
+            }
+        ]
+        assert admitted == ["ada", "ada"]
+        assert len(seen) == 2
+
+
+@asynchronous
+async def test_dev_page_view_errors_activation_and_long_poll_cancellation(
+    tmp_path, monkeypatch
+):
+    dist = tmp_path / "dist"
+    app = offering(page=dist)
+    no_page = offering()
+    started = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def responder(request_line, _headers, reader):
+        target = request_line.split(" ", 2)[1]
+        if target == "/view?at=fail":
+            return "503 Service Unavailable", "secret-stack-trace"
+        if target == "/view?at=badutf8":
+            return "200 OK", b"\xff\xfe"
+        if target == "/view?at=hold":
+            started.set()
+            data = await reader.read(1)
+            if not data:
+                disconnected.set()
+            return None
+        return "200 OK", "{}"
+
+    async with _dev_page_server(responder) as (socket_path, seen):
+        monkeypatch.delenv("HOLON_PAGE_DEV_URL", raising=False)
+        monkeypatch.setenv("HOLON_PAGE_SOCKET", socket_path)
+        async with Client(app.server) as client:
+            with pytest.raises(MCPError) as unset_url:
+                await client.read_resource("ui://page?at=")
+            assert unset_url.value.error.code == INVALID_PARAMS
+            assert seen == []
+
+        monkeypatch.setenv("HOLON_PAGE_DEV_URL", "http://unix")
+        monkeypatch.delenv("HOLON_PAGE_SOCKET", raising=False)
+        async with Client(app.server) as client:
+            with pytest.raises(MCPError) as unset_sock:
+                await client.read_resource("ui://page?at=")
+            assert unset_sock.value.error.code == INVALID_PARAMS
+
+        monkeypatch.setenv("HOLON_PAGE_SOCKET", socket_path)
+        async with Client(no_page.server) as client:
+            with pytest.raises(MCPError) as unconfigured:
+                await client.read_resource("ui://page?at=")
+            assert unconfigured.value.error.code == INVALID_PARAMS
+            assert seen == []
+
+        async with Client(app.server) as client:
+            with pytest.raises(MCPError) as bad_status:
+                await client.read_resource("ui://page?at=fail")
+            assert bad_status.value.error.code == INTERNAL_ERROR
+            assert (
+                bad_status.value.error.message
+                == "The development page server returned HTTP 503."
+            )
+            assert "secret-stack-trace" not in bad_status.value.error.message
+
+            with pytest.raises(MCPError) as bad_utf8:
+                await client.read_resource("ui://page?at=badutf8")
+            assert bad_utf8.value.error.code == INTERNAL_ERROR
+            assert (
+                bad_utf8.value.error.message
+                == "The development page server returned invalid UTF-8."
+            )
+
+            poll = asyncio.create_task(client.read_resource("ui://page?at=hold"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            poll.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await poll
+            await asyncio.wait_for(disconnected.wait(), timeout=2)
+
+    with tempfile.TemporaryDirectory(prefix="hpg-", dir="/tmp") as directory:
+        missing_socket = str(Path(directory) / "secret-missing.sock")
+        dead_socket = str(Path(directory) / "secret-dead.sock")
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(dead_socket)
+        dead.close()
+
+        monkeypatch.setenv("HOLON_PAGE_DEV_URL", "http://unix")
+        for bad_socket in (missing_socket, dead_socket):
+            monkeypatch.setenv("HOLON_PAGE_SOCKET", bad_socket)
+            async with Client(app.server) as client:
+                with pytest.raises(MCPError) as failed:
+                    await client.read_resource("ui://page?at=")
+            error = failed.value.error
+            assert error.code == INTERNAL_ERROR
+            assert error.message == "The development page server is unavailable."
+            assert bad_socket not in error.message
+            assert directory not in error.message
+            assert error.data is None
 
 
 @asynchronous

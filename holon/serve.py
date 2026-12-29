@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+    from opentelemetry.sdk.trace.export import SpanExportResult
 
 __all__ = ["App", "load", "serve"]
 
@@ -133,9 +133,6 @@ def _configure_telemetry() -> TracerProvider | None:
 
                 self._exporter = OTLPSpanExporter()
             return self._exporter.export(spans)
-
-        def force_flush(self, timeout_millis: int = 30000) -> bool:
-            return True
 
         def shutdown(self) -> None:
             if self._exporter is not None:

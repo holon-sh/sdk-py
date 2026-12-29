@@ -4,43 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
 import anyio
-from mcp import Method
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
-from mcp.server.extension import MethodBinding
 from mcp.server.subscriptions import (
     SUBSCRIPTION_ID_META_KEY,
     InMemorySubscriptionBus,
     ResourceUpdated,
     ServerEvent,
 )
-from mcp.types import RequestParams, Result
-from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from holon._context import _request
 from holon._watch import CHANGES
 
 _APART = 0.25
-
-
-def named(
-    method: str,
-    params: type[RequestParams],
-    param: str,
-    handler: Callable[[ServerRequestContext[Any, Any], Any], Awaitable[Any]],
-) -> MethodBinding:
-    """Answers ``method``, and refuses a request whose ``Mcp-Name`` header does not hold its ``param``.
-
-    Only the protocol versions that have the header reach it. Holon lets a caller in by the access rule of the
-    function that the header names.
-    """
-    declared = Method(method, params, Result, name_param=param)
-    versions = frozenset(MODERN_PROTOCOL_VERSIONS)
-    return declared.server_binding(handler, protocol_versions=versions)
 
 
 async def until_the_caller_expires(

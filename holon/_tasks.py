@@ -14,10 +14,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Generic, Literal, TypeAlias, TypeVar
 
-from mcp import types
+from mcp import Method, types
 from mcp.client.extension import advertise
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import AnyUrl, Discriminator, Field, Tag, TypeAdapter
+from pydantic import AnyUrl, Discriminator, Field, RootModel, Tag, TypeAdapter
 from pydantic_core import PydanticCustomError, core_schema
 
 from holon._context import _live, _running, context
@@ -253,9 +253,10 @@ STARTED: TypeAdapter[Started] = TypeAdapter(Annotated[Started, _RESULT_TYPE])
 DetailedTask: TypeAlias = (
     WorkingTask | InputRequiredTask | CompletedTask | FailedTask | CancelledTask
 )
-DETAILED: TypeAdapter[DetailedTask] = TypeAdapter(
-    Annotated[DetailedTask, Field(discriminator="status")]
-)
+
+
+class TaskResult(RootModel[Annotated[DetailedTask, Field(discriminator="status")]]):
+    pass
 
 
 class TaskParams(types.RequestParams):
@@ -267,9 +268,6 @@ class UpdateParams(TaskParams):
 
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#streamable-http-routing-headers
-class TaskRequest(
-    types.Request[
-        TaskParams | UpdateParams, Literal["tasks/get", "tasks/update", "tasks/cancel"]
-    ]
-):
-    name_param = "taskId"
+GET = Method("tasks/get", TaskParams, TaskResult, name_param="taskId")
+UPDATE = Method("tasks/update", UpdateParams, types.EmptyResult, name_param="taskId")
+CANCEL = Method("tasks/cancel", TaskParams, types.EmptyResult, name_param="taskId")

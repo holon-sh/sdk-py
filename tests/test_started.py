@@ -33,7 +33,7 @@ from typing_extensions import TypedDict
 
 from holon._client import Link
 from holon._serving import Changes
-from holon._tasks import DETAILED, TASKS, TaskParams, TaskRequest
+from holon._tasks import GET, TASKS, TaskParams
 from holon.app import (
     App,
     Cancelled,
@@ -438,8 +438,7 @@ async def test_only_a_client_that_can_show_a_question_gets_it():
 
     async def told(connected, **able):
         async with wire(connected, extensions=[TASKS], **able) as client:
-            get = TaskRequest(method="tasks/get", params=TaskParams(task_id=held))
-            return await client.session.send_request(get, DETAILED)
+            return (await client.request(GET, TaskParams(task_id=held))).root
 
     async with connect(app, principal=ADA) as ada:
         held = await ada.start(app.export_orders, store="sf")

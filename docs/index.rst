@@ -20,7 +20,7 @@ the `guide <https://holonlabs.ai/docs/>`_, and come here for the details.
    * - Declare a function that callers wait for
      - :deco:`app.fn.read <App.fn.read>`, :deco:`app.fn.write <App.fn.write>`
    * - Declare work that outlives a request
-     - :deco:`app.task.write <App.task.write>`
+     - :deco:`app.task <App.task>`
    * - Tell subscribers what happened
      - :deco:`app.event <App.event>`
    * - Say that something changed, to those who watch

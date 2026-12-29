@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import Any
 
 import anyio
@@ -55,32 +55,6 @@ async def until_the_caller_expires(
         return await call_next(ctx)
     meta = {SUBSCRIPTION_ID_META_KEY: ctx.request_id}
     return {"resultType": "complete", "_meta": meta}
-
-
-class Draining:
-    """Ends the holds of in-flight tasks cleanly when server shutdown begins."""
-
-    def __init__(self) -> None:
-        self._stopping = False
-        self._holds: set[asyncio.Timeout] = set()
-
-    def begin(self) -> None:
-        self._stopping = True
-        for hold in self._holds:
-            if not hold.expired():
-                hold.reschedule(0)
-
-    @asynccontextmanager
-    async def hold(self) -> AsyncIterator[asyncio.Timeout]:
-        """Cancel what runs inside once shutdown begins."""
-        # Unlike a scope of AnyIO, this also ends what AnyIO shields, such as a wait for a thread.
-        with suppress(TimeoutError):
-            async with asyncio.timeout(0 if self._stopping else None) as hold:
-                self._holds.add(hold)
-                try:
-                    yield hold
-                finally:
-                    self._holds.remove(hold)
 
 
 class Changes(InMemorySubscriptionBus):

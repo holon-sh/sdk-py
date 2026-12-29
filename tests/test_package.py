@@ -138,12 +138,12 @@ from holon.app import (
     Binding,
     Caller,
     Cancelled,
-    Completed,
     EgressDestination,
     Event,
     Failed,
     Subscription,
     Task,
+    TaskCompleted,
     ToolCall,
     WatchStream,
     Working,
@@ -182,7 +182,7 @@ async def run() -> None:
 async def follow() -> str:
     started: Task[shop.ExportOutput] = await apps.shop.export.start(store="sf")
     match await apps.shop.export.task(started.id).status():
-        case Completed(value=export):
+        case TaskCompleted(value=export):
             return export["url"]
         case Working(message=message):
             said: str | None = message
@@ -275,13 +275,19 @@ from orders import app, price_of
 from typing_extensions import TypedDict
 
 from holon.app import (
-    Accept, App, Cancelled, Completed, Failed, File, MaxSize, TaskState, Working, context
+    Accept, App, Cancelled, Completed, Failed, File, InputRequired, MaxSize, TaskId, TaskState,
+    Working, context
 )
 from holon.testing import connect
 
 
 class Sale(TypedDict):
     id: int
+
+
+class Restock(TypedDict):
+    id: TaskId
+    state: TaskState
 
 
 async def newest(item: str) -> int | None:
@@ -300,21 +306,35 @@ async def sold_later(item: str, since: str | None = None) -> list[Sale]:
     return []
 
 
-async def arrived(id: str) -> TaskState[int] | None:
-    states: dict[str, TaskState[int]] = {
-        "tea": Completed(1), "jam": Working("Late"), "oat": Failed("Lost"), "rye": Cancelled()
-    }
-    return states.get(id)
+@app.fn.read
+async def look(id: TaskId) -> Restock | None:
+    \"\"\"Look at a restock.\"\"\"
+    return None
 
 
-def give_up(id: str) -> None: ...
-
-
-@app.task(status=arrived, cancel=give_up, destructive=False)
-async def restock(item: str) -> str:
+@app.task(get=look)
+@app.fn.write(destructive=False)
+async def restock(item: str) -> Restock:
     \"\"\"Order more of an item.\"\"\"
     await app.changed()
-    return item
+    return Restock(id=TaskId.new(), state=InputRequired(f"Pay for {item}?"))
+
+
+@restock.update
+def pay(restock: Restock, paid: bool) -> None:
+    \"\"\"Pay for a restock.\"\"\"
+    restock["state"] = Completed() if paid else Failed("Nobody paid.")
+
+
+@restock.cancel
+async def give_up(restock: Restock) -> None:
+    \"\"\"Give a restock up.\"\"\"
+    restock["state"] = Working("Too late") if restock["id"] else Cancelled()
+
+
+@restock.update  # type: ignore[type-var]
+def returned(restock: Restock, paid: bool) -> Restock:
+    return restock
 
 
 @app.fn.write(destructive=False)
@@ -330,8 +350,7 @@ async def cancel_order(order_id: int) -> None:
     _owner: str = context().owner
 
 
-app.task.write(status=newest)  # type: ignore[arg-type]
-app.task.write()  # type: ignore[call-arg]
+app.task()  # type: ignore[call-overload]
 app.fn.read(now=newest)  # type: ignore[call-overload]
 
 
@@ -348,9 +367,9 @@ async def check_types() -> None:
     await cancel_order("not-an-int")  # type: ignore[arg-type]
     async with connect(app) as client:
         await client.call(price_of, item=1)  # type: ignore[call-overload]
-        ordered: int = await client.call(restock, item="tea")
+        await client.call(restock, item=1)  # type: ignore[call-overload]
         raw_id: str = await client.start(restock, item="tea")
-        print(ordered, (await client.tasks.get(raw_id)).status)
+        print((await client.tasks.get(raw_id)).status)
 """
     (tmp_path / "misuse.py").write_text(misuse)
     env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}

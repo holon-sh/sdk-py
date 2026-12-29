@@ -32,7 +32,16 @@ from typing_extensions import TypedDict
 from holon._events import LIST
 from holon._tasks import TASKS
 from holon._watch import CHANGES
-from holon.app import App, Completed, Event, File, MaxSize, ToolError, context
+from holon.app import (
+    App,
+    Event,
+    File,
+    MaxSize,
+    TaskId,
+    TaskState,
+    ToolError,
+    context,
+)
 from holon.serve import App as Serve
 from holon.serve import _asgi
 from holon.testing import connect
@@ -489,8 +498,9 @@ class Two(TypedDict):
     names: list[str]
 
 
-def packed(id: str) -> Completed[int]:
-    return Completed(1)
+class Pack(BaseModel):
+    id: TaskId
+    state: TaskState
 
 
 @asynchronous
@@ -498,10 +508,14 @@ async def test_a_request_whose_header_names_another_function_is_refused():
     # Holon checks the access rule of the function that the header names.
     app = shop()
 
-    @app.task.write(status=packed)
-    def pack() -> str:
+    @app.fn.read
+    def get_pack(id: TaskId) -> Pack:
+        """Look at a pack."""
+
+    @app.task(get=get_pack)
+    @app.fn.write
+    def pack() -> Pack:
         """Pack."""
-        return "a"
 
     poll = {"name": "order_placed", "arguments": {"store": "sf"}}
     able, held = {"extensions": {TASKS.identifier: {}}}, {"taskId": "pack:1:a"}

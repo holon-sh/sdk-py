@@ -1,6 +1,6 @@
 from importlib.metadata import version as installed
 
-from holon._app import _Fn, _Task
+from holon._app import _Fn
 from holon.app import App
 from holon.testing import waypoint
 
@@ -19,7 +19,7 @@ nitpicky = True
 nitpick_ignore_regex = [
     (
         "py:class",
-        r"AbstractAsyncContextManager|Output|Row|holon\.[\w.]+\.(_\w+|Out|Output|Output_co|R|Row_co)|holon\._client\.Binding",
+        r"AbstractAsyncContextManager|Output|Row|~Q|holon\.[\w.]+\.(_\w+|Job|Made|Out|Output|Output_co|R|Row_co)|holon\._client\.Binding",
     )
 ]
 
@@ -38,7 +38,7 @@ intersphinx_mapping = {
 }
 
 # These are written on an app, as in ``@app.fn.read``, and so the pages name them.
-App.fn, App.task = _Fn, _Task  # type: ignore[assignment]
+App.fn = _Fn  # type: ignore[assignment]
 # The pages say in words what these return, which their annotations can't.
-for unclear in (_Fn.read, _Fn.write, _Task.read, _Task.write, App.event, waypoint):
+for unclear in (_Fn.read, _Fn.write, App.event, App.task, waypoint):
     del unclear.__annotations__["return"]

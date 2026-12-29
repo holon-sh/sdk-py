@@ -42,6 +42,7 @@ from pydantic import (
     PlainSerializer,
     RootModel,
     computed_field,
+    model_serializer,
 )
 from typing_extensions import TypeAliasType, TypedDict
 
@@ -50,9 +51,11 @@ from holon._client import Link
 from holon.app import (
     App,
     Caller,
-    Completed,
+    InputRequired,
     Principal,
     RequestContext,
+    TaskId,
+    TaskState,
     ToolCallError,
     ToolError,
     ask,
@@ -187,9 +190,7 @@ async def test_a_tool_says_what_its_function_takes_returns_and_does(tmp_path):
         title="Look up",
         meta={"x-team": "sales", "ui": {"visibility": ["app"]}},
     )
-    def look_up(
-        name: Annotated[str, Field(description="Whose.")], item: Item
-    ) -> Item:
+    def look_up(name: Annotated[str, Field(description="Whose.")], item: Item) -> Item:
         """Look an item up."""
         return item
 
@@ -453,8 +454,58 @@ def größe() -> str:
     return ""
 
 
-def exported(id: str) -> Completed[int] | Completed[str]:
-    return Completed(id)
+class Run(BaseModel):
+    run_id: TaskId
+    state: TaskState
+
+
+def get_run(run_id: TaskId) -> Run | None:
+    """Look at a run."""
+
+
+def run() -> Run:
+    """Run."""
+
+
+def started(app, start=run, get=get_run):
+    return app.task(get=app.fn.read(get))(app.fn.write(start))
+
+
+def by_text(run_id: str) -> Run | None:
+    """Look at a run by a plain id."""
+
+
+def insisting(run: Run, name: str) -> None:
+    """Answer with what nobody can decline."""
+
+
+def approving(run: Run, approved: Literal[True]) -> None:
+    """Approve, whatever the person says."""
+
+
+class Aliased(Run):
+    run_id: TaskId = Field(serialization_alias="runId")
+
+
+class Undescribed(Run):
+    @model_serializer
+    def told(self) -> dict[str, str]:
+        return {"run_id": self.run_id}
+
+
+def running(job):
+    def start() -> job:
+        """Run."""
+
+    def get(run_id: TaskId) -> job | None:
+        """Look at a run."""
+
+    return start, get
+
+
+def constant(_):
+    class _Run:
+        state: TaskState = InputRequired("Ship it?")
 
 
 def spread(*it: str) -> str:
@@ -501,7 +552,10 @@ def bad_header(
     ("declare", "message"),
     [
         (lambda app: app.fn.write(app.fn.read(giving())), "already declared"),
-        (lambda app: (app.fn.read(giving()), app.fn.read(giving())), "another function"),
+        (
+            lambda app: (app.fn.read(giving()), app.fn.read(giving())),
+            "another function",
+        ),
         (lambda _: late(), "before using app.server"),
         (lambda app: app.fn.read(undocumented), "needs a docstring"),
         (lambda app: app.fn.read(untyped), "write the type of it, return"),
@@ -544,22 +598,14 @@ def bad_header(
         ),
         (lambda app: app.fn.write(confirm=True)(giving()), "confirm must be"),
         (lambda app: app.fn.read(page=True)(giving()), "has no page="),
-        (
-            lambda app: app.task.read(status=lambda id: None)(giving()),
-            "Completed",
-        ),
-        (
-            lambda app: app.task.read(status=lambda a, b: Completed(1))(giving()),
-            "one positional argument",
-        ),
-        (
-            lambda app: app.task.read(status=exported, update=lambda id: None),
-            "the task id and the answers",
-        ),
-        (
-            lambda app: app.task.read(status=exported)(giving(int)),
-            "return the id",
-        ),
+        (lambda app: app.task(get=app.fn.read(get_run))(run), "that this app has"),
+        (lambda app: started(app, get=by_text), "takes only a TaskId"),
+        (lambda app: started(app, start=giving()), "return the same type"),
+        (lambda app: started(app, *running(Aliased)), "return the same type"),
+        (lambda app: started(app, *running(Undescribed)), "return the same type"),
+        (lambda app: started(app).update(insisting), "when the person declines"),
+        (lambda app: started(app).update(approving), "when the person declines"),
+        (constant, "one and the same for every job"),
     ],
 )
 def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
@@ -567,12 +613,6 @@ def test_a_function_that_cannot_be_offered_is_refused_where_it_is_declared(
 ):
     with pytest.raises(TypeError, match=message):
         declare(offering())
-
-
-def test_callers_of_a_task_get_any_of_the_types_that_its_status_names():
-    started = offering().task.read(status=exported)(giving())
-    result = started.__holon__.output_schema["properties"]["result"]
-    assert [each["type"] for each in result["anyOf"]] == ["integer", "string"]
 
 
 def test_a_question_says_something():

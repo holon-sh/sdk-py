@@ -528,9 +528,7 @@ class _Collector(BaseHTTPRequestHandler):
         pass
 
 
-def test_python_m_holon_serve_runs_an_entry_exports_spans_and_releases_task_holds_on_sigterm(
-    tmp_path,
-):
+def test_python_m_holon_serve_runs_an_entry_and_exports_spans(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "web").mkdir()
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
@@ -538,7 +536,7 @@ def test_python_m_holon_serve_runs_an_entry_exports_spans_and_releases_task_hold
         """import asyncio
 from pathlib import Path
 
-from holon.app import App, Completed, TaskState, Working
+from holon.app import App
 
 app = App("large", version="1", description="Large")
 
@@ -548,15 +546,6 @@ async def ping() -> str:
     Path("started").touch()
     await asyncio.sleep(1.5)
     return "pong"
-
-async def slow_status(task_id: str) -> TaskState[str] | None:
-    return Working("Still going")
-
-@app.task.write(status=slow_status, destructive=False)
-async def slow_job() -> str:
-    \"\"\"Long running job.\"\"\"
-    Path("job_started").touch()
-    return "job-1"
 
 frontend = "web"
 """
@@ -600,20 +589,11 @@ frontend = "web"
         ):
             await client.list_tools()
             calling = asyncio.create_task(client.call_tool("ping", {}))
-            holding = asyncio.create_task(client.call_tool("slow_job", {}))
-            while not (
-                (tmp_path / "started").exists() and (tmp_path / "job_started").exists()
-            ):
+            while not (tmp_path / "started").exists():
                 await asyncio.sleep(0.05)
             process.send_signal(signal.SIGTERM)
             async for _ in subscription:
                 pass
-            held = await holding
-            assert held.is_error
-            assert (
-                held.content[0].text
-                == "Still running. It goes on; do not start it again."
-            )
             assert (await calling).structured_content == {"result": "pong"}
 
     try:

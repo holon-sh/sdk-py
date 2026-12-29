@@ -97,15 +97,20 @@ class WatchStream(Generic[Output]):
         return self
 
     async def __anext__(self) -> Output:
-        async for result in self._gen:
-            answer = (result.content, result.structured_content)
-            if answer != self._last:
-                self._last = answer
-                return self._decode(result)
+        try:
+            async for result in self._gen:
+                answer = (result.content, result.structured_content)
+                if answer != self._last:
+                    self._last = answer
+                    return self._decode(result)
+        except BaseException:
+            await self.aclose()
+            raise
         raise StopAsyncIteration
 
     async def aclose(self) -> None:
         """Stop watching."""
+        self._last = None
         await self._gen.aclose()
 
     async def __aenter__(self) -> Self:

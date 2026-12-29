@@ -436,7 +436,7 @@ def _main(argv: list[str]) -> None:
             raise SystemExit("Usage: python -m holon.serve --zygote <socket>")
         from holon._zygote import run
 
-        run(argv[2], load=load, serve=_serve, drain=_DRAIN)
+        run(argv[2], load=load, serve=_serve, timeout=_DRAIN + 5)
         return
     asyncio.run(serve(load(argv[1])))
 

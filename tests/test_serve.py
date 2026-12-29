@@ -628,7 +628,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
         "import os, helper\nfrom holon.app import App\nprint(TAG, flush=True)\n"
         "app = App('z', version='1', description='Z')\n@app.fn.read\n"
         "def version() -> str:\n    '''V.'''\n"
-        "    return f\"{TAG}:{helper.V}:{os.environ.get('G', '')}\"\n"
+        "    return f\"{TAG}:{helper.V}:{os.environ.get('G', '')}:{os.path.basename(os.getcwd())}\"\n"
     )
     (tmp_path / "helper.py").write_text('V = "h1"\n')
     (tmp_path / "server.py").write_text('TAG = "v1"\n' + body)
@@ -670,15 +670,25 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
 
         stack.callback(cleanup)
 
-        def fork_worker(*, ack: bool = True, split: bool = False, **extra: str):
+        def fork_worker(
+            *,
+            ack: bool = True,
+            split: bool = False,
+            cwd: str | None = None,
+            **extra: str,
+        ):
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = int(s.getsockname()[1])
             idx = len(workers)
             out_p, err_p = tmp_path / f"out-{idx}", tmp_path / f"err-{idx}"
-            raw = json.dumps(
-                {"entry": "server.py", "env": {"HOST": "127.0.0.1", "PORT": str(port), **extra}}
-            ).encode()
+            payload: dict[str, object] = {
+                "entry": "server.py",
+                "env": {"HOST": "127.0.0.1", "PORT": str(port), **extra},
+            }
+            if cwd is not None:
+                payload["cwd"] = cwd
+            raw = json.dumps(payload).encode()
             with (
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c,
                 out_p.open("wb") as out_f,
@@ -728,14 +738,18 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
                 OTEL_EXPORTER_OTLP_ENDPOINT=f"http://127.0.0.1:{collector.server_port}"
             )
             assert (
-                await call_version(p1) == "v1:h1:inherited"
+                await call_version(p1) == f"v1:h1:inherited:{tmp_path.name}"
                 and out1.read_text().strip() == "v1"
             )
 
-            (tmp_path / "helper.py").write_text('V = "h2"\n')
-            (tmp_path / "server.py").write_text('TAG = "v2"\n' + body)
-            w2, p2, out2, _ = fork_worker(split=True, G="warm")
-            assert w2 != w1 and await call_version(p2) == "v2:h2:warm"
+            gen2 = tmp_path / "gen2"
+            (gen2 / "lib").mkdir(parents=True)
+            (gen2 / "lib" / "helper.py").write_text('V = "h2"\n')
+            (gen2 / "server.py").write_text('TAG = "v2"\n' + body)
+            w2, p2, out2, _ = fork_worker(
+                split=True, cwd=str(gen2), G="warm", PYTHONPATH=str(gen2 / "lib")
+            )
+            assert w2 != w1 and await call_version(p2) == "v2:h2:warm:gen2"
             assert out2.read_text().strip() == "v2"
 
             os.killpg(w1, signal.SIGTERM)
@@ -747,7 +761,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             await wait_gone(w_bad)
             assert (
                 "SyntaxError" in err_bad.read_text()
-                and await call_version(p2) == "v2:h2:warm"
+                and await call_version(p2) == "v2:h2:warm:gen2"
             )
 
             process.send_signal(signal.SIGTERM)

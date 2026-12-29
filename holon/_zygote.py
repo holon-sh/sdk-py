@@ -30,12 +30,14 @@ _PREWARM = (
 )
 _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _MAX_BODY = 65536
+_PathStr = Annotated[str, Field(min_length=1, pattern=r"\A[^\x00]+\z")]
 _EnvKey = Annotated[str, Field(min_length=1, pattern=r"\A[^\x00=]+\z")]
 _EnvValue = Annotated[str, Field(pattern=r"\A[^\x00]*\z")]
 
 
 class _Request(BaseModel, strict=True, extra="forbid"):
-    entry: Annotated[str, Field(min_length=1, pattern=r"\A[^\x00]+\z")]
+    entry: _PathStr
+    cwd: _PathStr | None = None
     env: dict[_EnvKey, _EnvValue | None] | None = None
 
 
@@ -107,6 +109,15 @@ def _worker(
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+            if req.cwd is not None:
+                old: str | None = None
+                with suppress(OSError):
+                    old = os.getcwd()
+                os.chdir(req.cwd)
+                if sys.path[:1] == [old]:
+                    sys.path[0] = os.getcwd()
+            if pypath := (req.env or {}).get("PYTHONPATH"):
+                sys.path[0:0] = [p for p in pypath.split(os.pathsep) if p]
             importlib.invalidate_caches()
             asyncio.run(serve(load(req.entry)))
             code = 0

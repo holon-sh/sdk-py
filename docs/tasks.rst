@@ -56,8 +56,7 @@ A client that knows MCP's tasks starts ``run_workflow``, and the SDK answers its
 calls the same functions by their names.
 
 The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends
-it, so keep what must survive in a database. Two calls may change a job at once: save only where its ``state`` is still
-the one that the function got.
+it, so keep what must survive in a database.
 
 A task belongs to the caller that started it. For a job that several people share, declare ordinary functions.
 

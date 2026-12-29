@@ -18,7 +18,7 @@ from mcp import types
 from mcp.client.extension import advertise
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyUrl, Discriminator, Field, Tag, TypeAdapter
-from pydantic_core import PydanticCustomError, core_schema
+from pydantic_core import core_schema
 
 from holon._context import _live, _running, context
 
@@ -69,11 +69,9 @@ class TaskId(str):
                 try:
                     known = made._is_for(context().owner)
                 except ToolError as error:
-                    raise PydanticCustomError(
-                        "task_id", "{said}", {"said": str(error)}
-                    ) from error
+                    raise ValueError(str(error)) from error
                 if not known:
-                    raise PydanticCustomError("task_id", "You have none with this id.")
+                    raise ValueError("You have none with this id.")
             return made
 
         return core_schema.with_info_after_validator_function(

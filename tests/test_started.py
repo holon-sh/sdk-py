@@ -16,9 +16,6 @@ from helpers import (
 )
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.server.auth.middleware.auth_context import auth_context_var
-from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
-from mcp.server.auth.provider import AccessToken
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     INTERNAL_ERROR,
@@ -253,7 +250,7 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
         unsaved = TaskId.new("user:https://issuer.test:ada")
         for bad in (f"{name}:{unsaved}", f"get_export:{id}", id, f"{name}:{id}0"):
             for ask in (export.task(bad).result, export.task(bad).cancel):
-                with pytest.raises(MCPError, match="Task not found") as gone:
+                with pytest.raises(MCPError, match="Task not found|no such") as gone:
                     await ask()
                 assert gone.value.error.code == INVALID_PARAMS
 
@@ -273,7 +270,7 @@ async def test_a_task_belongs_to_whoever_started_it():
         id = held.split(":", 1)[1]
         for other in (bob, nobody):
             for ask in (other.tasks.get, other.tasks.cancel):
-                with pytest.raises(MCPError, match="Task not found|Sign in first"):
+                with pytest.raises(MCPError, match="no such export_id|Sign in first"):
                     await ask(held)
             for name in ("get_export", "stop_export", "find_export"):
                 refused = await other.tools.call(name, {"export_id": id})
@@ -409,23 +406,21 @@ async def test_the_clients_of_a_person_who_can_be_asked_put_the_question_to_them
         # Over the plain function, the person fills in what the agent can't.
         job.state = asks = InputRequired("Which drive?")
         listed = {each.name: each for each in await person.tools.list()}
-        plain = {
-            "export_id": job.export_id,
-            "question_id": asks.id,
-            "question": asks.question,
-        }
-        assert "drive" not in listed["pick_drive"].input_schema["properties"]
-        sent = {**plain, "drive": "agent"}
-        waiting = await ada.tools.call("pick_drive", sent)
-        assert [*waiting.input_requests] == [asks.id]
-        dismissed = {asks.id: await dismiss(asks)}
+        sent = {"export_id": job.export_id}
+        assert [*listed["pick_drive"].input_schema["properties"]] == [*sent]
+        agent = await ada.tools.call("pick_drive", {**sent, "drive": "agent"})
+        [key] = agent.input_requests
+        dismissed = {key: await dismiss(asks)}
         still = await ada.tools.call("pick_drive", sent, input_responses=dismissed)
         assert still.content[0].text == "Nobody answered, so it still waits."
-        blank = {asks.id: ElicitResult(action="accept")}
+        blank = {key: ElicitResult(action="accept")}
         assert (await ada.tools.call("pick_drive", sent, input_responses=blank)).is_error
-        other = await ada.tools.call("pick_drive", {**sent, "question": "Which car?"})
-        assert other.content[0].text.startswith("It asks another question now")
         assert job.state == asks
+        job.state = InputRequired("Which car?")
+        late = {key: ElicitResult(action="accept", content={"drive": "C"})}
+        other = await ada.tools.call("pick_drive", sent, input_responses=late)
+        [car] = other.input_requests.values()
+        assert car.params.message == "Which car?"
         await person.tools.call("pick_drive", sent)
         assert (job.drive, job.state) == ("C", Completed())
         assert await ada.call(app.export_orders, store="quick") == {"url": "quick"}
@@ -463,26 +458,6 @@ async def test_only_a_client_that_can_show_a_question_gets_it():
         for action, then in (("accept", page), ("decline", Cancelled())):
             await ada.tasks.update(held, {key: ElicitResult(action=action)})
             assert job.state == then
-
-
-@asynchronous
-async def test_a_person_answers_through_a_client_of_an_earlier_version():
-    app = reports()
-    made = TaskId.new("user:https://issuer.test:ada")
-    asks = InputRequired("Which drive?")
-    job = app.jobs[made] = Export(export_id=made, store="sf", state=asks)
-
-    async def answer(_, asked):
-        return ElicitResult(action="accept", content={"drive": asked.message[-6:-1]})
-
-    issuer = {"iss": "https://issuer.test"}
-    token = AccessToken(token="", client_id="", scopes=[], subject="ada", claims=issuer)
-    auth_context_var.set(AuthenticatedUser(token))
-    async with Client(app.server, mode="legacy", elicitation_callback=answer) as client:
-        asked = {"export_id": made, "question_id": asks.id, "question": asks.question}
-        answered = await client.call_tool("pick_drive", asked)
-    assert not answered.is_error
-    assert (job.drive, job.state) == ("drive", Completed())
 
 
 ID = "signed.task.id"

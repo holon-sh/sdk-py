@@ -202,10 +202,9 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
                             _close_fds(fds)
                         acked = False
                         try:
-                            if (
-                                select.select([r_fd], [], [], 5.0)[0]
-                                and os.read(r_fd, 1) == b"\x01"
-                            ):
+                            poller = select.poll()
+                            poller.register(r_fd, select.POLLIN)
+                            if poller.poll(5000) and os.read(r_fd, 1) == b"\x01":
                                 conn.settimeout(5.0)
                                 conn.sendall(f"{pid}\n".encode())
                                 acked = conn.recv(1) == b"\x01"

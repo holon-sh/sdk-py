@@ -12,7 +12,7 @@ from collections.abc import (
     Callable,
     Coroutine,
 )
-from contextlib import AbstractAsyncContextManager, suppress
+from contextlib import AbstractAsyncContextManager, aclosing, suppress
 from dataclasses import dataclass
 from typing import Annotated, Any, Generic, Self, TypeVar
 
@@ -35,7 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 from holon._errors import Waits, passing
-from holon._watch import Notices, _listen, _wait
+from holon._watch import Notices, poll_changes
 
 EVENTS = "io.modelcontextprotocol/events"
 STREAM = "events/stream"
@@ -215,32 +215,6 @@ async def drive(
                         _Problem.model_validate(params).error
                     )
 
-    async def poll_direct() -> Exception:
-        woken = asyncio.Event()
-        listening = asyncio.create_task(_listen(open_notices, woken))
-        waits = Waits()
-        try:
-            await _wait(woken, 1.0)
-            while True:
-                woken.clear()
-                try:
-                    polled = await polling(cursor)
-                except Exception as error:  # noqa: BLE001
-                    if not passing(error):
-                        return error
-                    await waits.next()
-                    continue
-                waits.count = 0
-                for seen in polled.events:
-                    event = _to_event(seen)
-                    await hand_over(event.cursor, event)
-                await hand_over(polled.cursor, None)
-                if not polled.has_more:
-                    await _wait(woken, (polled.next_poll_ms or 10_000) / 1000)
-        finally:
-            listening.cancel()
-            await asyncio.wait([listening])
-
     waits = Waits()
     while True:
         started, active = asyncio.get_running_loop().time(), False
@@ -250,7 +224,20 @@ async def drive(
                     return ended
         except Exception as error:  # noqa: BLE001
             if isinstance(error, MCPError) and error.error.code == METHOD_NOT_FOUND:
-                return await poll_direct()
+                batches = poll_changes(
+                    lambda: polling(cursor),
+                    open_notices,
+                    lambda p: 0 if p.has_more else (p.next_poll_ms or 10_000) / 1000,
+                )
+                try:
+                    async with aclosing(batches):
+                        async for polled in batches:
+                            for seen in polled.events:
+                                event = _to_event(seen)
+                                await hand_over(event.cursor, event)
+                            await hand_over(polled.cursor, None)
+                except Exception as poll_error:  # noqa: BLE001
+                    return poll_error
             if not passing(error):
                 return error
         await waits.next(since=started if active else None)

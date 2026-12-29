@@ -16,7 +16,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
@@ -92,6 +92,7 @@ from mcp.types import (
     ElicitRequestFormParams,
     ElicitRequestURLParams,
     ElicitResult,
+    EmptyResult,
     Icon,
     InputRequiredResult,
     InputResponse,
@@ -107,6 +108,7 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 from starlette.applications import Starlette
 
+from holon import _events, _tasks
 from holon._context import (
     Caller,
     Principal,
@@ -118,7 +120,6 @@ from holon._context import (
     context,
 )
 from holon._errors import tool_error
-from holon._events import EVENTS, PollParams
 from holon._files import (
     EXTENSION,
     File,
@@ -130,22 +131,20 @@ from holon._files import (
     unread,
 )
 from holon._generated import RESERVED, resolved, rows
-from holon._serving import Changes, named, until_the_caller_expires
+from holon._serving import Changes, until_the_caller_expires
 from holon._tasks import (
-    TASKS,
     Cancelled,
     Completed,
     Failed,
     InputRequired,
     TaskId,
-    TaskParams,
     TaskState,
-    UpdateParams,
     Working,
 )
 
 _PAGE_URI = "ui://page"
 _CONFIRMED = "sh.holon/confirmed"
+_MODERN = frozenset(MODERN_PROTOCOL_VERSIONS)
 _BEGINNING = "start"
 """The cursor of an event source before its first row. Every other cursor is the ``id`` of a row."""
 _logger = logging.getLogger(__name__)
@@ -807,13 +806,13 @@ class _EventSource:
                 "an event needs rows that each have an id, a string or a whole number."
             )
         defs = result_schema.get("$defs")
-        self.event: dict[str, Any] = {
-            "name": name,
-            "description": description,
-            "delivery": ["poll"],
-            "inputSchema": schema,
-            "payloadSchema": {**items, **({"$defs": defs} if defs else {})},
-        }
+        self.event = _events.ListedEvent(
+            name=name,
+            description=description,
+            delivery=["poll"],
+            input_schema=schema,
+            payload_schema={**items, **({"$defs": defs} if defs else {})},
+        )
         self.name, self.fn, self._now, self._now_names = name, function, now, now_names
         self._arg_model, self._wire, self._accepts_none = arguments, wire, accepts_none
         self._returns, self._wrap_output, self._rows_field = (
@@ -822,7 +821,7 @@ class _EventSource:
             rows_field,
         )
 
-    async def poll(self, poll: PollParams) -> dict[str, Any]:
+    async def poll(self, poll: _events.PollParams) -> _events.PolledEvents:
         try:
             validated = _validate_args(
                 self._arg_model, self._wire, dict(poll.arguments or {})
@@ -858,39 +857,43 @@ class _EventSource:
 
     def _polled(
         self, cursor: str, chosen: Sequence[dict[str, Any]] = (), *, more: bool = False
-    ) -> dict[str, Any]:
-        told = {"name": self.name, "timestamp": datetime.now(UTC).isoformat()}
-        return {
-            "events": [
-                {**told, "eventId": str(row["id"]), "data": row} for row in chosen
+    ) -> _events.PolledEvents:
+        when = datetime.now(UTC).isoformat()
+        return _events.PolledEvents(
+            events=[
+                _events._Occurrence(
+                    name=self.name, timestamp=when, event_id=str(row["id"]), data=row
+                )
+                for row in chosen
             ],
-            "cursor": cursor,
-            "truncated": False,
-            "hasMore": more,
-            "nextPollMs": 10_000,
-        }
+            cursor=cursor,
+            has_more=more,
+            next_poll_ms=10_000,
+        )
 
 
 class _Events(Extension):
     """Offers ``@app.event`` sources as MCP's events, https://modelcontextprotocol.io/seps/3415."""
 
-    identifier = EVENTS
+    identifier = _events.EVENTS
 
     def __init__(self, sources: Mapping[str, _EventSource]) -> None:
         self._sources = sources
 
     def methods(self) -> Sequence[MethodBinding]:
         return [
-            MethodBinding("events/list", PaginatedRequestParams, self._list),
-            named("events/poll", PollParams, "name", self._poll),
+            _events.LIST.server_binding(self._list),
+            _events.POLL.server_binding(self._poll, protocol_versions=_MODERN),
         ]
 
-    async def _list(self, *_: Any) -> HandlerResult:
-        return {"events": [source.event for source in self._sources.values()]}
+    async def _list(self, *_: Any) -> _events.EventsPage:
+        return _events.EventsPage(
+            events=[source.event for source in self._sources.values()]
+        )
 
     async def _poll(
-        self, ctx: ServerRequestContext[Any, Any], poll: PollParams
-    ) -> HandlerResult:
+        self, ctx: ServerRequestContext[Any, Any], poll: _events.PollParams
+    ) -> _events.PolledEvents:
         if (source := self._sources.get(poll.name)) is None:
             raise MCPError(-32023, f"There is no event {poll.name}.")
         return await source.poll(poll)
@@ -1177,17 +1180,17 @@ class _TaskDecorator(Protocol[Job]):
 class _Tasks(Extension, MethodMiddleware):
     """Offers ``app.task`` functions as MCP's tasks, https://tasks.extensions.modelcontextprotocol.io."""
 
-    identifier = TASKS.identifier
+    identifier = _tasks.TASKS.identifier
 
     def __init__(self, starts: Mapping[str, _Job]) -> None:
         self._starts = starts
         self._updates = {name: job for job in starts.values() for name in job.updates}
 
     def methods(self) -> Sequence[MethodBinding]:
-        methods = ("tasks/get", "tasks/cancel")
         return [
-            *(named(each, TaskParams, "taskId", self._answer) for each in methods),
-            named("tasks/update", UpdateParams, "taskId", self._answer),
+            _tasks.GET.server_binding(self._get, protocol_versions=_MODERN),
+            _tasks.UPDATE.server_binding(self._change, protocol_versions=_MODERN),
+            _tasks.CANCEL.server_binding(self._change, protocol_versions=_MODERN),
         ]
 
     def _has(self, ctx: ServerRequestContext[Any, Any]) -> bool:
@@ -1255,19 +1258,37 @@ class _Tasks(Extension, MethodMiddleware):
             raise _crashed(params.name) from error
         return _task(params.name, id, status="working", resultType="task")
 
-    async def _answer(
-        self, ctx: ServerRequestContext[Any, Any], params: TaskParams
-    ) -> HandlerResult:
+    @asynccontextmanager
+    async def _lookup(
+        self, ctx: ServerRequestContext[Any, Any], params: _tasks.TaskParams
+    ) -> AsyncIterator[tuple[str, TaskId, _Job, Any, TaskState]]:
         require_client_extension(ctx, self.identifier)
         start, _, id = params.task_id.partition(":")
         if (job := self._starts.get(start)) is None:
             raise MCPError(INVALID_PARAMS, "Task not found")
         try:
-            held, state = found = await job.look(id)
-            if ctx.method == "tasks/get":
-                return _task(start, TaskId(id), **await self._state(ctx, job, *found))
+            held, state = await job.look(id)
+            yield start, TaskId(id), job, held, state
+        except ToolError as error:
+            raise MCPError(INVALID_PARAMS, str(error)) from error
+        except MCPError:
+            raise
+        except Exception as error:
+            raise _crashed(f"{start}'s task") from error
+
+    async def _get(
+        self, ctx: ServerRequestContext[Any, Any], params: _tasks.TaskParams
+    ) -> _tasks.TaskResult:
+        async with self._lookup(ctx, params) as (start, id, job, held, state):
+            raw = _task(start, id, **await self._state(ctx, job, held, state))
+            return _tasks.TaskResult.model_validate(raw)
+
+    async def _change(
+        self, ctx: ServerRequestContext[Any, Any], params: _tasks.TaskParams
+    ) -> EmptyResult:
+        async with self._lookup(ctx, params) as (_, _, job, held, state):
             stops = isinstance(state, Working | InputRequired)
-            if isinstance(params, UpdateParams):
+            if isinstance(params, _tasks.UpdateParams):
                 stops = False
                 if isinstance(state, InputRequired):
                     given = params.input_responses.get(state._key())
@@ -1278,14 +1299,8 @@ class _Tasks(Extension, MethodMiddleware):
                     else:
                         await job.save(held, state, given)
             if stops and job.cancel is not None:
-                await job.cancel.fn(*found)
-            return {}
-        except ToolError as error:
-            raise MCPError(INVALID_PARAMS, str(error)) from error
-        except MCPError:
-            raise
-        except Exception as error:
-            raise _crashed(f"{start}'s task") from error
+                await job.cancel.fn(held, state)
+        return EmptyResult()
 
     async def _state(
         self,
@@ -1326,8 +1341,7 @@ class _Tasks(Extension, MethodMiddleware):
                         result = await cast(_Function, gives.fn_metadata).answer(held)
                 except ToolError as error:
                     result = tool_error(str(error))
-        whole = result.model_dump(by_alias=True, mode="json", exclude_none=True)
-        return {"status": "completed", "result": whole}
+        return {"status": "completed", "result": result}
 
 
 class _Server(MCPServer[Any]):

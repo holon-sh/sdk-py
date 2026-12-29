@@ -617,7 +617,7 @@ class _Peer:
             yield notices
 
     def _binding(self, *, through_holon: bool = False) -> Binding:
-        """How to reach the app. Holon serves its events, at an address of its own."""
+        """How to reach the app. Holon serves its events, and all of an app without an endpoint here, at its own address."""
         link = self.link
         http_client = partial(
             httpx2.AsyncClient,
@@ -630,14 +630,16 @@ class _Peer:
                 raise RuntimeError(f"Dependency {self.name} has no binding.")
             return {"http_client": http_client, **link.bindings[self.name]}
         prefix = self.name.upper().replace("-", "_") + "_MCP_"
-        if not (endpoint := os.environ.get(prefix + "URL")):
+        endpoint = os.environ.get(prefix + "URL")
+        token = os.environ.get(prefix + "TOKEN") or None
+        holon = os.environ.get("HOLON_APPS_URL")
+        if holon and (through_holon or not endpoint):
+            # The token is for the app's own endpoint.
+            endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
+        if not endpoint:
             raise RuntimeError(
                 f"Dependency {self.name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
             )
-        token = os.environ.get(prefix + "TOKEN") or None
-        if through_holon and (holon := os.environ.get("HOLON_APPS_URL")):
-            # The token is for the app's own endpoint.
-            endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
         auth = _HolonAuth(link.override, token)
         return {"endpoint": endpoint, "http_client": partial(http_client, auth=auth)}
 

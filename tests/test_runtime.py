@@ -52,7 +52,15 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
 
     id_ = {"name": "checkout", "version": "1"}
     servers = {"orders": [READ], "legacy-orders": [READ]}
-    async with served(server.streamable_http_app(stateless_http=True)) as origin:
+    app = server.streamable_http_app(stateless_http=True)
+    through_holon = []
+
+    async def holon(scope, receive, send):
+        authorization = dict(scope["headers"]).get(b"authorization")
+        through_holon.append((scope["path"], authorization))
+        await app({**scope, "path": "/mcp"}, receive, send)
+
+    async with served(app) as origin, served(holon, lifespan="off") as apps_url:
         url = f"{origin}/mcp"
         bindings = {"orders": {"endpoint": url, "http_client": http_client}}
         env, bound = index(Link(id_), servers), index(Link(id_, bindings), servers)
@@ -80,6 +88,13 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         with pytest.raises(RuntimeError):
             await bound.legacy_orders.read(id="")
         assert await env.legacy_orders.read(id="good") == {"total": 5}
+
+        monkeypatch.setenv("HOLON_APPS_URL", apps_url)
+        monkeypatch.setenv("LEGACY_ORDERS_MCP_TOKEN", "for the app's own endpoint")
+        assert await env.legacy_orders.read(id="good") == {"total": 5}
+        monkeypatch.delenv("LEGACY_ORDERS_MCP_URL")
+        assert await env.legacy_orders.read(id="good") == {"total": 5}
+        assert through_holon == [("/legacy-orders/mcp", None)]
     assert clients and all(c.is_closed for c in clients)
 
 

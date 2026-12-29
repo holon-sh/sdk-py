@@ -31,8 +31,8 @@ Who a call is for
    a call raises unless it says whom it is for, with :meth:`~Apps.act_as` or :meth:`~Apps.as_app`.
 
    Holon says where each app is in the environment, as ``<NAME>_MCP_URL``, where ``NAME`` is the app's name in capitals
-   with ``_`` for ``-``. To run an app without Holon, set it yourself, with a bearer token in ``<NAME>_MCP_TOKEN`` if the
-   app wants one.
+   with ``_`` for ``-``, or else as ``/<name>/mcp`` of ``HOLON_APPS_URL``. To run an app without Holon, set the first
+   yourself, with a bearer token in ``<NAME>_MCP_TOKEN`` if the app wants one.
 
 .. py:class:: Apps
 

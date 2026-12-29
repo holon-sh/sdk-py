@@ -695,7 +695,7 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                 while True:
                     try:
                         os.killpg(w1["pid"], 0)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
                         break
                     await asyncio.sleep(0.02)
                 assert await read_version(w2["port"]) == "v2-reloaded:h2-updated:warm"
@@ -723,10 +723,10 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                 httpx2.get(f"http://127.0.0.1:{worker2_port}/")
         finally:
             for pid in workers:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, PermissionError):
                     os.killpg(pid, signal.SIGKILL)
             if process.poll() is None:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, PermissionError):
                     os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
 

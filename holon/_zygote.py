@@ -42,7 +42,7 @@ class _Reload(BaseModel, strict=True, extra="forbid"):
 
 
 def _signal_group(pid: int, sig: int) -> None:
-    with suppress(ProcessLookupError):
+    with suppress(ProcessLookupError, PermissionError):
         os.killpg(pid, sig)
 
 
@@ -61,7 +61,7 @@ def _run_worker(
         if not notified:
             notified = True
             with suppress(OSError), os.fdopen(pipe_w, "wb") as writer:
-                writer.write(json.dumps(payload).encode())
+                writer.write(json.dumps(payload).encode() + b"\n")
 
     try:
         try:
@@ -150,8 +150,8 @@ class _Zygote:
 
     def _read_ready(self, pipe_r: int) -> dict[str, Any]:
         deadline = time.monotonic() + self._timeout
-        chunks: list[bytes] = []
-        while True:
+        buf = bytearray()
+        while b"\n" not in buf:
             if self._stopping:
                 return {"error": "zygote shutting down"}
             if (remaining := deadline - time.monotonic()) <= 0:
@@ -159,10 +159,9 @@ class _Zygote:
             if self._wait(pipe_r, timeout=remaining):
                 if not (chunk := os.read(pipe_r, 4096)):
                     break
-                chunks.append(chunk)
-        raw = b"".join(chunks)
+                buf.extend(chunk)
         with suppress(ValueError):
-            result: dict[str, Any] = json.loads(raw)
+            result: dict[str, Any] = json.loads(buf.split(b"\n", 1)[0])
             return result
         return {"error": "worker exited before ready"}
 

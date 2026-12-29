@@ -637,7 +637,11 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
     with tempfile.TemporaryDirectory(prefix="hz-") as sock_dir:
         sock = Path(sock_dir) / "z.sock"
         cmd = [sys.executable, "-m", "holon.serve", "--zygote", str(sock)]
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GREETING": "inherited"}
+        env = {
+            **{k: v for k, v in os.environ.items() if k != "HOST"},
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "GREETING": "inherited",
+        }
         process = subprocess.Popen(cmd, cwd=tmp_path, env=env, start_new_session=True)
 
         async def read_version(port: int) -> str:
@@ -677,12 +681,17 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                         "/reload", json={"entry": "server.py", **payload}
                     )
 
-                worker1 = (await reload(env={"PORT": "0"})).json()
-                assert await read_version(worker1["port"]) == "v1:h1:inherited"
+                with socket.socket() as reserved:
+                    reserved.bind(("127.0.0.1", 0))
+                    fixed = reserved.getsockname()[1]
+                worker1 = (await reload(env={"HOST": "", "PORT": str(fixed)})).json()
+                assert (worker1["host"], worker1["port"]) == ("", fixed)
+                assert await read_version(fixed) == "v1:h1:inherited"
 
                 (tmp_path / "helper.py").write_text('VALUE = "h2-updated"\n')
                 (tmp_path / "server.py").write_text('TAG = "v2-reloaded"\n' + body)
                 worker2 = (await reload(port=0, env={"GREETING": "warm"})).json()
+                assert worker2["host"] == "127.0.0.1"
                 assert worker2["pid"] != worker1["pid"]
                 assert worker2["port"] != worker1["port"]
                 assert (

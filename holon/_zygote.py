@@ -33,25 +33,26 @@ _PREWARM = (
 _MAX_BODY = 65536
 _EnvKey = Annotated[str, Field(min_length=1, pattern=r"\A[^\x00=]+\z")]
 _EnvValue = Annotated[str, Field(pattern=r"\A[^\x00]*\z")]
-_Host = Annotated[str, Field(min_length=1, pattern=r"\A[^\x00]+\z")]
 
 
 class _Reload(BaseModel, strict=True, extra="forbid"):
     entry: Annotated[str, Field(min_length=1)]
-    host: _Host | None = None
+    host: _EnvValue | None = None
     port: Annotated[int, Field(ge=0, le=65535)] | None = None
     env: dict[_EnvKey, _EnvValue | None] = Field(default_factory=dict)
 
     def resolved(self) -> tuple[str, int]:
         env = {**os.environ, **self.env}
-        host = self.host or env.get("HOST") or "127.0.0.1"
-        port = self.port
-        if port is None:
-            raw = env.get("PORT")
-            port = int("3000" if raw is None else raw)
-            if not 0 <= port <= 65535:
-                raise ValueError("port out of range")
-        return host, port
+        host = env.get("HOST") if self.host is None else self.host
+        raw_port = env.get("PORT")
+        port = (
+            int("3000" if raw_port is None else raw_port)
+            if self.port is None
+            else self.port
+        )
+        if not 0 <= port <= 65535:
+            raise ValueError("port out of range")
+        return "127.0.0.1" if host is None else host, port
 
 
 def _signal(pid: int, sig: int) -> None:
@@ -142,10 +143,9 @@ class _Zygote:
     def _wait(self, fd: int | None = None, *, timeout: float | None = None) -> bool:
         fds = [self._wake_r] if fd is None else [fd, self._wake_r]
         ready, _, _ = select.select(fds, (), (), timeout)
-        if self._wake_r in ready:
-            with suppress(BlockingIOError):
-                while os.read(self._wake_r, 4096):
-                    pass
+        with suppress(BlockingIOError):
+            while os.read(self._wake_r, 4096):
+                pass
         self._reap()
         return not self._stopping and fd in ready
 
@@ -167,7 +167,8 @@ class _Zygote:
     def stop_active(self) -> None:
         self._stop_pids({self._active_pid}, timeout=self._timeout)
 
-    def _read_line(self, sock: socket.socket, deadline: float) -> str:
+    def _read_line(self, sock: socket.socket) -> str:
+        deadline = time.monotonic() + self._timeout
         buf = bytearray()
         while b"\n" not in buf:
             if self._stopping:
@@ -207,15 +208,14 @@ class _Zygote:
             )
         child_sock.close()
         self._workers.add(pid)
-        deadline = time.monotonic() + self._timeout
         with parent_sock:
-            outcome = self._read_line(parent_sock, deadline)
+            outcome = self._read_line(parent_sock)
             if outcome == "loaded":
                 self.stop_active()
                 if not self._stopping:
                     with suppress(OSError):
                         parent_sock.sendall(b"g")
-                outcome = self._read_line(parent_sock, deadline)
+                outcome = self._read_line(parent_sock)
         if not outcome.startswith("ok:"):
             self._stop_pids({pid}, timeout=5.0)
             return 500, {

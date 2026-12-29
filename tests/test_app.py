@@ -478,6 +478,22 @@ def insisting(run: Run, name: str) -> None:
     """Answer with what nobody can decline."""
 
 
+def approving(run: Run, approved: Literal[True]) -> None:
+    """Approve, whatever the person says."""
+
+
+class Aliased(Run):
+    run_id: TaskId = Field(serialization_alias="runId")
+
+
+def aliased() -> Aliased:
+    """Run under an id that callers get by another name."""
+
+
+def get_aliased(run_id: TaskId) -> Aliased | None:
+    """Look at such a run."""
+
+
 def constant(_):
     class _Run:
         state: TaskState = InputRequired("Ship it?")
@@ -576,7 +592,9 @@ def bad_header(
         (lambda app: app.task(get=app.fn.read(get_run))(run), "that this app has"),
         (lambda app: started(app, get=by_text), "takes only a TaskId"),
         (lambda app: started(app, start=giving()), "return the same type"),
+        (lambda app: started(app, aliased, get_aliased), "return the same type"),
         (lambda app: started(app).update(insisting), "when the person declines"),
+        (lambda app: started(app).update(approving), "when the person declines"),
         (constant, "one and the same for every job"),
     ],
 )

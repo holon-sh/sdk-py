@@ -912,13 +912,12 @@ class _Answer:
     def __init__(self, name: str, hint: Any) -> None:
         self.name, takes = name, TypeAdapter[Any](hint)
         self._yes_or_no = takes.json_schema().get("type") == "boolean"
-        if not self._yes_or_no:
-            try:
-                takes.validate_python(None)
-            except ValidationError:
-                raise TypeError(
-                    f"{name} is a bool, or a type or None, which it is when the person declines."
-                ) from None
+        try:
+            takes.validate_python(False if self._yes_or_no else None)
+        except ValidationError:
+            raise TypeError(
+                f"{name} is a bool, or a type or None, which it is when the person declines."
+            ) from None
         models = [
             each
             for each in get_args(hint)
@@ -1046,8 +1045,11 @@ class TaskFn(Generic[P, Out, Job]):
         [id] = takes
         job = typing.get_type_hints(start, include_extras=True)["return"]
         held = typing.get_type_hints(job, include_extras=True)
-        if shape not in (job, job | None) or (
-            (held.get(id), held.get("state")) != (TaskId, TaskState)
+        if (
+            shape not in (job, job | None)
+            or (held.get(id), held.get("state")) != (TaskId, TaskState)
+            or id
+            not in resolved(starts.output_schema, starts.output_schema)["properties"]
         ):
             raise TypeError(
                 f"{tool.name} and {reads.name} return the same type, with {id}: TaskId and state: TaskState."

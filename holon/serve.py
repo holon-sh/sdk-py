@@ -147,12 +147,25 @@ def _configure_telemetry() -> TracerProvider | None:
     return provider
 
 
+def _wildcard_ephemeral() -> socket.socket:
+    if socket.has_dualstack_ipv6():
+        try:
+            return socket.create_server(
+                ("", 0), family=socket.AF_INET6, dualstack_ipv6=True
+            )
+        except OSError:
+            pass
+    return socket.create_server(("0.0.0.0", 0))
+
+
 async def _serve(app: App, *, on_ready: Callable[[int], None] | None = None) -> None:
     provider = _configure_telemetry()
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "3000"))
     config = uvicorn.Config(
         _asgi(app),
-        host=os.environ.get("HOST", "127.0.0.1"),
-        port=int(os.environ.get("PORT", "3000")),
+        host=host,
+        port=port,
         lifespan="on",
         h11_max_incomplete_event_size=65536,
         access_log=False,
@@ -177,7 +190,12 @@ async def _serve(app: App, *, on_ready: Callable[[int], None] | None = None) -> 
             if provider is not None:
                 provider.shutdown()
 
-    await Server(config).serve()
+    sockets = [_wildcard_ephemeral()] if host == "" and port == 0 else None
+    try:
+        await Server(config).serve(sockets=sockets)
+    finally:
+        for sock in sockets or ():
+            sock.close()
 
 
 async def serve(app: App) -> None:

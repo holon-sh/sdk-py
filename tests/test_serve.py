@@ -644,9 +644,9 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
         }
         process = subprocess.Popen(cmd, cwd=tmp_path, env=env, start_new_session=True)
 
-        async def read_version(port: int) -> str:
+        async def read_version(port: int, host: str = "127.0.0.1") -> str:
             async with Client(
-                f"http://127.0.0.1:{port}/mcp", mode=LATEST_PROTOCOL_VERSION
+                f"http://{host}:{port}/mcp", mode=LATEST_PROTOCOL_VERSION
             ) as client:
                 return (await client.call_tool("version", {})).structured_content[
                     "result"
@@ -681,12 +681,21 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                         "/reload", json={"entry": "server.py", **payload}
                     )
 
-                with socket.socket() as reserved:
-                    reserved.bind(("127.0.0.1", 0))
-                    fixed = reserved.getsockname()[1]
-                worker1 = (await reload(env={"HOST": "", "PORT": str(fixed)})).json()
-                assert (worker1["host"], worker1["port"]) == ("", fixed)
-                assert await read_version(fixed) == "v1:h1:inherited"
+                worker1 = (await reload(env={"HOST": "", "PORT": "0"})).json()
+                assert worker1["host"] == "" and worker1["port"] > 0
+                assert await read_version(worker1["port"]) == "v1:h1:inherited"
+                ipv6 = False
+                if socket.has_dualstack_ipv6():
+                    with (
+                        suppress(OSError),
+                        socket.create_server(("::1", 0), family=socket.AF_INET6),
+                    ):
+                        ipv6 = True
+                if ipv6:
+                    assert (
+                        await read_version(worker1["port"], "[::1]")
+                        == "v1:h1:inherited"
+                    )
 
                 (tmp_path / "helper.py").write_text('VALUE = "h2-updated"\n')
                 (tmp_path / "server.py").write_text('TAG = "v2-reloaded"\n' + body)

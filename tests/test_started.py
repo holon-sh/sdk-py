@@ -297,11 +297,12 @@ async def test_a_client_without_tasks_gets_the_job_and_goes_on_with_plain_functi
             result = await plain.call_tool(name, arguments)
             return result, "\n".join(each.text for each in result.content)
 
-        started, _ = await call("export_orders", store="sf")
+        started, said = await call("export_orders", store="sf")
         job = {"export_id": started.structured_content["export_id"]}
         assert started.structured_content["state"]["status"] == "working"
-        only(app).state = Working("Half way")
-        assert (await call("find_export", **job))[1] == "It is working: Half way"
+        goes_on = "It is still working, so don't start it again. Look at it later with get_export."
+        assert said.endswith(goes_on)
+        assert (await call("find_export", **job))[1] == goes_on
 
         only(app).state = asks = InputRequired("Which drive?")
         waits = "It waits for a person's answer: Which drive? Ask them, then call pick_drive."
@@ -317,12 +318,14 @@ async def test_a_client_without_tasks_gets_the_job_and_goes_on_with_plain_functi
         assert not answered.is_error and said.endswith("goes on with get_export.")
         _, said = await call("pick_drive", **asked, drive="D")
         assert said == "It waits for no answer."
+        done = "It is done. Get what it made with find_export."
+        assert (await call("get_export", **job))[1].endswith(done)
         assert (await call("find_export", **job))[0].structured_content == {"url": "C"}
         assert (await call("stop_export", **job))[1] == "It has already ended."
 
         only(app).state = Working()
         await call("stop_export", **job)
-        assert (await call("find_export", **job))[1] == "It is cancelled."
+        assert (await call("find_export", **job))[1] == "It was cancelled."
         app.jobs.clear()
         assert (await call("get_export", **job))[1] == "You have no such export_id."
 

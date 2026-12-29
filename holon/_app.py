@@ -975,8 +975,12 @@ class _Job:
         return self.updates[state.update]
 
     def waits(self, state: TaskState) -> str | None:
-        """What a client reads that can't show its person the question."""
+        """What an agent reads that has to call the next function itself."""
         match state:
+            case Working():
+                return f"It is still working, so don't start it again. Look at it later with {self.get.name}."
+            case Completed() if self.result is not None:
+                return f"It is done. Get what it made with {self.result.name}."
             case InputRequired(question=question, url=str(url)):
                 return f"It waits for a person: {question} They do that at {url}"
             case InputRequired(question=question):
@@ -1152,8 +1156,7 @@ class TaskFn(Generic[P, Out, Job]):
         async def run(held: Any, state: TaskState) -> Any:
             if isinstance(state, Completed):
                 return await _run(function, held)
-            said = getattr(state, "message", None)
-            ended = f"It is {state.status}{f': {said}' if said else '.'}"
+            ended = getattr(state, "message", "It was cancelled.")
             raise ToolError(job.waits(state) or ended)
 
         job.result = self._add(function, "read", returns, run)

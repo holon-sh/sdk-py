@@ -45,15 +45,14 @@ async def _wait(woken: asyncio.Event, longest: float) -> None:
             await woken.wait()
 
 
-async def _watching(
-    read: Callable[[], Awaitable[CallToolResult]],
+async def poll_changes(
+    read: Callable[[], Awaitable[Output]],
     open_notices: Callable[[], Notices],
-    decode: Callable[[CallToolResult], Output],
+    wait: Callable[[Output], float] | None = None,
 ) -> AsyncGenerator[Output, None]:
-    """Yield what ``read`` returns, each time it differs from the last."""
+    """Yield each answer of ``read``, asking again on change notices or after ``wait`` seconds."""
     woken = asyncio.Event()
     listening = asyncio.create_task(_listen(open_notices, woken))
-    last: object = None
     waits = Waits()
     try:
         # A change after the notices are open is not missed, so they come before the first read.
@@ -68,11 +67,9 @@ async def _watching(
                 await waits.next()
                 continue
             waits.count = 0
-            answer = (result.content, result.structured_content)
-            if answer != last:
-                last = answer
-                yield decode(result)
-            await _wait(woken, _LONGEST)
+            yield result
+            if (delay := _LONGEST if wait is None else wait(result)) > 0:
+                await _wait(woken, delay)
     finally:
         listening.cancel()
         await asyncio.wait([listening])
@@ -92,13 +89,20 @@ class WatchStream(Generic[Output]):
         open_notices: Callable[[], Notices],
         decode: Callable[[CallToolResult], Output],
     ) -> None:
-        self._gen = _watching(read, open_notices, decode)
+        self._gen = poll_changes(read, open_notices)
+        self._decode = decode
+        self._last: object = None
 
     def __aiter__(self) -> Self:
         return self
 
     async def __anext__(self) -> Output:
-        return await self._gen.__anext__()
+        async for result in self._gen:
+            answer = (result.content, result.structured_content)
+            if answer != self._last:
+                self._last = answer
+                return self._decode(result)
+        raise StopAsyncIteration
 
     async def aclose(self) -> None:
         """Stop watching."""

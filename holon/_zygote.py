@@ -188,6 +188,7 @@ def run(
                             try:
                                 with suppress(OSError):
                                     os.setpgid(pid, pid)
+                                conn.settimeout(5.0)
                                 conn.sendall(f"{pid}\n".encode())
                                 acked = conn.recv(1) == b"\x01"
                             finally:

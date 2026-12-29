@@ -45,7 +45,7 @@ import holon._context as _holon_context
 from holon._context import _Request, _request, _valid_caller
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
     from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
@@ -147,17 +147,7 @@ def _configure_telemetry() -> TracerProvider | None:
     return provider
 
 
-async def serve(app: App) -> None:
-    """Serve ``app`` on ``HOST`` and ``PORT``, or else on 127.0.0.1:3000.
-
-    The MCP endpoint is at ``/mcp`` and ``/mcp/<app>``, and the frontend's files are everywhere else. With
-    ``OTEL_EXPORTER_OTLP_ENDPOINT`` set (and ``OTEL_SDK_DISABLED`` not ``true``), the MCP SDK's spans for
-    each request and each call to a dependency are exported there, the last of them as the server stops.
-
-    On SIGTERM it takes no new calls, and gives those in flight up to 50 seconds to finish.
-
-    Without Holon in front, nobody signs in: every caller is anonymous.
-    """
+async def _serve(app: App, *, on_ready: Callable[[int], None] | None = None) -> None:
     provider = _configure_telemetry()
     config = uvicorn.Config(
         _asgi(app),
@@ -172,6 +162,11 @@ async def serve(app: App) -> None:
     )
 
     class Server(uvicorn.Server):
+        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+            await super().startup(sockets)
+            if self.started and on_ready is not None:
+                on_ready(int(self.servers[0].sockets[0].getsockname()[1]))
+
         async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
             listen = app.server.session_manager.app.get_request_handler(
                 "subscriptions/listen"
@@ -183,6 +178,20 @@ async def serve(app: App) -> None:
                 provider.shutdown()
 
     await Server(config).serve()
+
+
+async def serve(app: App) -> None:
+    """Serve ``app`` on ``HOST`` and ``PORT``, or else on 127.0.0.1:3000.
+
+    The MCP endpoint is at ``/mcp`` and ``/mcp/<app>``, and the frontend's files are everywhere else. With
+    ``OTEL_EXPORTER_OTLP_ENDPOINT`` set (and ``OTEL_SDK_DISABLED`` not ``true``), the MCP SDK's spans for
+    each request and each call to a dependency are exported there, the last of them as the server stops.
+
+    On SIGTERM it takes no new calls, and gives those in flight up to 50 seconds to finish.
+
+    Without Holon in front, nobody signs in: every caller is anonymous.
+    """
+    await _serve(app)
 
 
 def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
@@ -421,5 +430,16 @@ def _missing(root: Path | None, raw: str, accept: str) -> Response:
     )
 
 
+def _main(argv: list[str]) -> None:
+    if argv[1:2] == ["--zygote"]:
+        if len(argv) != 3:
+            raise SystemExit("Usage: python -m holon.serve --zygote <socket>")
+        from holon._zygote import run
+
+        run(argv[2], load=load, serve=_serve, drain=_DRAIN)
+        return
+    asyncio.run(serve(load(argv[1])))
+
+
 if __name__ == "__main__":
-    asyncio.run(serve(load(sys.argv[1])))
+    _main(sys.argv)

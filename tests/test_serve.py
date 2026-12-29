@@ -4,6 +4,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -194,7 +195,9 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
                 "shop": await contract(shop),
             },
         )
-        assert await apps.act_as("ada").reports.whoami() == "user:https://issuer.test:ada"
+        assert (
+            await apps.act_as("ada").reports.whoami() == "user:https://issuer.test:ada"
+        )
         assert await apps.as_app().reports.whoami() == shop_caller.identifier
         assert await apps.act_as("ada").shop.forward() == "user:https://issuer.test:ada"
 
@@ -610,3 +613,163 @@ frontend = "web"
         for span in scoped.spans
     }
     assert "tools/call ping" in exported
+
+
+def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
+    (tmp_path / "helper.py").write_text('VALUE = "h1"\n')
+    server_source = (
+        "import os\n"
+        "import helper\n"
+        "from holon.app import App\n"
+        'app = App("zygote-app", version="1", description="Zygote test")\n'
+        "@app.fn.read\n"
+        "def version() -> str:\n"
+        '    """Return the loaded version."""\n'
+        "    return f\"{TAG}:{helper.VALUE}:{os.environ.get('GREETING', 'unset')}\"\n"
+    )
+    (tmp_path / "server.py").write_text('TAG = "v1"\n' + server_source)
+    collector = HTTPServer(("127.0.0.1", 0), _Collector)
+    _Collector.exports.clear()
+    Thread(target=collector.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory(prefix="hz-") as sock_dir:
+        sock = Path(sock_dir) / "z.sock"
+        process = subprocess.Popen(
+            [sys.executable, "-m", "holon.serve", "--zygote", str(sock)],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "GREETING": "inherited",
+            },
+        )
+
+        async def exercise():
+            transport = httpx2.AsyncHTTPTransport(uds=str(sock))
+            async with httpx2.AsyncClient(
+                transport=transport, base_url="http://zygote"
+            ) as control:
+                while True:
+                    assert process.poll() is None
+                    try:
+                        health = await control.get("/health")
+                        if health.status_code == 200:
+                            break
+                    except httpx2.ConnectError:
+                        await asyncio.sleep(0.02)
+                assert health.json() == {"pid": process.pid}
+
+                first = await control.post(
+                    "/reload", json={"entry": "server.py", "port": 0}
+                )
+                assert first.status_code == 200
+                worker1 = first.json()
+                assert worker1["host"] == "127.0.0.1"
+                assert worker1["port"] > 0
+
+                async def read_version(port: int) -> str:
+                    async with Client(
+                        f"http://127.0.0.1:{port}/mcp", mode=LATEST_PROTOCOL_VERSION
+                    ) as client:
+                        result = await client.call_tool("version", {})
+                        return result.structured_content["result"]
+
+                assert await read_version(worker1["port"]) == "v1:h1:inherited"
+
+                (tmp_path / "helper.py").write_text('VALUE = "h2-updated"\n')
+                (tmp_path / "server.py").write_text(
+                    'TAG = "v2-reloaded"\n' + server_source
+                )
+                second = await control.post(
+                    "/reload",
+                    json={
+                        "entry": "server.py",
+                        "port": 0,
+                        "env": {"GREETING": "warm"},
+                    },
+                )
+                assert second.status_code == 200
+                worker2 = second.json()
+                assert worker2["pid"] != worker1["pid"]
+                assert worker2["port"] != worker1["port"]
+                assert (
+                    await read_version(worker2["port"]) == "v2-reloaded:h2-updated:warm"
+                )
+
+                (tmp_path / "server.py").write_text("def broken(\n")
+                failed = await control.post(
+                    "/reload", json={"entry": "server.py", "port": 0}
+                )
+                assert failed.status_code == 500
+                assert failed.json()["error"]
+                assert (
+                    await read_version(worker2["port"]) == "v2-reloaded:h2-updated:warm"
+                )
+
+                assert (await control.get("/missing")).status_code == 404
+                assert (await control.post("/missing")).status_code == 404
+                assert (await control.post("/reload", json={})).status_code == 400
+                assert (
+                    await control.post(
+                        "/reload", json={"entry": "server.py", "unknown": 1}
+                    )
+                ).status_code == 400
+
+                (tmp_path / "server.py").write_text(
+                    'TAG = "v3-sameport"\n' + server_source
+                )
+                same_port = await control.post(
+                    "/reload",
+                    json={
+                        "entry": "server.py",
+                        "port": worker2["port"],
+                        "env": {
+                            "GREETING": None,
+                            "OTEL_EXPORTER_OTLP_ENDPOINT": (
+                                f"http://127.0.0.1:{collector.server_port}"
+                            ),
+                        },
+                    },
+                )
+                assert same_port.status_code == 200
+                worker3 = same_port.json()
+                assert worker3["pid"] != worker2["pid"]
+                assert worker3["port"] == worker2["port"]
+                assert (
+                    await read_version(worker3["port"])
+                    == "v3-sameport:h2-updated:unset"
+                )
+
+                stopped = await control.post("/stop")
+                assert stopped.status_code == 204
+                with pytest.raises(httpx2.ConnectError):
+                    async with httpx2.AsyncClient() as http:
+                        await http.get(f"http://127.0.0.1:{worker3['port']}/")
+                assert (await control.get("/health")).status_code == 200
+
+                fourth = await control.post(
+                    "/reload", json={"entry": "server.py", "port": 0}
+                )
+                assert fourth.status_code == 200
+                worker4 = fourth.json()
+                assert (
+                    await read_version(worker4["port"])
+                    == "v3-sameport:h2-updated:inherited"
+                )
+
+        try:
+            asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(timeout=10) == 0
+            assert not sock.exists()
+        finally:
+            process.kill()
+            collector.shutdown()
+
+    exported = {
+        span.name
+        for body in _Collector.exports
+        for spans in ExportTraceServiceRequest.FromString(body).resource_spans
+        for scoped in spans.scope_spans
+        for span in scoped.spans
+    }
+    assert "tools/call version" in exported

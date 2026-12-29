@@ -7,7 +7,7 @@ from types import ModuleType
 from mcp import Client
 from mcp.types import LATEST_PROTOCOL_VERSION, PaginatedRequestParams
 
-from holon._client import App, Apps
+from holon._client import App, Apps, _decline
 from holon._events import LIST
 from holon._files import FILES
 from holon._generated import RESERVED, methods
@@ -38,11 +38,10 @@ def generate(name, tools):
 
 async def contract(app):
     """The app's tools and events as the CLI reads them from ``tools/list`` and ``events/list``."""
-    async with Client(app.server, extensions=[FILES, TASKS]) as client:
+    says = {"elicitation_callback": _decline, "extensions": [FILES, TASKS]}
+    async with Client(app.server, **says) as client:
         listed = (await client.list_tools()).tools
-    tools = []
-    for each in listed:
-        tools.append(each.model_dump(by_alias=True, exclude_none=True))
+    tools = [each.model_dump(by_alias=True, exclude_none=True) for each in listed]
     events = []
     if app._events:
         async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:

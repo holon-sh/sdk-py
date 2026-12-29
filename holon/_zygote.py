@@ -53,6 +53,12 @@ def _flush_std() -> None:
             stream.flush()
 
 
+def _pythonpath(cwd: str) -> list[str]:
+    if sys.flags.ignore_environment or not (raw := os.environ.get("PYTHONPATH")):
+        return []
+    return [os.path.abspath(p) if p else cwd for p in raw.split(os.pathsep)]
+
+
 def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
     deadline = time.monotonic() + 5.0
     conn.settimeout(5.0)
@@ -85,6 +91,8 @@ def _worker(
     req: _Request,
     fds: list[int],
     parent_fds: tuple[int, ...],
+    has_cwd: bool,
+    base_path: tuple[str, ...],
 ) -> NoReturn:
     assert sys.platform != "win32"
     code = 1
@@ -110,14 +118,13 @@ def _worker(
                 else:
                     os.environ[key] = value
             if req.cwd is not None:
-                old: str | None = None
-                with suppress(OSError):
-                    old = os.getcwd()
                 os.chdir(req.cwd)
-                if sys.path[:1] == [old]:
-                    sys.path[0] = os.getcwd()
-            if pypath := (req.env or {}).get("PYTHONPATH"):
-                sys.path[0:0] = [p for p in pypath.split(os.pathsep) if p]
+            cwd = ""
+            with suppress(OSError):
+                cwd = os.getcwd()
+            sys.path[:] = (
+                ([cwd] if has_cwd else []) + _pythonpath(cwd) + list(base_path)
+            )
             importlib.invalidate_caches()
             asyncio.run(serve(load(req.entry)))
             code = 0
@@ -143,6 +150,15 @@ def run(
         raise RuntimeError("holon.serve --zygote requires a POSIX platform.")
     for name in _PREWARM:
         importlib.import_module(name)
+    launch_cwd = ""
+    with suppress(OSError):
+        launch_cwd = os.getcwd()
+    has_cwd = bool(sys.path) and sys.path[0] in ("", launch_cwd)
+    inherited = _pythonpath(launch_cwd)
+    offset = int(has_cwd)
+    if inherited and sys.path[offset : offset + len(inherited)] == inherited:
+        offset += len(inherited)
+    base_path = tuple(sys.path[offset:])
     in_handoff = False
 
     def reap(*_: object) -> None:
@@ -183,6 +199,8 @@ def run(
                                         req,
                                         fds,
                                         (server.fileno(), conn.fileno()),
+                                        has_cwd,
+                                        base_path,
                                     )
                             finally:
                                 _close_fds(fds)

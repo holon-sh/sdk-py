@@ -630,6 +630,8 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
         "def version() -> str:\n    '''V.'''\n"
         "    return f\"{TAG}:{helper.V}:{os.environ.get('G', '')}:{os.path.basename(os.getcwd())}\"\n"
     )
+    (tmp_path / "oldlib").mkdir()
+    (tmp_path / "oldlib" / "stale.py").write_text("X = 1\n")
     (tmp_path / "helper.py").write_text('V = "h1"\n')
     (tmp_path / "server.py").write_text('TAG = "v1"\n' + body)
     _Collector.exports.clear()
@@ -659,7 +661,12 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             "import os, sys; os.close(1); os.execv(sys.argv[1], sys.argv[1:])",
             *cmd,
         ]
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "G": "inherited"}
+        env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "G": "inherited",
+            "PYTHONPATH": "oldlib",
+        }
         process = await asyncio.create_subprocess_exec(
             *launch, cwd=tmp_path, env=env, start_new_session=True
         )
@@ -672,10 +679,11 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
 
         def fork_worker(
             *,
+            entry: str = "server.py",
             ack: bool = True,
             split: bool = False,
             cwd: str | None = None,
-            **extra: str,
+            **extra: str | None,
         ):
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
@@ -683,7 +691,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             idx = len(workers)
             out_p, err_p = tmp_path / f"out-{idx}", tmp_path / f"err-{idx}"
             payload: dict[str, object] = {
-                "entry": "server.py",
+                "entry": entry,
                 "env": {"HOST": "127.0.0.1", "PORT": str(port), **extra},
             }
             if cwd is not None:
@@ -745,9 +753,20 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             gen2 = tmp_path / "gen2"
             (gen2 / "lib").mkdir(parents=True)
             (gen2 / "lib" / "helper.py").write_text('V = "h2"\n')
-            (gen2 / "server.py").write_text('TAG = "v2"\n' + body)
+            (gen2 / "localmod.py").write_text('SRC = "cwd"\n')
+            (gen2 / "lib" / "localmod.py").write_text('SRC = "pp"\n')
+            (gen2 / "server.py").write_text(
+                "import importlib.util, localmod\n"
+                "assert importlib.util.find_spec('stale') is None\n"
+                "assert localmod.SRC == 'cwd'\n"
+                'TAG = "v2"\n' + body
+            )
             w2, p2, out2, _ = fork_worker(
-                split=True, cwd=str(gen2), G="warm", PYTHONPATH=str(gen2 / "lib")
+                entry=str(gen2 / "server.py"),
+                split=True,
+                cwd=str(gen2),
+                G="warm",
+                PYTHONPATH=str(gen2 / "lib"),
             )
             assert w2 != w1 and await call_version(p2) == "v2:h2:warm:gen2"
             assert out2.read_text().strip() == "v2"

@@ -8,13 +8,11 @@ import sys
 from collections.abc import Iterator, Mapping
 from fractions import Fraction
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from jsonschema import Draft202012Validator, FormatChecker, ValidationError
-from jsonschema.exceptions import best_match
-from jsonschema.protocols import Validator
-from jsonschema.validators import extend, validator_for
-from referencing import Registry
+if TYPE_CHECKING:
+    from jsonschema import ValidationError
+    from jsonschema.protocols import Validator
 
 RESERVED = ("tools", "tasks", "resources", "events")
 
@@ -38,6 +36,8 @@ def _multiple_of(
         (isinstance(instance, float) and not math.isfinite(instance))
         or Fraction(str(instance)) % Fraction(str(divisor))
     ):
+        from jsonschema import ValidationError
+
         yield ValidationError(f"{instance!r} is not a multiple of {divisor}")
 
 
@@ -66,6 +66,10 @@ def rows(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 @cache
 def _compile_validator(serialized: str) -> Validator:
+    from jsonschema import Draft202012Validator, FormatChecker
+    from jsonschema.validators import extend, validator_for
+    from referencing import Registry
+
     schema: dict[str, Any] = json.loads(serialized)
     stock = validator_for(schema)
     stock.check_schema(schema)
@@ -90,6 +94,8 @@ def validate_schema(schema: Mapping[str, Any] | None, value: Any, label: str) ->
     """Check ``value`` against a JSON ``schema``."""
     if schema is None:
         return
+    from jsonschema.exceptions import best_match
+
     validator = _compile_validator(json.dumps(schema, sort_keys=True))
     if (error := best_match(validator.iter_errors(value))) is not None:
         raise ValueError(f"Invalid {label}: {error.message}") from error

@@ -23,7 +23,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePath
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import quote
 
 import uvicorn
@@ -35,9 +35,6 @@ from mcp.server.subscriptions import ListenHandler
 from mcp.server.transport_security import TransportSecuritySettings
 from opentelemetry import context as tracing
 from opentelemetry import propagate, trace
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from pydantic import BaseModel, Field
 from starlette.authentication import AuthCredentials, UnauthenticatedUser
 from starlette.datastructures import Headers
@@ -46,6 +43,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import holon._context as _holon_context
 from holon._context import _Request, _request, _valid_caller
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
 __all__ = ["App", "load", "serve"]
 
@@ -112,6 +115,43 @@ def load(entry: str) -> App:
     return App(server, Path(frontend).absolute() if frontend else None)
 
 
+def _configure_telemetry() -> TracerProvider | None:
+    disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
+    if not os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT") or disabled:
+        return None
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+
+    class _LazyOTLPExporter(SpanExporter):
+        def __init__(self) -> None:
+            self._exporter: SpanExporter | None = None
+
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            if self._exporter is None:
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                    OTLPSpanExporter,
+                )
+
+                self._exporter = OTLPSpanExporter()
+            return self._exporter.export(spans)
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            return (
+                True
+                if self._exporter is None
+                else self._exporter.force_flush(timeout_millis)
+            )
+
+        def shutdown(self) -> None:
+            if self._exporter is not None:
+                self._exporter.shutdown()
+
+    provider = TracerProvider()
+    provider.add_span_processor(BatchSpanProcessor(_LazyOTLPExporter()))
+    trace.set_tracer_provider(provider)
+    return provider
+
+
 async def serve(app: App) -> None:
     """Serve ``app`` on ``HOST`` and ``PORT``, or else on 127.0.0.1:3000.
 
@@ -123,12 +163,7 @@ async def serve(app: App) -> None:
 
     Without Holon in front, nobody signs in: every caller is anonymous.
     """
-    provider: TracerProvider | None = None
-    disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
-    if os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT") and not disabled:
-        provider = TracerProvider()
-        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-        trace.set_tracer_provider(provider)
+    provider = _configure_telemetry()
     config = uvicorn.Config(
         _asgi(app),
         host=os.environ.get("HOST", "127.0.0.1"),

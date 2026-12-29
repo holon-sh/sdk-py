@@ -46,10 +46,11 @@ Declare functions, tasks, and events on an ``App``, and test them with ``holon.t
         asyncio.run(sell_and_remove())
 """
 
+from typing import TYPE_CHECKING, Any
+
 from mcp.server.mcpserver.exceptions import ToolError
 
 from holon._app import App, Question, ask
-from holon._client import Task, ToolCall
 from holon._context import (
     AddressClaims,
     Binding,
@@ -113,3 +114,19 @@ __all__ = [
     "downloads",
     "get_context",
 ]
+
+if TYPE_CHECKING:
+    from holon._client import Task, ToolCall
+else:
+
+    def __getattr__(name: str) -> Any:
+        if name in ("Task", "ToolCall"):
+            from holon import _client
+
+            value = getattr(_client, name)
+            globals()[name] = value
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    def __dir__() -> list[str]:
+        return sorted({*globals(), *__all__})

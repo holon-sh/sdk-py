@@ -19,11 +19,11 @@ import mimetypes
 import os
 import posixpath
 import re
-import socket
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path, PurePath
-from typing import Annotated, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import quote
 
 import uvicorn
@@ -35,9 +35,6 @@ from mcp.server.subscriptions import ListenHandler
 from mcp.server.transport_security import TransportSecuritySettings
 from opentelemetry import context as tracing
 from opentelemetry import propagate, trace
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from pydantic import BaseModel, Field
 from starlette.authentication import AuthCredentials, UnauthenticatedUser
 from starlette.datastructures import Headers
@@ -47,11 +44,20 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import holon._context as _holon_context
 from holon._context import _Request, _request, _valid_caller
 
+if TYPE_CHECKING:
+    import socket
+    from collections.abc import Sequence
+
+    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
 __all__ = ["App", "load", "serve"]
 
 _MCP = re.compile(
     rb"/mcp(/(?!(?:\.|%2[Ee]){1,2}\Z)(?:[^/%]|%(?!2[Ff])[0-9A-Fa-f]{2})+)?"
 )
+_STRIP = re.compile(rb"x-holon-|authorization\Z|txn-token\Z")
+_ACCEPT_Q = re.compile(r";[ \t]*q=([^;]*)")
 _QVALUE = re.compile(r"0(\.\d{0,3})?|1(\.0{0,3})?")
 _NOSNIFF = {"x-content-type-options": "nosniff"}
 _MARKDOWN_TYPE = "text/markdown"
@@ -100,16 +106,44 @@ def load(entry: str) -> App:
             raise
     else:
         sys.path.insert(0, os.getcwd())
-        name = ".".join(PurePath(entry.removesuffix(".py")).parts)
+        name = ".".join(Path(entry.removesuffix(".py")).parts)
         module = importlib.import_module(name)
     server = getattr(module, "server", None)
     if not isinstance(server, MCPServer):
         server = getattr(getattr(module, "app", None), "server", None)
     if not isinstance(server, MCPServer):
         raise TypeError(f"{entry} must define server, an MCPServer, or app, an App")
-    page = getattr(server, "page", None)
-    frontend = os.fspath(getattr(module, "frontend", page) or "")
+    frontend = getattr(module, "frontend", getattr(server, "page", None))
     return App(server, Path(frontend).absolute() if frontend else None)
+
+
+def _configure_telemetry() -> TracerProvider | None:
+    disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
+    if not os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT") or disabled:
+        return None
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+
+    class _LazyOTLPExporter(SpanExporter):
+        _exporter: SpanExporter | None = None
+
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            if self._exporter is None:
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                    OTLPSpanExporter,
+                )
+
+                self._exporter = OTLPSpanExporter()
+            return self._exporter.export(spans)
+
+        def shutdown(self) -> None:
+            if self._exporter is not None:
+                self._exporter.shutdown()
+
+    provider = TracerProvider()
+    provider.add_span_processor(BatchSpanProcessor(_LazyOTLPExporter()))
+    trace.set_tracer_provider(provider)
+    return provider
 
 
 async def serve(app: App) -> None:
@@ -123,12 +157,7 @@ async def serve(app: App) -> None:
 
     Without Holon in front, nobody signs in: every caller is anonymous.
     """
-    provider: TracerProvider | None = None
-    disabled = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
-    if os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT") and not disabled:
-        provider = TracerProvider()
-        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-        trace.set_tracer_provider(provider)
+    provider = _configure_telemetry()
     config = uvicorn.Config(
         _asgi(app),
         host=os.environ.get("HOST", "127.0.0.1"),
@@ -146,8 +175,8 @@ async def serve(app: App) -> None:
             listen = app.server.session_manager.app.get_request_handler(
                 "subscriptions/listen"
             )
-            if listen is not None and isinstance(listen.handler, ListenHandler):
-                listen.handler.close()
+            if isinstance(handler := getattr(listen, "handler", None), ListenHandler):
+                handler.close()
             await super().shutdown(sockets)
             if provider is not None:
                 provider.shutdown()
@@ -169,20 +198,15 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
-            if platform:
-                _holon_context._serving_on_platform += 1
+            _holon_context._serving_on_platform += platform
             try:
                 await served(scope, receive, send)
             finally:
-                if platform:
-                    _holon_context._serving_on_platform -= 1
+                _holon_context._serving_on_platform -= platform
             return
         headers = scope["headers"]
         scope["headers"] = [
-            (name, value)
-            for name, value in headers
-            if not name.startswith(b"x-holon-")
-            and name not in (b"authorization", b"txn-token")
+            (name, value) for name, value in headers if not _STRIP.match(name)
         ]
         if not _MCP.fullmatch(scope.get("raw_path") or scope["path"].encode()):
             await _page(app.frontend, scope)(scope, receive, send)
@@ -194,11 +218,12 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
         except ValueError:
             await _MALFORMED(scope, receive, send)
             return
-        user = AuthenticatedUser(admitted) if admitted is not None else None
-        if user is not None and user.access_token.subject:
-            scope["user"], scope["auth"] = user, AuthCredentials(user.scopes)
-        else:
-            scope["user"], scope["auth"] = UnauthenticatedUser(), AuthCredentials()
+        user = None
+        scope["user"], scope["auth"] = UnauthenticatedUser(), AuthCredentials()
+        if admitted is not None:
+            user = AuthenticatedUser(admitted)
+            if admitted.subject:
+                scope["user"], scope["auth"] = user, AuthCredentials(user.scopes)
         request = _Request(
             token,
             authenticated=scope["user"].is_authenticated,
@@ -246,30 +271,31 @@ class _Claims(BaseModel, strict=True):
     exp: float | None = None
 
 
-def _single(headers: list[tuple[bytes, bytes]], key: bytes) -> str | None:
-    values = [value for name, value in headers if name == key]
+def _single(headers: Headers, key: str) -> str | None:
+    values = headers.getlist(key)
     if len(values) > 1:
         raise ValueError("repeated header")
-    return values[0].decode("latin-1") if values else None
+    return next(iter(values), None)
 
 
 def _admit(
-    headers: list[tuple[bytes, bytes]],
+    raw_headers: list[tuple[bytes, bytes]],
 ) -> tuple[str, AccessToken | None, float | None]:
     """The request's Transaction Token, who it comes from, and when the token expires.
 
     Raises:
         ValueError: The waypoint's headers are malformed.
     """
+    headers = Headers(raw=raw_headers)
     token, scopes, exp = "", list[str](), None
     client_id, subject, extra = "", None, dict[str, Any]()
-    if raw_caller := _single(headers, b"x-holon-caller"):
+    if raw_caller := _single(headers, "x-holon-caller"):
         session, _, app = raw_caller.partition("/")
         if not _valid_caller(app, session):
             raise ValueError("malformed caller")
         client_id = raw_caller
         extra["caller"] = {"app": app, "session": session}
-    if raw_token := _single(headers, b"txn-token"):
+    if raw_token := _single(headers, "txn-token"):
         token = raw_token
         _, body, _ = token.split(".")
         claims = _Claims.model_validate_json(base64.urlsafe_b64decode(body + "=="))
@@ -296,23 +322,20 @@ def _admit(
 
 def _prefers_markdown(accept: str) -> bool:
     qualities: dict[str, float] = {}
-    for each in accept.split(","):
-        kind, *parameters = (part.strip(" \t").lower() for part in each.split(";"))
-        q = next((p.removeprefix("q=") for p in parameters if p.startswith("q=")), "1")
+    for each in accept.lower().split(","):
+        q = m.group(1).rstrip(" \t") if (m := _ACCEPT_Q.search(each)) else "1"
         if _QVALUE.fullmatch(q):
-            qualities.setdefault(kind, float(q))
+            qualities.setdefault(each.partition(";")[0].strip(" \t"), float(q))
     wildcard = qualities.get("text/*", qualities.get("*/*", 0))
     markdown = qualities.get(_MARKDOWN_TYPE, wildcard)
     html = qualities.get("text/html", wildcard)
-    return markdown > 0 and (
-        markdown > html or (markdown == html and _MARKDOWN_TYPE in qualities)
-    )
+    return markdown > 0 and (markdown, _MARKDOWN_TYPE in qualities) > (html, False)
 
 
 def _page(directory: Path | None, scope: Scope) -> Response:
     root: Path | None = None
     if directory is not None:
-        try:
+        with suppress(OSError):
             root = directory.resolve()
             web = (root / "web").resolve()
             if (
@@ -327,14 +350,11 @@ def _page(directory: Path | None, scope: Scope) -> Response:
                 )
             ):
                 root = web
-        except OSError:
-            pass
     path: str = scope["path"]
     raw = quote(path)
     accept = ", ".join(Headers(scope=scope).getlist("accept"))
     if (
-        root is None
-        or scope["method"] not in ("GET", "HEAD")
+        scope.get("method") not in ("GET", "HEAD")
         or (found := _file(root, path)) is None
     ):
         return _missing(root, raw, accept)
@@ -356,18 +376,16 @@ def _page(directory: Path | None, scope: Scope) -> Response:
     return FileResponse(name, media_type=kind, headers=headers)
 
 
-def _file(root: Path, path: str) -> tuple[Path, bool] | None:
-    if "/." in path or "\\" in path:
+def _file(root: Path | None, path: str) -> tuple[Path, bool] | None:
+    if root is None or "/." in path or "\\" in path:
         return None
-    try:
+    with suppress(OSError, ValueError):
         name = (root / path.lstrip("/")).resolve()
         index = name.is_dir()
         if index:
             name = (name / "index.html").resolve()
         if name.is_relative_to(root) and name.is_file():
             return name, index
-    except (OSError, ValueError):
-        pass
     return None
 
 
@@ -379,7 +397,7 @@ def _missing(root: Path | None, raw: str, accept: str) -> Response:
     if not _prefers_markdown(accept):
         return Response(status_code=404, headers={"vary": "Accept"})
     up = "../" * (raw.count("/") - 1) or "./"
-    home = root is not None and _file(root, f"/{_INDEX_MD}") is not None
+    home = _file(root, f"/{_INDEX_MD}") is not None
     target = up + _INDEX_MD
     following = f"\n\nThe home page is at [{target}]({target})." if home else ""
     body = f"# Not found\n\nThere is no page at this address.{following}\n"

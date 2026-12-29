@@ -1045,11 +1045,11 @@ class TaskFn(Generic[P, Out, Job]):
         [id] = takes
         job = typing.get_type_hints(start, include_extras=True)["return"]
         held = typing.get_type_hints(job, include_extras=True)
+        listed = starts.output_schema or {}
         if (
             shape not in (job, job | None)
             or (held.get(id), held.get("state")) != (TaskId, TaskState)
-            or id
-            not in resolved(starts.output_schema, starts.output_schema)["properties"]
+            or id not in resolved(listed, listed).get("properties", ())
         ):
             raise TypeError(
                 f"{tool.name} and {reads.name} return the same type, with {id}: TaskId and state: TaskState."

@@ -51,6 +51,39 @@ def _signal_group(pid: int, sig: int) -> bool:
     return True
 
 
+def _group_alive(pid: int) -> bool:
+    try:
+        os.killpg(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def _writable(stream: Any) -> bool:
+    with suppress(AttributeError, OSError, ValueError):
+        poller = select.poll()
+        poller.register(stream.fileno(), select.POLLOUT)
+        events = poller.poll(0)
+        return bool(events and (events[0][1] & select.POLLOUT))
+    return True
+
+
+def _flush_if_writable(stream: Any) -> None:
+    with suppress(BaseException):
+        if _writable(stream):
+            stream.flush()
+
+
+def _log_exception(exc: BaseException) -> None:
+    with suppress(BaseException):
+        text = "".join(traceback.format_exception(exc))
+        for offset in range(0, len(text), 128):
+            if not _writable(sys.stderr):
+                break
+            sys.stderr.write(text[offset : offset + 128])
+            sys.stderr.flush()
+
+
 def _run_worker(
     load: Callable[[str], App],
     serve: Callable[..., Coroutine[Any, Any, None]],
@@ -61,17 +94,10 @@ def _run_worker(
     code = 1
     notified = False
 
-    def flush_io() -> None:
-        with suppress(BaseException):
-            sys.stdout.flush()
-        with suppress(BaseException):
-            sys.stderr.flush()
-
     def notify(payload: dict[str, Any]) -> None:
         nonlocal notified
         if not notified:
             notified = True
-            flush_io()
             with suppress(OSError), os.fdopen(pipe_w, "wb") as writer:
                 writer.write(json.dumps(payload).encode() + b"\n")
 
@@ -103,17 +129,21 @@ def _run_worker(
             )
         except SystemExit as error:
             code = error.code if isinstance(error.code, int) else 1
+            _flush_if_writable(sys.stdout)
+            _flush_if_writable(sys.stderr)
             notify({"error": f"server exited with status {error.code}"})
         else:
+            _flush_if_writable(sys.stdout)
+            _flush_if_writable(sys.stderr)
             notify({"error": "server exited before ready"})
             code = 0
         finally:
             if (exc := sys.exception()) is not None:
-                with suppress(BaseException):
-                    traceback.print_exception(exc)
+                _log_exception(exc)
+                _flush_if_writable(sys.stdout)
+                _flush_if_writable(sys.stderr)
                 with suppress(BaseException):
                     notify({"error": str(exc) or type(exc).__name__})
-            flush_io()
     finally:
         os._exit(code)
 
@@ -130,12 +160,16 @@ class _Zygote:
         self._load, self._serve, self._timeout = load, serve, timeout
         self._wake_r, self._wake_w = wake_r, wake_w
         self._stopping = False
+        self._children: set[int] = set()
         self._workers: set[int] = set()
 
     def _reap(self) -> None:
         with suppress(ChildProcessError):
             while (pid := os.waitpid(-1, os.WNOHANG)[0]) != 0:
-                self._workers.discard(pid)
+                self._children.discard(pid)
+        self._workers = {
+            pid for pid in self._workers if pid in self._children or _group_alive(pid)
+        }
 
     def _wait(self, fd: int | None = None, *, timeout: float | None = None) -> bool:
         fds = [self._wake_r] if fd is None else [fd, self._wake_r]
@@ -154,12 +188,16 @@ class _Zygote:
         while live := (pids & self._workers):
             if (remaining := deadline - time.monotonic()) <= 0:
                 for pid in live:
-                    flags = 0 if _signal_group(pid, signal.SIGKILL) else os.WNOHANG
-                    with suppress(ChildProcessError):
-                        os.waitpid(pid, flags)
+                    killed = _signal_group(pid, signal.SIGKILL)
+                    if pid in self._children:
+                        flags = 0 if killed else os.WNOHANG
+                        with suppress(ChildProcessError):
+                            os.waitpid(pid, flags)
+                        self._children.discard(pid)
                     self._workers.discard(pid)
                 return
-            self._wait(timeout=remaining)
+            wait = min(remaining, 0.05) if live - self._children else remaining
+            self._wait(timeout=wait)
 
     def _read_ready(self, pipe_r: int) -> dict[str, Any]:
         deadline = time.monotonic() + self._timeout
@@ -183,9 +221,14 @@ class _Zygote:
     ) -> tuple[int, dict[str, Any]]:
         self._reap()
         pipe_r, pipe_w = os.pipe()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        pid = os.fork()
+        try:
+            _flush_if_writable(sys.stdout)
+            _flush_if_writable(sys.stderr)
+            pid = os.fork()
+        except BaseException:
+            os.close(pipe_r)
+            os.close(pipe_w)
+            raise
         if pid == 0:
             _run_worker(
                 self._load,
@@ -194,11 +237,12 @@ class _Zygote:
                 pipe_w,
                 (*close_fds, self._wake_r, self._wake_w, pipe_r),
             )
-        with suppress(OSError):
-            os.setpgid(pid, pid)
         os.close(pipe_w)
-        self._workers.add(pid)
         try:
+            with suppress(OSError):
+                os.setpgid(pid, pid)
+            self._children.add(pid)
+            self._workers.add(pid)
             result = self._read_ready(pipe_r)
         finally:
             os.close(pipe_r)

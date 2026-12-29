@@ -630,6 +630,7 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
     body = (
         "import os, helper\n"
         "from holon.app import App\n"
+        'print("startup banner")\n'
         'app = App("zygote-app", version="1", description="Zygote test")\n'
         "@app.fn.read\n"
         "def version() -> str:\n"
@@ -647,95 +648,129 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
         sock = Path(d) / "z.sock"
         cmd = [sys.executable, "-m", "holon.serve", "--zygote", str(sock)]
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GREETING": "inherited"}
-        process = subprocess.Popen(
-            cmd, cwd=tmp_path, env=env, stderr=err, start_new_session=True
-        )
-        workers: list[int] = []
-
-        async def read_version(port: int) -> str:
-            async with Client(
-                f"http://127.0.0.1:{port}/mcp", mode=LATEST_PROTOCOL_VERSION
-            ) as client:
-                return (await client.call_tool("version", {})).structured_content[
-                    "result"
-                ]
-
-        async def exercise() -> int:
-            transport = httpx2.AsyncHTTPTransport(uds=str(sock))
-            async with httpx2.AsyncClient(
-                transport=transport, base_url="http://zygote"
-            ) as control:
-                while True:
-                    assert process.poll() is None
-                    try:
-                        if (health := await control.get("/health")).status_code == 200:
-                            break
-                    except httpx2.ConnectError:
-                        await asyncio.sleep(0.02)
-                assert health.json() == {"pid": process.pid}
-
-                occupied = await asyncio.create_subprocess_exec(
-                    *cmd,
+        out_r, out_w = os.pipe()
+        try:
+            try:
+                os.set_blocking(out_w, False)
+                with suppress(BlockingIOError):
+                    while os.write(out_w, b"x" * 4096):
+                        pass
+                os.set_blocking(out_w, True)
+                process = subprocess.Popen(
+                    cmd,
                     cwd=tmp_path,
                     env=env,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stdout=out_w,
+                    stderr=err,
+                    start_new_session=True,
                 )
-                assert await occupied.wait() != 0
-                assert (await control.get("/health")).json() == {"pid": process.pid}
+            finally:
+                os.close(out_w)
+            workers: list[int] = []
 
-                async def reload(**payload: object) -> httpx2.Response:
-                    return await control.post("/reload", json={"entry": "server.py", **payload})
+            async def read_version(port: int) -> str:
+                async with Client(
+                    f"http://127.0.0.1:{port}/mcp", mode=LATEST_PROTOCOL_VERSION
+                ) as client:
+                    return (await client.call_tool("version", {})).structured_content[
+                        "result"
+                    ]
 
-                w1 = (await reload(port=0, env={"OTEL_EXPORTER_OTLP_ENDPOINT": endpoint})).json()
-                workers.append(w1["pid"])
-                assert await read_version(w1["port"]) == "v1:h1:inherited"
+            async def exercise() -> int:
+                transport = httpx2.AsyncHTTPTransport(uds=str(sock))
+                async with httpx2.AsyncClient(
+                    transport=transport, base_url="http://zygote"
+                ) as control:
+                    while True:
+                        assert process.poll() is None
+                        try:
+                            if (health := await control.get("/health")).status_code == 200:
+                                break
+                        except httpx2.ConnectError:
+                            await asyncio.sleep(0.02)
+                    assert health.json() == {"pid": process.pid}
 
-                (tmp_path / "helper.py").write_text('VALUE = "h2-updated"\n')
-                (tmp_path / "server.py").write_text('TAG = "v2-reloaded"\n' + body)
-                w2 = (await reload(port=0, env={"GREETING": "warm"})).json()
-                workers.append(w2["pid"])
-                assert w2["pid"] != w1["pid"] and w2["port"] != w1["port"]
-                assert await read_version(w2["port"]) == "v2-reloaded:h2-updated:warm"
+                    occupied = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=tmp_path,
+                        env=env,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    assert await occupied.wait() != 0
+                    assert (await control.get("/health")).json() == {"pid": process.pid}
 
-                os.killpg(w1["pid"], signal.SIGTERM)
-                while True:
-                    try:
-                        os.killpg(w1["pid"], 0)
-                    except (ProcessLookupError, PermissionError):
-                        break
-                    await asyncio.sleep(0.02)
-                assert await read_version(w2["port"]) == "v2-reloaded:h2-updated:warm"
+                    async def reload(**payload: object) -> httpx2.Response:
+                        return await control.post(
+                            "/reload", json={"entry": "server.py", **payload}
+                        )
 
-                req = {"entry": "server.py"}
-                for method, path, payload, status in [
-                    ("GET", "/missing", None, 404),
-                    ("POST", "/missing", {}, 404),
-                    ("POST", "/reload", {}, 400),
-                    ("POST", "/reload", {**req, "env": {"BAD=KEY": "1"}}, 400),
-                ]:
-                    assert (await control.request(method, path, json=payload)).status_code == status
-                (tmp_path / "server.py").write_text("def broken(\n")
-                failed = await reload(port=0)
-                assert failed.status_code == 500 and failed.json()["error"]
-                assert "SyntaxError" in stderr_log.read_text()
-                assert await read_version(w2["port"]) == "v2-reloaded:h2-updated:warm"
-                return w2["port"]
+                    w1 = (
+                        await reload(
+                            port=0, env={"OTEL_EXPORTER_OTLP_ENDPOINT": endpoint}
+                        )
+                    ).json()
+                    workers.append(w1["pid"])
+                    assert await read_version(w1["port"]) == "v1:h1:inherited"
 
-        try:
-            worker2_port = asyncio.run(asyncio.wait_for(exercise(), timeout=20))
-            process.send_signal(signal.SIGTERM)
-            assert process.wait(timeout=10) == 0
-            assert not sock.exists()
-            with pytest.raises(httpx2.ConnectError):
-                httpx2.get(f"http://127.0.0.1:{worker2_port}/")
+                    (tmp_path / "helper.py").write_text('VALUE = "h2-updated"\n')
+                    (tmp_path / "server.py").write_text('TAG = "v2-reloaded"\n' + body)
+                    w2 = (await reload(port=0, env={"GREETING": "warm"})).json()
+                    workers.append(w2["pid"])
+                    assert w2["pid"] != w1["pid"] and w2["port"] != w1["port"]
+                    assert (
+                        await read_version(w2["port"])
+                        == "v2-reloaded:h2-updated:warm"
+                    )
+
+                    os.killpg(w1["pid"], signal.SIGTERM)
+                    while True:
+                        try:
+                            os.killpg(w1["pid"], 0)
+                        except (ProcessLookupError, PermissionError):
+                            break
+                        await asyncio.sleep(0.02)
+                    assert (
+                        await read_version(w2["port"])
+                        == "v2-reloaded:h2-updated:warm"
+                    )
+
+                    req = {"entry": "server.py"}
+                    for method, path, payload, status in [
+                        ("GET", "/missing", None, 404),
+                        ("POST", "/missing", {}, 404),
+                        ("POST", "/reload", {}, 400),
+                        ("POST", "/reload", {**req, "env": {"BAD=KEY": "1"}}, 400),
+                    ]:
+                        assert (
+                            await control.request(method, path, json=payload)
+                        ).status_code == status
+                    (tmp_path / "server.py").write_text("def broken(\n")
+                    failed = await reload(port=0)
+                    assert failed.status_code == 500 and failed.json()["error"]
+                    assert "SyntaxError" in stderr_log.read_text()
+                    assert (
+                        await read_version(w2["port"])
+                        == "v2-reloaded:h2-updated:warm"
+                    )
+                    return w2["port"]
+
+            try:
+                worker2_port = asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+                process.send_signal(signal.SIGTERM)
+                assert process.wait(timeout=10) == 0
+                assert not sock.exists()
+                with pytest.raises(httpx2.ConnectError):
+                    httpx2.get(f"http://127.0.0.1:{worker2_port}/")
+            finally:
+                for pid in workers:
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(pid, signal.SIGKILL)
+                if process.poll() is None:
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
         finally:
-            for pid in workers:
-                with suppress(ProcessLookupError, PermissionError):
-                    os.killpg(pid, signal.SIGKILL)
-            if process.poll() is None:
-                with suppress(ProcessLookupError, PermissionError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
+            os.close(out_r)
 
     assert "tools/call version" in _exported_spans()

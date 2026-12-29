@@ -764,6 +764,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
                 assert not sock.exists()
 
                 assert w2 != w1
+                assert os.getsid(w2) == os.getpgid(w2) == w2
                 assert await call_version(p2) == "v2:h2:warm:gen2"
                 assert out2.read_text().strip() == "v2"
                 assert "SyntaxError" in err_bad.read_text()

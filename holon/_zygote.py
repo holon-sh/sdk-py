@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import importlib
 import os
+import select
 import signal
 import site
 import socket
@@ -124,13 +125,16 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
                 while os.waitpid(-1, os.WNOHANG)[0] > 0:
                     pass
 
-    def worker(req: _Request, fds: list[int], parent_fds: tuple[int, ...]) -> NoReturn:
+    def worker(
+        req: _Request, fds: list[int], ready_fd: int, drop: tuple[int, ...]
+    ) -> NoReturn:
         code = 1
         try:
             try:
-                _close_fds(parent_fds)
-                with suppress(OSError):
-                    os.setsid()
+                _close_fds(drop)
+                os.setsid()
+                os.write(ready_fd, b"\x01")
+                os.close(ready_fd)
                 for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
                     signal.signal(sig, signal.SIG_DFL)
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
@@ -182,27 +186,37 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
                 with conn, suppress(OSError, ValueError):
                     req, fds = _read_request(conn)
                     signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+                    close_after: list[int] = []
                     try:
                         try:
+                            r_fd, w_fd = os.pipe()
+                            close_after.append(r_fd)
+                            fds.append(w_fd)
                             in_handoff = True
                             _flush_std()
                             pid = os.fork()
                             if pid == 0:
-                                worker(req, fds, (server.fileno(), conn.fileno()))
+                                drop = (server.fileno(), conn.fileno(), r_fd)
+                                worker(req, fds[:-1], w_fd, drop)
                         finally:
                             _close_fds(fds)
                         acked = False
                         try:
-                            with suppress(OSError):
-                                os.setpgid(pid, pid)
-                            conn.settimeout(5.0)
-                            conn.sendall(f"{pid}\n".encode())
-                            acked = conn.recv(1) == b"\x01"
+                            if (
+                                select.select([r_fd], [], [], 5.0)[0]
+                                and os.read(r_fd, 1) == b"\x01"
+                            ):
+                                conn.settimeout(5.0)
+                                conn.sendall(f"{pid}\n".encode())
+                                acked = conn.recv(1) == b"\x01"
                         finally:
                             if not acked:
                                 with suppress(OSError):
                                     os.killpg(pid, signal.SIGKILL)
+                                with suppress(OSError):
+                                    os.kill(pid, signal.SIGKILL)
                     finally:
+                        _close_fds(close_after)
                         in_handoff = False
                         reap()
                         signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)

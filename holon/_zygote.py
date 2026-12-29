@@ -7,8 +7,10 @@ import fcntl
 import importlib
 import os
 import signal
+import site
 import socket
 import sys
+import sysconfig
 import time
 import traceback
 from collections.abc import Callable, Coroutine, Iterable
@@ -157,8 +159,19 @@ def run(
     inherited = _pythonpath(launch_cwd)
     offset = int(has_cwd)
     if inherited and sys.path[offset : offset + len(inherited)] == inherited:
-        offset += len(inherited)
-    base_path = tuple(sys.path[offset:])
+        runtime_dirs = {
+            os.path.realpath(p)
+            for p in (
+                *site.getsitepackages(),
+                site.USER_SITE,
+                *sysconfig.get_paths().values(),
+            )
+            if p
+        }
+        kept = [p for p in inherited if os.path.realpath(p) in runtime_dirs]
+        base_path: tuple[str, ...] = (*sys.path[offset + len(inherited) :], *kept)
+    else:
+        base_path = tuple(sys.path[offset:])
     in_handoff = False
 
     def reap(*_: object) -> None:

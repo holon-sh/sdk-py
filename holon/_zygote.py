@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import fcntl
 import importlib
 import os
@@ -13,16 +12,13 @@ import sys
 import sysconfig
 import time
 import traceback
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, NoReturn
+from typing import Annotated, NoReturn
 
 from pydantic import BaseModel, Field
 from pydantic_core import from_json
-
-if TYPE_CHECKING:
-    from holon.serve import App
 
 _PREWARM = (
     "holon.app",
@@ -55,10 +51,31 @@ def _flush_std() -> None:
             stream.flush()
 
 
+def _cwd() -> str:
+    with suppress(OSError):
+        return os.getcwd()
+    return ""
+
+
 def _pythonpath(cwd: str) -> list[str]:
     if sys.flags.ignore_environment or not (raw := os.environ.get("PYTHONPATH")):
         return []
     return [os.path.abspath(p) if p else cwd for p in raw.split(os.pathsep)]
+
+
+def _base_path() -> tuple[bool, list[str]]:
+    cwd = _cwd()
+    has_cwd = sys.path[:1] in ([""], [cwd])
+    inherited = _pythonpath(cwd)
+    offset = int(has_cwd)
+    if not inherited or sys.path[offset : offset + len(inherited)] != inherited:
+        return has_cwd, sys.path[offset:]
+    dirs = [*site.getsitepackages(), *sysconfig.get_paths().values()]
+    if site.ENABLE_USER_SITE and site.USER_SITE:
+        dirs.append(site.USER_SITE)
+    runtime_dirs = {os.path.realpath(p) for p in dirs}
+    kept = [p for p in inherited if os.path.realpath(p) in runtime_dirs]
+    return has_cwd, [*sys.path[offset + len(inherited) :], *kept]
 
 
 def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
@@ -87,91 +104,13 @@ def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
         raise
 
 
-def _worker(
-    load: Callable[[str], App],
-    serve: Callable[[App], Coroutine[Any, Any, None]],
-    req: _Request,
-    fds: list[int],
-    parent_fds: tuple[int, ...],
-    has_cwd: bool,
-    base_path: tuple[str, ...],
-) -> NoReturn:
-    assert sys.platform != "win32"
-    code = 1
-    try:
-        try:
-            _close_fds(parent_fds)
-            os.setpgrp()
-            for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
-                signal.signal(sig, signal.SIG_DFL)
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
-            if len(fds) >= 2 and fds[1] == 1:
-                fds[1] = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 3)
-            for target, fd in enumerate(fds[:2], 1):
-                os.dup2(fd, target)
-                os.set_inheritable(target, True)
-            _close_fds(set(fds) - {1, 2})
-            for name, target in zip(("stdout", "stderr"), range(1, len(fds) + 1)):
-                if getattr(sys, name) is None:
-                    setattr(sys, name, os.fdopen(target, "w", closefd=False))
-            for key, value in (req.env or {}).items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-            if req.cwd is not None:
-                os.chdir(req.cwd)
-            cwd = ""
-            with suppress(OSError):
-                cwd = os.getcwd()
-            sys.path[:] = (
-                ([cwd] if has_cwd else []) + _pythonpath(cwd) + list(base_path)
-            )
-            importlib.invalidate_caches()
-            asyncio.run(serve(load(req.entry)))
-            code = 0
-        except SystemExit as exc:
-            code = exc.code if isinstance(exc.code, int) else 1
-        except BaseException:
-            traceback.print_exc()
-            raise
-        finally:
-            _flush_std()
-    finally:
-        os._exit(code)
-
-
-def run(
-    socket_path: str,
-    *,
-    load: Callable[[str], App],
-    serve: Callable[[App], Coroutine[Any, Any, None]],
-) -> None:
+def run(socket_path: str, serve: Callable[[str], None]) -> None:
     """Pre-import the SDK and fork workers from requests on ``socket_path``."""
     if sys.platform == "win32":
         raise RuntimeError("holon.serve --zygote requires a POSIX platform.")
     for name in _PREWARM:
         importlib.import_module(name)
-    launch_cwd = ""
-    with suppress(OSError):
-        launch_cwd = os.getcwd()
-    has_cwd = bool(sys.path) and sys.path[0] in ("", launch_cwd)
-    inherited = _pythonpath(launch_cwd)
-    offset = int(has_cwd)
-    if inherited and sys.path[offset : offset + len(inherited)] == inherited:
-        runtime_dirs = {
-            os.path.realpath(p)
-            for p in (
-                *site.getsitepackages(),
-                site.USER_SITE if site.ENABLE_USER_SITE else None,
-                *sysconfig.get_paths().values(),
-            )
-            if p
-        }
-        kept = [p for p in inherited if os.path.realpath(p) in runtime_dirs]
-        base_path: tuple[str, ...] = (*sys.path[offset + len(inherited) :], *kept)
-    else:
-        base_path = tuple(sys.path[offset:])
+    has_cwd, base_path = _base_path()
     in_handoff = False
 
     def reap(*_: object) -> None:
@@ -180,20 +119,58 @@ def run(
                 while os.waitpid(-1, os.WNOHANG)[0] > 0:
                     pass
 
+    def worker(req: _Request, fds: list[int], parent_fds: tuple[int, ...]) -> NoReturn:
+        code = 1
+        try:
+            try:
+                _close_fds(parent_fds)
+                os.setpgrp()
+                for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
+                    signal.signal(sig, signal.SIG_DFL)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+                if fds[1:2] == [1]:
+                    fds[1] = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 3)
+                for target, (name, fd) in enumerate(zip(("stdout", "stderr"), fds), 1):
+                    os.dup2(fd, target)
+                    os.set_inheritable(target, True)
+                    if getattr(sys, name) is None:
+                        setattr(sys, name, os.fdopen(target, "w", closefd=False))
+                _close_fds(set(fds) - {1, 2})
+                for key, value in (req.env or {}).items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+                if req.cwd is not None:
+                    os.chdir(req.cwd)
+                cwd = _cwd()
+                sys.path[:] = ([cwd] if has_cwd else []) + _pythonpath(cwd) + base_path
+                importlib.invalidate_caches()
+                serve(req.entry)
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+            except BaseException:
+                traceback.print_exc()
+                raise
+            finally:
+                _flush_std()
+        finally:
+            os._exit(code)
+
     path = Path(socket_path)
     for sig in _STOP_SIGNALS:
         signal.signal(sig, lambda *_: sys.exit(0))
     signal.signal(signal.SIGCHLD, reap)
-    inode: int | None = None
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-            old_umask = os.umask(0o177)
-            try:
-                server.bind(socket_path)
-            finally:
-                os.umask(old_umask)
-            inode = path.lstat().st_ino
-            server.listen(16)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        old_umask = os.umask(0o177)
+        try:
+            server.bind(socket_path)
+        finally:
+            os.umask(old_umask)
+        inode = path.lstat().st_ino
+        server.listen(16)
+        try:
             while True:
                 conn, _ = server.accept()
                 with conn:
@@ -206,15 +183,7 @@ def run(
                                 _flush_std()
                                 pid = os.fork()
                                 if pid == 0:
-                                    _worker(
-                                        load,
-                                        serve,
-                                        req,
-                                        fds,
-                                        (server.fileno(), conn.fileno()),
-                                        has_cwd,
-                                        base_path,
-                                    )
+                                    worker(req, fds, (server.fileno(), conn.fileno()))
                             finally:
                                 _close_fds(fds)
                             acked = False
@@ -232,7 +201,7 @@ def run(
                         in_handoff = False
                         reap()
                         signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
-    finally:
-        with suppress(OSError):
-            if inode is not None and path.lstat().st_ino == inode:
-                path.unlink()
+        finally:
+            with suppress(OSError):
+                if path.lstat().st_ino == inode:
+                    path.unlink()

@@ -415,6 +415,6 @@ if __name__ == "__main__":
             raise SystemExit("Usage: python -m holon.serve --zygote <socket>")
         from holon._zygote import run
 
-        run(sys.argv[2], load=load, serve=serve)
+        run(sys.argv[2], lambda entry: asyncio.run(serve(load(entry))))
     else:
         asyncio.run(serve(load(sys.argv[1])))

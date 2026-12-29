@@ -38,15 +38,10 @@ class TaskId(str):
     __slots__ = ()
 
     @classmethod
-    def new(cls, owner: str | None = None) -> TaskId:
-        """Make the id of a new task.
-
-        Args:
-            owner: Whose task it is, as :attr:`RequestContext.owner` said when they called. Without
-                it, the task is the caller's.
-        """
+    def new(cls) -> TaskId:
+        """Make the id of a new task for the caller."""
         made = f"{time.time_ns() // 1_000_000}:{secrets.token_hex(12)}"
-        return cls(made + cls._mark(made, owner or context().owner))
+        return cls(made + cls._mark(made, context().owner))
 
     @property
     def _made_at(self) -> datetime:

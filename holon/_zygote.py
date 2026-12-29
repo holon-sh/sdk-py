@@ -41,9 +41,14 @@ class _Reload(BaseModel, strict=True, extra="forbid"):
     env: dict[_EnvKey, _EnvValue | None] = Field(default_factory=dict)
 
 
-def _signal_group(pid: int, sig: int) -> None:
-    with suppress(ProcessLookupError, PermissionError):
+def _signal_group(pid: int, sig: int) -> bool:
+    try:
         os.killpg(pid, sig)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return True
 
 
 def _run_worker(
@@ -141,9 +146,9 @@ class _Zygote:
         while live := (pids & self._workers):
             if (remaining := deadline - time.monotonic()) <= 0:
                 for pid in live:
-                    _signal_group(pid, signal.SIGKILL)
+                    flags = 0 if _signal_group(pid, signal.SIGKILL) else os.WNOHANG
                     with suppress(ChildProcessError):
-                        os.waitpid(pid, 0)
+                        os.waitpid(pid, flags)
                     self._workers.discard(pid)
                 return
             self._wait(timeout=remaining)

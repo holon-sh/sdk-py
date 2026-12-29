@@ -532,6 +532,16 @@ class _Collector(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    @classmethod
+    def spans(cls) -> set[str]:
+        return {
+            span.name
+            for body in cls.exports
+            for rs in ExportTraceServiceRequest.FromString(body).resource_spans
+            for ss in rs.scope_spans
+            for span in ss.spans
+        }
+
 
 def test_python_m_holon_serve_runs_an_entry_and_exports_spans(tmp_path):
     (tmp_path / "src").mkdir()
@@ -608,14 +618,7 @@ frontend = "web"
     finally:
         process.kill()
         collector.shutdown()
-    exported = {
-        span.name
-        for body in _Collector.exports
-        for spans in ExportTraceServiceRequest.FromString(body).resource_spans
-        for scoped in spans.scope_spans
-        for span in scoped.spans
-    }
-    assert "tools/call ping" in exported
+    assert "tools/call ping" in _Collector.spans()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork server")
@@ -624,7 +627,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
     body = (
         "import os, helper\nfrom holon.app import App\nprint(TAG, flush=True)\n"
         "app = App('z', version='1', description='Z')\n@app.fn.read\n"
-        "def version() -> str:\n    '''Version.'''\n"
+        "def version() -> str:\n    '''V.'''\n"
         "    return f\"{TAG}:{helper.V}:{os.environ.get('G', '')}\"\n"
     )
     (tmp_path / "helper.py").write_text('V = "h1"\n')
@@ -648,10 +651,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
 
     with ExitStack() as stack:
         stack.callback(collector.shutdown)
-        sock = (
-            Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="hz-")))
-            / "z.sock"
-        )
+        sock = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="hz-"))) / "z.sock"
         cmd = [sys.executable, "-m", "holon.serve", "--zygote", str(sock)]
         launch = [
             sys.executable,
@@ -659,13 +659,10 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             "import os, sys; os.close(1); os.execv(sys.argv[1], sys.argv[1:])",
             *cmd,
         ]
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "G": "inherited"}
         process = await asyncio.create_subprocess_exec(
-            *launch,
-            cwd=tmp_path,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "G": "inherited"},
-            start_new_session=True,
+            *launch, cwd=tmp_path, env=env, start_new_session=True
         )
-
         def cleanup() -> None:
             for p in (*workers, *([process.pid] if process.returncode is None else [])):
                 with suppress(ProcessLookupError, PermissionError):
@@ -673,19 +670,14 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
 
         stack.callback(cleanup)
 
-        def fork_worker(
-            *, ack: bool = True, split: bool = False, **extra: str
-        ) -> tuple[int, int, Path, Path]:
+        def fork_worker(*, ack: bool = True, split: bool = False, **extra: str):
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = int(s.getsockname()[1])
             idx = len(workers)
             out_p, err_p = tmp_path / f"out-{idx}", tmp_path / f"err-{idx}"
             raw = json.dumps(
-                {
-                    "entry": "server.py",
-                    "env": {"HOST": "127.0.0.1", "PORT": str(port), **extra},
-                }
+                {"entry": "server.py", "env": {"HOST": "127.0.0.1", "PORT": str(port), **extra}}
             ).encode()
             with (
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c,
@@ -723,16 +715,14 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
 
             for bad in (b"{bad", b'{"entry":"server.py","env":{"A=B":"1"}}'):
                 pr, pw = os.pipe()
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                with ExitStack() as es, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                    es.callback(os.close, pr)
                     try:
                         c.connect(str(sock))
                         socket.send_fds(c, [bad], [pw])
                     finally:
                         os.close(pw)
-                    try:
-                        assert c.recv(1) == b"" and os.read(pr, 1) == b""
-                    finally:
-                        os.close(pr)
+                    assert c.recv(1) == b"" and os.read(pr, 1) == b""
 
             w1, p1, out1, _ = fork_worker(
                 OTEL_EXPORTER_OTLP_ENDPOINT=f"http://127.0.0.1:{collector.server_port}"
@@ -764,11 +754,4 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             assert await process.wait() == 0 and not sock.exists()
             os.killpg(w2, signal.SIGTERM)
 
-    exported = {
-        span.name
-        for raw in _Collector.exports
-        for rs in ExportTraceServiceRequest.FromString(raw).resource_spans
-        for ss in rs.scope_spans
-        for span in ss.spans
-    }
-    assert "tools/call version" in exported
+    assert "tools/call version" in _Collector.spans()

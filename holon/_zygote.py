@@ -11,7 +11,7 @@ import socket
 import sys
 import time
 import traceback
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, NoReturn
@@ -28,6 +28,7 @@ _PREWARM = (
     "uvicorn.protocols.http.auto",
     "anyio._backends._asyncio",
 )
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _MAX_BODY = 65536
 _EnvKey = Annotated[str, Field(min_length=1, pattern=r"\A[^\x00=]+\z")]
 _EnvValue = Annotated[str, Field(pattern=r"\A[^\x00]*\z")]
@@ -36,6 +37,12 @@ _EnvValue = Annotated[str, Field(pattern=r"\A[^\x00]*\z")]
 class _Request(BaseModel, strict=True, extra="forbid"):
     entry: Annotated[str, Field(min_length=1, pattern=r"\A[^\x00]+\z")]
     env: dict[_EnvKey, _EnvValue | None] | None = None
+
+
+def _close_fds(fds: Iterable[int]) -> None:
+    for fd in fds:
+        with suppress(OSError):
+            os.close(fd)
 
 
 def _flush_std() -> None:
@@ -66,53 +73,42 @@ def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
                 buf.extend(chunk)
         return _Request.model_validate(parsed), fds
     except BaseException:
-        for fd in fds:
-            with suppress(OSError):
-                os.close(fd)
+        _close_fds(fds)
         raise
 
 
 def _worker(
     load: Callable[[str], App],
     serve: Callable[[App], Coroutine[Any, Any, None]],
-    entry: str,
-    env: dict[str, str | None],
+    req: _Request,
     fds: list[int],
     parent_fds: tuple[int, ...],
-    stop_signals: tuple[signal.Signals, ...],
 ) -> NoReturn:
     assert sys.platform != "win32"
     code = 1
     try:
         try:
-            for fd in parent_fds:
-                with suppress(OSError):
-                    os.close(fd)
+            _close_fds(parent_fds)
             os.setpgrp()
-            for sig in (*stop_signals, signal.SIGCHLD):
+            for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
                 signal.signal(sig, signal.SIG_DFL)
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, stop_signals)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
             if len(fds) >= 2 and fds[1] == 1:
                 fds[1] = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 3)
-                os.close(1)
             for target, fd in enumerate(fds[:2], 1):
                 os.dup2(fd, target)
                 os.set_inheritable(target, True)
-            for fd in fds:
-                if fd > 2:
-                    with suppress(OSError):
-                        os.close(fd)
-            if len(fds) >= 1 and sys.stdout is None:
-                sys.stdout = os.fdopen(1, "w", closefd=False)
-            if len(fds) >= 2 and sys.stderr is None:
-                sys.stderr = os.fdopen(2, "w", closefd=False)
-            for key, value in env.items():
+            _close_fds(set(fds) - {1, 2})
+            for name, target in zip(("stdout", "stderr"), range(1, len(fds) + 1)):
+                if getattr(sys, name) is None:
+                    setattr(sys, name, os.fdopen(target, "w", closefd=False))
+            for key, value in (req.env or {}).items():
                 if value is None:
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
             importlib.invalidate_caches()
-            asyncio.run(serve(load(entry)))
+            asyncio.run(serve(load(req.entry)))
             code = 0
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else 1
@@ -136,7 +132,6 @@ def run(
         raise RuntimeError("holon.serve --zygote requires a POSIX platform.")
     for name in _PREWARM:
         importlib.import_module(name)
-    stop_signals = (signal.SIGTERM, signal.SIGINT)
     in_handoff = False
 
     def reap(*_: object) -> None:
@@ -146,7 +141,7 @@ def run(
                     pass
 
     path = Path(socket_path)
-    for sig in stop_signals:
+    for sig in _STOP_SIGNALS:
         signal.signal(sig, lambda *_: sys.exit(0))
     signal.signal(signal.SIGCHLD, reap)
     inode: int | None = None
@@ -162,7 +157,7 @@ def run(
             while True:
                 conn, _ = server.accept()
                 with conn:
-                    signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
+                    signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
                     try:
                         with suppress(OSError, ValueError):
                             req, fds = _read_request(conn)
@@ -174,16 +169,12 @@ def run(
                                     _worker(
                                         load,
                                         serve,
-                                        req.entry,
-                                        req.env or {},
+                                        req,
                                         fds,
                                         (server.fileno(), conn.fileno()),
-                                        stop_signals,
                                     )
                             finally:
-                                for fd in fds:
-                                    with suppress(OSError):
-                                        os.close(fd)
+                                _close_fds(fds)
                             acked = False
                             try:
                                 with suppress(OSError):
@@ -198,7 +189,7 @@ def run(
                     finally:
                         in_handoff = False
                         reap()
-                        signal.pthread_sigmask(signal.SIG_UNBLOCK, stop_signals)
+                        signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
     finally:
         with suppress(OSError):
             if inode is not None and path.lstat().st_ino == inode:

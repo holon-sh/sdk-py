@@ -638,11 +638,18 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
     )
     (tmp_path / "helper.py").write_text('VALUE = "h1"\n')
     (tmp_path / "server.py").write_text('TAG = "v1"\n' + body)
-    with _span_collector() as endpoint, tempfile.TemporaryDirectory(prefix="hz-") as d:
+    stderr_log = tmp_path / "zygote.stderr"
+    with (
+        _span_collector() as endpoint,
+        tempfile.TemporaryDirectory(prefix="hz-") as d,
+        stderr_log.open("wb") as err,
+    ):
         sock = Path(d) / "z.sock"
         cmd = [sys.executable, "-m", "holon.serve", "--zygote", str(sock)]
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GREETING": "inherited"}
-        process = subprocess.Popen(cmd, cwd=tmp_path, env=env, start_new_session=True)
+        process = subprocess.Popen(
+            cmd, cwd=tmp_path, env=env, stderr=err, start_new_session=True
+        )
         workers: list[int] = []
 
         async def read_version(port: int) -> str:
@@ -711,6 +718,7 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                 (tmp_path / "server.py").write_text("def broken(\n")
                 failed = await reload(port=0)
                 assert failed.status_code == 500 and failed.json()["error"]
+                assert "SyntaxError" in stderr_log.read_text()
                 assert await read_version(w2["port"]) == "v2-reloaded:h2-updated:warm"
                 return w2["port"]
 

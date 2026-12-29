@@ -61,10 +61,17 @@ def _run_worker(
     code = 1
     notified = False
 
+    def flush_io() -> None:
+        with suppress(BaseException):
+            sys.stdout.flush()
+        with suppress(BaseException):
+            sys.stderr.flush()
+
     def notify(payload: dict[str, Any]) -> None:
         nonlocal notified
         if not notified:
             notified = True
+            flush_io()
             with suppress(OSError), os.fdopen(pipe_w, "wb") as writer:
                 writer.write(json.dumps(payload).encode() + b"\n")
 
@@ -102,10 +109,11 @@ def _run_worker(
             code = 0
         finally:
             if (exc := sys.exception()) is not None:
-                notify({"error": str(exc) or type(exc).__name__})
-                traceback.print_exception(exc)
-            sys.stdout.flush()
-            sys.stderr.flush()
+                with suppress(BaseException):
+                    traceback.print_exception(exc)
+                with suppress(BaseException):
+                    notify({"error": str(exc) or type(exc).__name__})
+            flush_io()
     finally:
         os._exit(code)
 

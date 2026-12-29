@@ -247,8 +247,8 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
         assert refused.value.error.code == INVALID_PARAMS
 
         name, id = run.id.split(":", 1)
-        unsaved = TaskId.new("user:https://issuer.test:ada")
-        for bad in (f"{name}:{unsaved}", f"get_export:{id}", id, f"{name}:{id}0"):
+        gone_id = f"{name}:{checked.audit_id}"
+        for bad in (gone_id, f"get_export:{id}", id, f"{name}:{id}0"):
             for ask in (export.task(bad).result, export.task(bad).cancel):
                 with pytest.raises(MCPError, match="Task not found|no such") as gone:
                     await ask()

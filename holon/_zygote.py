@@ -14,6 +14,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterable
 from contextlib import suppress
+from itertools import takewhile
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -68,19 +69,18 @@ def _base_path() -> tuple[bool, list[str]]:
     has_cwd = sys.path[:1] in ([""], [cwd])
     inherited = _pythonpath(cwd)
     offset = int(has_cwd)
-    end = offset
-    limit = min(len(sys.path), offset + len(inherited))
     keys = set(inherited)
-    while end < limit and sys.path[end] in keys:
-        end += 1
-    if end == offset:
+    stripped = list(
+        takewhile(keys.__contains__, sys.path[offset : offset + len(inherited)])
+    )
+    if not stripped:
         return has_cwd, sys.path[offset:]
     dirs = [*site.getsitepackages(), *sysconfig.get_paths().values()]
     if site.ENABLE_USER_SITE and site.USER_SITE:
         dirs.append(site.USER_SITE)
     runtime_dirs = {os.path.realpath(p) for p in dirs}
-    kept = [p for p in sys.path[offset:end] if os.path.realpath(p) in runtime_dirs]
-    return has_cwd, [*sys.path[end:], *kept]
+    kept = [p for p in stripped if os.path.realpath(p) in runtime_dirs]
+    return has_cwd, [*sys.path[offset + len(stripped) :], *kept]
 
 
 def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
@@ -88,8 +88,8 @@ def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
     conn.settimeout(5.0)
     raw, fds, flags, _ = socket.recv_fds(conn, _MAX_BODY, 2)
     try:
-        if not raw or (flags & socket.MSG_CTRUNC):
-            raise ValueError("empty or truncated control message")
+        if flags & socket.MSG_CTRUNC:
+            raise ValueError("truncated control message")
         buf = bytearray(raw)
         while True:
             try:
@@ -129,7 +129,8 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
         try:
             try:
                 _close_fds(parent_fds)
-                os.setpgrp()
+                with suppress(OSError):
+                    os.setsid()
                 for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
                     signal.signal(sig, signal.SIG_DFL)
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
@@ -178,30 +179,29 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
         try:
             while True:
                 conn, _ = server.accept()
-                with conn:
+                with conn, suppress(OSError, ValueError):
+                    req, fds = _read_request(conn)
                     signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
                     try:
-                        with suppress(OSError, ValueError):
-                            req, fds = _read_request(conn)
-                            try:
-                                in_handoff = True
-                                _flush_std()
-                                pid = os.fork()
-                                if pid == 0:
-                                    worker(req, fds, (server.fileno(), conn.fileno()))
-                            finally:
-                                _close_fds(fds)
-                            acked = False
-                            try:
+                        try:
+                            in_handoff = True
+                            _flush_std()
+                            pid = os.fork()
+                            if pid == 0:
+                                worker(req, fds, (server.fileno(), conn.fileno()))
+                        finally:
+                            _close_fds(fds)
+                        acked = False
+                        try:
+                            with suppress(OSError):
+                                os.setpgid(pid, pid)
+                            conn.settimeout(5.0)
+                            conn.sendall(f"{pid}\n".encode())
+                            acked = conn.recv(1) == b"\x01"
+                        finally:
+                            if not acked:
                                 with suppress(OSError):
-                                    os.setpgid(pid, pid)
-                                conn.settimeout(5.0)
-                                conn.sendall(f"{pid}\n".encode())
-                                acked = conn.recv(1) == b"\x01"
-                            finally:
-                                if not acked:
-                                    with suppress(OSError):
-                                        os.killpg(pid, signal.SIGKILL)
+                                    os.killpg(pid, signal.SIGKILL)
                     finally:
                         in_handoff = False
                         reap()

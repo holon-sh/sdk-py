@@ -5,7 +5,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -715,11 +714,16 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                     assert await read_version(w1["port"]) == "v1:h1:inherited"
 
                     child_pid_path = tmp_path / "child.pid"
+                    child_done_path = tmp_path / "child.done"
                     child_code = (
-                        "import os, pathlib, signal, time; "
-                        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                        f"pathlib.Path({str(child_pid_path)!r}).write_text(str(os.getpid())); "
-                        "time.sleep(30)"
+                        "import os, pathlib, signal, sys, time\n"
+                        "def done(*_):\n"
+                        "    time.sleep(0.15)\n"
+                        f"    pathlib.Path({str(child_done_path)!r}).write_text('flushed')\n"
+                        "    sys.exit(0)\n"
+                        "signal.signal(signal.SIGTERM, done)\n"
+                        f"pathlib.Path({str(child_pid_path)!r}).write_text(str(os.getpid()))\n"
+                        "time.sleep(30)\n"
                     )
                     spawn_child = (
                         "import subprocess, sys\n"
@@ -782,19 +786,7 @@ def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
                 assert not sock.exists()
                 with pytest.raises(httpx2.ConnectError):
                     httpx2.get(f"http://127.0.0.1:{worker2_port}/")
-                child_pid = int((tmp_path / "child.pid").read_text())
-                if sys.platform != "darwin" or sys.version_info >= (3, 13):
-                    deadline = time.monotonic() + 2.0
-                    while time.monotonic() < deadline:
-                        try:
-                            os.kill(child_pid, 0)
-                        except ProcessLookupError:
-                            break
-                        time.sleep(0.02)
-                    else:
-                        pytest.fail(
-                            f"worker child {child_pid} survived zygote shutdown"
-                        )
+                assert (tmp_path / "child.done").read_text() == "flushed"
             finally:
                 if (child_pid_file := tmp_path / "child.pid").exists():
                     with suppress(ValueError, ProcessLookupError, PermissionError):

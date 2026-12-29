@@ -39,7 +39,7 @@ from typing import (
 )
 
 import httpx2
-from mcp import Client, types
+from mcp import Client, Method, types
 from mcp.client import Transport
 from mcp.client.extension import ClientExtension, advertise
 from mcp.client.session import ClientRequestContext
@@ -49,7 +49,7 @@ from mcp.shared import inbound
 from mcp.shared.exceptions import MCPError
 from mcp.shared.message import ClientMessageMetadata, SessionMessage
 from opentelemetry import propagate
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypeVar
 
 import holon._context as _holon_context
@@ -89,7 +89,8 @@ from holon._watch import CHANGES, WatchStream
 Output = TypeVar("Output")
 Output_co = TypeVar("Output_co", covariant=True, default=object)
 _Structured = TypeVar("_Structured", bound=Mapping[str, object])
-Reply = TypeVar("Reply", bound=types.Result)
+Reply = TypeVar("Reply", bound=BaseModel)
+_TaskParams = TypeVar("_TaskParams", bound=_tasks.TaskParams)
 Opened = TypeVar("Opened")
 Page = TypeVar("Page", bound=types.PaginatedResult)
 Item = TypeVar("Item")
@@ -343,9 +344,7 @@ class _Peer:
                         given = _tasks.UpdateParams(
                             task_id=task_id, input_responses={**answers}
                         )
-                        await self.task(
-                            "tasks/update", given, types.EmptyResult, tool_name=name
-                        )
+                        await self.task(_tasks.UPDATE, given, tool_name=name)
                         answered.update(new)
                         continue
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
@@ -508,22 +507,19 @@ class _Peer:
 
     async def task(
         self,
-        method: Literal["tasks/get", "tasks/update", "tasks/cancel"],
-        params: _tasks.TaskParams,
-        decode: TypeAdapter[Reply] | type[Reply],
+        method: Method[_TaskParams, Reply],
+        params: _TaskParams,
         *,
         tool_name: str | None = None,
     ) -> Reply:
-        if method != "tasks/get":
+        if method is not _tasks.GET:
             _check_call(
                 self._task_effect(params.task_id, tool_name),
-                f"{self.name}.{method}",
+                f"{self.name}.{method.name}",
             )
         params.meta = self.link.meta
         async with self._session([_tasks.TASKS]) as client:
-            return await client.session.send_request(
-                _tasks.TaskRequest(method=method, params=params), decode
-            )
+            return await client.request(method, params)
 
     async def event_poll(
         self,
@@ -737,9 +733,8 @@ class Task(Generic[Output]):
     async def cancel(self) -> None:
         """Ask the app to stop the work. It may end otherwise all the same."""
         await self._peer.task(
-            "tasks/cancel",
+            _tasks.CANCEL,
             _tasks.TaskParams(task_id=self.id),
-            types.EmptyResult,
             tool_name=self._name,
         )
 
@@ -918,18 +913,16 @@ class _Tasks:
         )
 
     async def get(self, task_id: str) -> DetailedTask:
-        return await self._peer.task(
-            "tasks/get", _tasks.TaskParams(task_id=task_id), _tasks.DETAILED
-        )
+        return (
+            await self._peer.task(_tasks.GET, _tasks.TaskParams(task_id=task_id))
+        ).root
 
     async def update(self, task_id: str, input_responses: types.InputResponses) -> None:
         params = _tasks.UpdateParams(task_id=task_id, input_responses=input_responses)
-        await self._peer.task("tasks/update", params, types.EmptyResult)
+        await self._peer.task(_tasks.UPDATE, params)
 
     async def cancel(self, task_id: str) -> None:
-        await self._peer.task(
-            "tasks/cancel", _tasks.TaskParams(task_id=task_id), types.EmptyResult
-        )
+        await self._peer.task(_tasks.CANCEL, _tasks.TaskParams(task_id=task_id))
 
 
 @dataclass(frozen=True)

@@ -353,7 +353,10 @@ def _page(directory: Path | None, scope: Scope) -> Response:
     path: str = scope["path"]
     raw = quote(path)
     accept = ", ".join(Headers(scope=scope).getlist("accept"))
-    if scope["method"] not in ("GET", "HEAD") or (found := _file(root, path)) is None:
+    if (
+        scope.get("method") not in ("GET", "HEAD")
+        or (found := _file(root, path)) is None
+    ):
         return _missing(root, raw, accept)
     name, index = found
     kind = (

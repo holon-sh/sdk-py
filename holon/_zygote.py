@@ -9,7 +9,6 @@ import json
 import os
 import select
 import signal
-import socket
 import socketserver
 import sys
 import time
@@ -41,77 +40,68 @@ class _Reload(BaseModel, strict=True, extra="forbid"):
     port: Annotated[int, Field(ge=0, le=65535)] | None = None
     env: dict[_EnvKey, _EnvValue | None] = Field(default_factory=dict)
 
-    def resolved(self) -> tuple[str, int]:
-        env = {**os.environ, **self.env}
-        host = env.get("HOST") if self.host is None else self.host
-        raw_port = env.get("PORT")
-        port = (
-            int("3000" if raw_port is None else raw_port)
-            if self.port is None
-            else self.port
-        )
-        if not 0 <= port <= 65535:
-            raise ValueError("port out of range")
-        return "127.0.0.1" if host is None else host, port
 
-
-def _signal(pid: int, sig: int) -> None:
+def _signal_group(pid: int, sig: int) -> None:
     with suppress(ProcessLookupError):
-        os.kill(pid, sig)
+        os.killpg(pid, sig)
 
 
 def _run_worker(
     load: Callable[[str], App],
     serve: Callable[..., Coroutine[Any, Any, None]],
     request: _Reload,
-    host: str,
-    port: int,
-    sock: socket.socket,
-    wait_for_port: bool,
+    pipe_w: int,
     parent_fds: Sequence[int],
 ) -> NoReturn:
     code = 1
+    notified = False
 
-    def notify(payload: str) -> None:
-        if sock.fileno() != -1:
-            line = payload.replace("\n", " ")
-            with suppress(OSError):
-                sock.sendall(f"{line}\n".encode())
-            sock.close()
+    def notify(payload: dict[str, Any]) -> None:
+        nonlocal notified
+        if not notified:
+            notified = True
+            with suppress(OSError), os.fdopen(pipe_w, "wb") as writer:
+                writer.write(json.dumps(payload).encode())
 
     try:
-        signal.set_wakeup_fd(-1)
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGCHLD):
-            signal.signal(sig, signal.SIG_DFL)
-        for fd in parent_fds:
-            with suppress(OSError):
-                os.close(fd)
-        for key, value in request.env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        os.environ["HOST"] = host
-        os.environ["PORT"] = str(port)
-        importlib.invalidate_caches()
-        app = load(request.entry)
-        if wait_for_port:
-            sock.sendall(b"loaded\n")
-            if sock.recv(1) != b"g":
-                raise SystemExit(0)
-        asyncio.run(serve(app, on_ready=lambda bound: notify(f"ok:{bound}")))
-    except SystemExit as error:
-        code = error.code if isinstance(error.code, int) else 1
-        notify(f"err:server exited with status {error.code}")
-    else:
-        notify("err:server exited before ready")
-        code = 0
+        try:
+            os.setpgrp()
+            signal.set_wakeup_fd(-1)
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGCHLD):
+                signal.signal(sig, signal.SIG_DFL)
+            for fd in parent_fds:
+                with suppress(OSError):
+                    os.close(fd)
+            for key, value in request.env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            if request.host is not None:
+                os.environ["HOST"] = request.host
+            if request.port is not None:
+                os.environ["PORT"] = str(request.port)
+            importlib.invalidate_caches()
+            app = load(request.entry)
+            asyncio.run(
+                serve(
+                    app,
+                    on_ready=lambda host, port: notify({"host": host, "port": port}),
+                )
+            )
+        except SystemExit as error:
+            code = error.code if isinstance(error.code, int) else 1
+            notify({"error": f"server exited with status {error.code}"})
+        else:
+            notify({"error": "server exited before ready"})
+            code = 0
+        finally:
+            if (exc := sys.exception()) is not None:
+                notify({"error": str(exc) or type(exc).__name__})
+                traceback.print_exception(exc)
+            sys.stdout.flush()
+            sys.stderr.flush()
     finally:
-        if (exc := sys.exception()) is not None:
-            traceback.print_exception(exc)
-            notify(f"err:{exc or type(exc).__name__}")
-        sys.stdout.flush()
-        sys.stderr.flush()
         os._exit(code)
 
 
@@ -128,17 +118,11 @@ class _Zygote:
         self._wake_r, self._wake_w = wake_r, wake_w
         self._stopping = False
         self._workers: set[int] = set()
-        self._active_pid = self._active_port = 0
-
-    def _drop(self, pid: int) -> None:
-        self._workers.discard(pid)
-        if pid == self._active_pid:
-            self._active_pid = self._active_port = 0
 
     def _reap(self) -> None:
         with suppress(ChildProcessError):
             while (pid := os.waitpid(-1, os.WNOHANG)[0]) != 0:
-                self._drop(pid)
+                self._workers.discard(pid)
 
     def _wait(self, fd: int | None = None, *, timeout: float | None = None) -> bool:
         fds = [self._wake_r] if fd is None else [fd, self._wake_r]
@@ -152,46 +136,41 @@ class _Zygote:
     def _stop_pids(self, pids: set[int], *, timeout: float) -> None:
         self._reap()
         for pid in pids & self._workers:
-            _signal(pid, signal.SIGTERM)
+            _signal_group(pid, signal.SIGTERM)
         deadline = time.monotonic() + timeout
         while live := (pids & self._workers):
             if (remaining := deadline - time.monotonic()) <= 0:
                 for pid in live:
-                    _signal(pid, signal.SIGKILL)
+                    _signal_group(pid, signal.SIGKILL)
                     with suppress(ChildProcessError):
                         os.waitpid(pid, 0)
-                    self._drop(pid)
+                    self._workers.discard(pid)
                 return
             self._wait(timeout=remaining)
 
-    def stop_active(self) -> None:
-        self._stop_pids({self._active_pid}, timeout=self._timeout)
-
-    def _read_line(self, sock: socket.socket) -> str:
+    def _read_ready(self, pipe_r: int) -> dict[str, Any]:
         deadline = time.monotonic() + self._timeout
-        buf = bytearray()
-        while b"\n" not in buf:
+        chunks: list[bytes] = []
+        while True:
             if self._stopping:
-                return "err:zygote shutting down"
+                return {"error": "zygote shutting down"}
             if (remaining := deadline - time.monotonic()) <= 0:
-                return "err:worker startup timed out"
-            if self._wait(sock.fileno(), timeout=remaining):
-                if not (chunk := sock.recv(4096)):
+                return {"error": "worker startup timed out"}
+            if self._wait(pipe_r, timeout=remaining):
+                if not (chunk := os.read(pipe_r, 4096)):
                     break
-                buf.extend(chunk)
-        return buf.decode("utf-8", errors="replace").strip()
+                chunks.append(chunk)
+        raw = b"".join(chunks)
+        with suppress(ValueError):
+            result: dict[str, Any] = json.loads(raw)
+            return result
+        return {"error": "worker exited before ready"}
 
     def reload(
-        self,
-        request: _Reload,
-        host: str,
-        port: int,
-        *,
-        close_fds: Sequence[int],
+        self, request: _Reload, *, close_fds: Sequence[int]
     ) -> tuple[int, dict[str, Any]]:
         self._reap()
-        same_port = port != 0 and port == self._active_port
-        parent_sock, child_sock = socket.socketpair()
+        pipe_r, pipe_w = os.pipe()
         sys.stdout.flush()
         sys.stderr.flush()
         pid = os.fork()
@@ -200,33 +179,23 @@ class _Zygote:
                 self._load,
                 self._serve,
                 request,
-                host,
-                port,
-                child_sock,
-                same_port,
-                (*close_fds, self._wake_r, self._wake_w, parent_sock.fileno()),
+                pipe_w,
+                (*close_fds, self._wake_r, self._wake_w, pipe_r),
             )
-        child_sock.close()
+        with suppress(OSError):
+            os.setpgid(pid, pid)
+        os.close(pipe_w)
         self._workers.add(pid)
-        with parent_sock:
-            outcome = self._read_line(parent_sock)
-            if outcome == "loaded":
-                self.stop_active()
-                if not self._stopping:
-                    with suppress(OSError):
-                        parent_sock.sendall(b"g")
-                outcome = self._read_line(parent_sock)
-        if not outcome.startswith("ok:"):
+        try:
+            result = self._read_ready(pipe_r)
+        finally:
+            os.close(pipe_r)
+        if "port" not in result:
             self._stop_pids({pid}, timeout=5.0)
             return 500, {
-                "error": outcome.removeprefix("err:") or "worker exited before ready"
+                "error": str(result.get("error", "worker exited before ready"))
             }
-        bound = int(outcome.removeprefix("ok:"))
-        previous = self._active_pid
-        self._active_pid, self._active_port = pid, bound
-        if previous:
-            _signal(previous, signal.SIGTERM)
-        return 200, {"pid": pid, "host": host, "port": bound}
+        return 200, {"pid": pid, **result}
 
 
 def run(
@@ -252,17 +221,13 @@ def run(
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 5.0
 
-        def address_string(self) -> str:
-            return "unix"
-
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-        def _reply(self, status: int, payload: Mapping[str, Any] | None = None) -> None:
-            body = b"" if payload is None else json.dumps(payload).encode()
+        def _reply(self, status: int, payload: Mapping[str, Any]) -> None:
+            body = json.dumps(payload).encode()
             self.send_response(status)
-            if body:
-                self.send_header("content-type", "application/json")
+            self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -274,10 +239,6 @@ def run(
                 self._reply(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            if self.path == "/stop":
-                zygote.stop_active()
-                self._reply(204)
-                return
             if self.path != "/reload":
                 self._reply(404, {"error": "not found"})
                 return
@@ -286,14 +247,11 @@ def run(
                 if not 0 <= length <= _MAX_BODY:
                     raise ValueError("invalid content-length")
                 request = _Reload.model_validate_json(self.rfile.read(length))
-                host, port = request.resolved()
             except ValueError as error:
                 self._reply(400, {"error": str(error)})
                 return
             status, payload = zygote.reload(
                 request,
-                host,
-                port,
                 close_fds=(server.fileno(), self.connection.fileno()),
             )
             self._reply(status, payload)

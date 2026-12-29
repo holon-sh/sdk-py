@@ -147,25 +147,14 @@ def _configure_telemetry() -> TracerProvider | None:
     return provider
 
 
-def _wildcard_ephemeral() -> socket.socket:
-    if socket.has_dualstack_ipv6():
-        try:
-            return socket.create_server(
-                ("", 0), family=socket.AF_INET6, dualstack_ipv6=True
-            )
-        except OSError:
-            pass
-    return socket.create_server(("0.0.0.0", 0))
-
-
-async def _serve(app: App, *, on_ready: Callable[[int], None] | None = None) -> None:
+async def _serve(
+    app: App, *, on_ready: Callable[[str, int], None] | None = None
+) -> None:
     provider = _configure_telemetry()
-    host = os.environ.get("HOST", "127.0.0.1")
-    port = int(os.environ.get("PORT", "3000"))
     config = uvicorn.Config(
         _asgi(app),
-        host=host,
-        port=port,
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "3000")),
         lifespan="on",
         h11_max_incomplete_event_size=65536,
         access_log=False,
@@ -178,7 +167,8 @@ async def _serve(app: App, *, on_ready: Callable[[int], None] | None = None) -> 
         async def startup(self, sockets: list[socket.socket] | None = None) -> None:
             await super().startup(sockets)
             if self.started and on_ready is not None:
-                on_ready(int(self.servers[0].sockets[0].getsockname()[1]))
+                bound_host, bound_port = self.servers[0].sockets[0].getsockname()[:2]
+                on_ready(str(bound_host), int(bound_port))
 
         async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
             listen = app.server.session_manager.app.get_request_handler(
@@ -190,12 +180,12 @@ async def _serve(app: App, *, on_ready: Callable[[int], None] | None = None) -> 
             if provider is not None:
                 provider.shutdown()
 
-    sockets = [_wildcard_ephemeral()] if host == "" and port == 0 else None
-    try:
-        await Server(config).serve(sockets=sockets)
-    finally:
-        for sock in sockets or ():
-            sock.close()
+    if on_ready is None:
+        await Server(config).serve()
+        return
+    with config.bind_socket() as sock:
+        sock.set_inheritable(False)
+        await Server(config).serve(sockets=[sock])
 
 
 async def serve(app: App) -> None:

@@ -19,10 +19,9 @@ import mimetypes
 import os
 import posixpath
 import re
-import socket
 import sys
 from dataclasses import dataclass
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import quote
 
@@ -45,6 +44,7 @@ import holon._context as _holon_context
 from holon._context import _Request, _request, _valid_caller
 
 if TYPE_CHECKING:
+    import socket
     from collections.abc import Callable, Sequence
 
     from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -103,7 +103,7 @@ def load(entry: str) -> App:
             raise
     else:
         sys.path.insert(0, os.getcwd())
-        name = ".".join(PurePath(entry.removesuffix(".py")).parts)
+        name = ".".join(Path(entry.removesuffix(".py")).parts)
         module = importlib.import_module(name)
     server = getattr(module, "server", None)
     if not isinstance(server, MCPServer):
@@ -171,8 +171,8 @@ async def _serve(
             listen = app.server.session_manager.app.get_request_handler(
                 "subscriptions/listen"
             )
-            if listen is not None and isinstance(listen.handler, ListenHandler):
-                listen.handler.close()
+            if isinstance(handler := getattr(listen, "handler", None), ListenHandler):
+                handler.close()
             await super().shutdown(sockets)
             if provider is not None:
                 provider.shutdown()
@@ -213,13 +213,11 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
-            if platform:
-                _holon_context._serving_on_platform += 1
+            _holon_context._serving_on_platform += platform
             try:
                 await served(scope, receive, send)
             finally:
-                if platform:
-                    _holon_context._serving_on_platform -= 1
+                _holon_context._serving_on_platform -= platform
             return
         headers = scope["headers"]
         scope["headers"] = [

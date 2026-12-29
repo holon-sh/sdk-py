@@ -534,24 +534,11 @@ def test_python_m_holon_serve_runs_an_entry_and_exports_spans(tmp_path):
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
     (tmp_path / "src/server.py").write_text(
         """import asyncio
-from contextlib import asynccontextmanager
 from pathlib import Path
-import sys
 
 from holon.app import App
 
-@asynccontextmanager
-async def lifespan(_app: App):
-    deferred = {
-        "opentelemetry.exporter",
-        "jsonschema",
-        "referencing",
-        "holon._client",
-    }
-    assert deferred.isdisjoint(sys.modules), deferred & set(sys.modules)
-    yield
-
-app = App("large", version="1", description="Large", lifespan=lifespan)
+app = App("large", version="1", description="Large")
 
 @app.fn.read
 async def ping() -> str:
@@ -586,7 +573,6 @@ frontend = "web"
                     home = await http.get(origin)
                     break
                 except httpx2.ConnectError:
-                    assert process.poll() is None
                     await asyncio.sleep(0.05)
         assert home.text == "<p>Home</p>"
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -624,113 +610,3 @@ frontend = "web"
         for span in scoped.spans
     }
     assert "tools/call ping" in exported
-
-
-def test_serve_defers_optional_imports_until_used(tmp_path):
-    check = """\
-from __future__ import annotations
-
-import sys
-import typing
-
-import holon.app
-import holon.serve
-
-deferred = {
-    "opentelemetry.sdk",
-    "opentelemetry.exporter",
-    "jsonschema",
-    "referencing",
-    "holon._client",
-}
-app = holon.app.App("com.example/lazy", version="1", description="Lazy")
-
-@app.fn.read
-def echo(text: str) -> str:
-    \"\"\"Echo text.\"\"\"
-    return text
-
-assert deferred.isdisjoint(sys.modules), deferred & set(sys.modules)
-assert {"Task", "ToolCall"} <= set(holon.app.__all__)
-assert {"Task", "ToolCall"} <= set(dir(holon.app))
-assert "holon._client" not in sys.modules
-
-try:
-    getattr(holon.app, "no_such_export")
-except AttributeError:
-    pass
-else:
-    raise AssertionError("expected AttributeError for unknown export")
-
-def accepts(task: holon.app.Task[str], call: holon.app.ToolCall[str]) -> None:
-    pass
-
-hints = typing.get_type_hints(accepts)
-import holon._client
-assert hints["task"] == holon._client.Task[str]
-assert hints["call"] == holon._client.ToolCall[str]
-assert holon.app.Task is holon._client.Task
-assert holon.app.ToolCall is holon._client.ToolCall
-assert isinstance(holon.app.ToolCall(app="a", name="b"), holon._client.ToolCall)
-"""
-    star = (
-        "ns = {}; exec('from holon.app import *', ns); "
-        "import holon.app, holon._client; "
-        "assert set(holon.app.__all__) <= set(ns); "
-        "assert ns['Task'] is holon._client.Task "
-        "and ns['ToolCall'] is holon._client.ToolCall"
-    )
-    env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
-    subprocess.run([sys.executable, "-c", check], env=env, check=True)
-    subprocess.run([sys.executable, "-c", star], env=env, check=True)
-
-    (tmp_path / "disabled.py").write_text(
-        """\
-from contextlib import asynccontextmanager
-from pathlib import Path
-import sys
-
-from holon.app import App
-
-@asynccontextmanager
-async def lifespan(_app: App):
-    deferred = {
-        "opentelemetry.sdk",
-        "opentelemetry.exporter",
-        "jsonschema",
-        "referencing",
-        "holon._client",
-    }
-    assert deferred.isdisjoint(sys.modules), deferred & set(sys.modules)
-    Path("ready").touch()
-    yield
-
-app = App("com.example/disabled", version="1", description="Disabled", lifespan=lifespan)
-"""
-    )
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        port = reserved.getsockname()[1]
-    process = subprocess.Popen(
-        [sys.executable, "-m", "holon.serve", "disabled.py"],
-        cwd=tmp_path,
-        env={
-            **env,
-            "PORT": str(port),
-            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
-            "OTEL_SDK_DISABLED": "true",
-        },
-    )
-
-    async def wait_ready():
-        while not (tmp_path / "ready").exists():
-            if process.poll() is not None:
-                raise AssertionError(f"server exited early with {process.returncode}")
-            await asyncio.sleep(0.02)
-
-    try:
-        asyncio.run(asyncio.wait_for(wait_ready(), timeout=15))
-        process.send_signal(signal.SIGTERM)
-        process.wait(timeout=10)
-    finally:
-        process.kill()

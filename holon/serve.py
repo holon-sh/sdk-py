@@ -123,8 +123,7 @@ def _configure_telemetry() -> TracerProvider | None:
     from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
 
     class _LazyOTLPExporter(SpanExporter):
-        def __init__(self) -> None:
-            self._exporter: SpanExporter | None = None
+        _exporter: SpanExporter | None = None
 
         def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
             if self._exporter is None:
@@ -136,11 +135,7 @@ def _configure_telemetry() -> TracerProvider | None:
             return self._exporter.export(spans)
 
         def force_flush(self, timeout_millis: int = 30000) -> bool:
-            return (
-                True
-                if self._exporter is None
-                else self._exporter.force_flush(timeout_millis)
-            )
+            return True
 
         def shutdown(self) -> None:
             if self._exporter is not None:

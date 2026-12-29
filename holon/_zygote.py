@@ -163,7 +163,7 @@ def run(
             os.path.realpath(p)
             for p in (
                 *site.getsitepackages(),
-                site.USER_SITE,
+                site.USER_SITE if site.ENABLE_USER_SITE else None,
                 *sysconfig.get_paths().values(),
             )
             if p

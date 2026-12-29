@@ -666,7 +666,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             **os.environ,
             "PYTHONDONTWRITEBYTECODE": "1",
             "G": "inherited",
-            "PYTHONPATH": "oldlib",
+            "PYTHONPATH": f"oldlib{os.pathsep}oldlib",
         }
         process = await asyncio.create_subprocess_exec(
             sys.executable,

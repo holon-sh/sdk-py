@@ -68,14 +68,19 @@ def _base_path() -> tuple[bool, list[str]]:
     has_cwd = sys.path[:1] in ([""], [cwd])
     inherited = _pythonpath(cwd)
     offset = int(has_cwd)
-    if not inherited or sys.path[offset : offset + len(inherited)] != inherited:
+    end = offset
+    limit = min(len(sys.path), offset + len(inherited))
+    keys = set(inherited)
+    while end < limit and sys.path[end] in keys:
+        end += 1
+    if end == offset:
         return has_cwd, sys.path[offset:]
     dirs = [*site.getsitepackages(), *sysconfig.get_paths().values()]
     if site.ENABLE_USER_SITE and site.USER_SITE:
         dirs.append(site.USER_SITE)
     runtime_dirs = {os.path.realpath(p) for p in dirs}
-    kept = [p for p in inherited if os.path.realpath(p) in runtime_dirs]
-    return has_cwd, [*sys.path[offset + len(inherited) :], *kept]
+    kept = [p for p in sys.path[offset:end] if os.path.realpath(p) in runtime_dirs]
+    return has_cwd, [*sys.path[end:], *kept]
 
 
 def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:

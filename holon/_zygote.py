@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import sys
+import time
 import traceback
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, NoReturn
 
 from pydantic import BaseModel, Field
+from pydantic_core import from_json
 
 if TYPE_CHECKING:
     from holon.serve import App
@@ -26,6 +28,7 @@ _PREWARM = (
     "uvicorn.protocols.http.auto",
     "anyio._backends._asyncio",
 )
+_MAX_BODY = 65536
 _EnvKey = Annotated[str, Field(min_length=1, pattern=r"\A[^\x00=]+\z")]
 _EnvValue = Annotated[str, Field(pattern=r"\A[^\x00]*\z")]
 
@@ -37,8 +40,36 @@ class _Request(BaseModel, strict=True, extra="forbid"):
 
 def _flush_std() -> None:
     for stream in (sys.stdout, sys.stderr):
-        with suppress(OSError, ValueError):
+        with suppress(AttributeError, OSError, ValueError):
             stream.flush()
+
+
+def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
+    deadline = time.monotonic() + 5.0
+    conn.settimeout(5.0)
+    raw, fds, flags, _ = socket.recv_fds(conn, _MAX_BODY, 2)
+    try:
+        if not raw or (flags & socket.MSG_CTRUNC):
+            raise ValueError("empty or truncated control message")
+        buf = bytearray(raw)
+        while True:
+            try:
+                parsed = from_json(buf)
+                break
+            except ValueError:
+                from_json(buf, allow_partial="trailing-strings")
+                if len(buf) >= _MAX_BODY or (rem := deadline - time.monotonic()) <= 0:
+                    raise
+                conn.settimeout(rem)
+                if not (chunk := conn.recv(_MAX_BODY - len(buf))):
+                    raise
+                buf.extend(chunk)
+        return _Request.model_validate(parsed), fds
+    except BaseException:
+        for fd in fds:
+            with suppress(OSError):
+                os.close(fd)
+        raise
 
 
 def _worker(
@@ -71,6 +102,10 @@ def _worker(
                 if fd > 2:
                     with suppress(OSError):
                         os.close(fd)
+            if len(fds) >= 1 and sys.stdout is None:
+                sys.stdout = os.fdopen(1, "w", closefd=False)
+            if len(fds) >= 2 and sys.stderr is None:
+                sys.stderr = os.fdopen(2, "w", closefd=False)
             for key, value in env.items():
                 if value is None:
                     os.environ.pop(key, None)
@@ -130,12 +165,8 @@ def run(
                     signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
                     try:
                         with suppress(OSError, ValueError):
-                            conn.settimeout(5.0)
-                            raw, fds, flags, _ = socket.recv_fds(conn, 65536, 2)
+                            req, fds = _read_request(conn)
                             try:
-                                if not raw or (flags & socket.MSG_CTRUNC):
-                                    continue
-                                req = _Request.model_validate_json(raw)
                                 in_handoff = True
                                 _flush_std()
                                 pid = os.fork()

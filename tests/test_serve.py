@@ -637,12 +637,13 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
     async def call_version(port: int) -> str:
         url = f"http://127.0.0.1:{port}/mcp"
         for _ in range(200):
-            with suppress(OSError, httpx2.ConnectError):
+            try:
                 async with Client(url, mode=LATEST_PROTOCOL_VERSION) as client:
                     return (await client.call_tool("version", {})).structured_content[
                         "result"
                     ]
-            await asyncio.sleep(0.02)
+            except* (OSError, httpx2.ConnectError):
+                await asyncio.sleep(0.02)
         raise AssertionError(f"worker on {port} never became ready")
 
     with ExitStack() as stack:
@@ -652,8 +653,14 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             / "z.sock"
         )
         cmd = [sys.executable, "-m", "holon.serve", "--zygote", str(sock)]
-        process = await asyncio.create_subprocess_exec(
+        launch = [
+            sys.executable,
+            "-c",
+            "import os, sys; os.close(1); os.execv(sys.argv[1], sys.argv[1:])",
             *cmd,
+        ]
+        process = await asyncio.create_subprocess_exec(
+            *launch,
             cwd=tmp_path,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "G": "inherited"},
             start_new_session=True,
@@ -667,26 +674,29 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
         stack.callback(cleanup)
 
         def fork_worker(
-            *, ack: bool = True, **extra: str
+            *, ack: bool = True, split: bool = False, **extra: str
         ) -> tuple[int, int, Path, Path]:
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = int(s.getsockname()[1])
             idx = len(workers)
             out_p, err_p = tmp_path / f"out-{idx}", tmp_path / f"err-{idx}"
-            req = {
-                "entry": "server.py",
-                "env": {"HOST": "127.0.0.1", "PORT": str(port), **extra},
-            }
+            raw = json.dumps(
+                {
+                    "entry": "server.py",
+                    "env": {"HOST": "127.0.0.1", "PORT": str(port), **extra},
+                }
+            ).encode()
             with (
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c,
                 out_p.open("wb") as out_f,
                 err_p.open("wb") as err_f,
             ):
                 c.connect(str(sock))
-                socket.send_fds(
-                    c, [json.dumps(req).encode()], [out_f.fileno(), err_f.fileno()]
-                )
+                head, tail = (raw[:12], raw[12:]) if split else (raw, b"")
+                socket.send_fds(c, [head], [out_f.fileno(), err_f.fileno()])
+                if tail:
+                    c.sendall(tail)
                 pid = int(c.makefile().readline())
                 workers.append(pid)
                 if ack:
@@ -734,7 +744,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
 
             (tmp_path / "helper.py").write_text('V = "h2"\n')
             (tmp_path / "server.py").write_text('TAG = "v2"\n' + body)
-            w2, p2, out2, _ = fork_worker(G="warm")
+            w2, p2, out2, _ = fork_worker(split=True, G="warm")
             assert w2 != w1 and await call_version(p2) == "v2:h2:warm"
             assert out2.read_text().strip() == "v2"
 

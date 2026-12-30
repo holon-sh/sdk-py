@@ -92,7 +92,7 @@ class Planner:
 
 APPS = """
 from collections.abc import Mapping as _Mapping
-from typing import overload as _overload
+from typing import overload as _Overload
 from holon._client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own
 from . import billing as _billing, planner as _planner, shop as _shop
 
@@ -119,9 +119,9 @@ class _Apps(_Base):
         )
 
 class _HolonApps(_Apps):
-    @_overload
+    @_Overload
     def with_subject(self) -> _Apps: ...
-    @_overload
+    @_Overload
     def with_subject(self, subject: str, /, *, actor: str | None = None) -> _Apps: ...
     def with_subject(self, *subject: str, actor: str | None = None) -> _Apps:
         return _Apps(self._link.with_subject(*subject, actor=actor))

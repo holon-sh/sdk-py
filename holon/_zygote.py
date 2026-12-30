@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import importlib
 import os
 import signal
@@ -106,6 +107,7 @@ def fork_workers(socket_path: str) -> str:
         raise RuntimeError("holon.serve --zygote requires a POSIX platform.")
     for name in _PREWARM:
         importlib.import_module(name)
+    gc.freeze()
     for stream in (sys.stdout, sys.stderr):
         with suppress(AttributeError, OSError, ValueError):
             stream.flush()

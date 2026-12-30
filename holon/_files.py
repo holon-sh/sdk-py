@@ -456,7 +456,7 @@ async def returned(file: Any) -> CallToolResult:
         raise TypeError(f"returned {type(file).__name__}, not a File")
     name = file.name or "file"
     data = base64.b64encode(await file.read()).decode()
-    media = file.mime_type.strip().lower()
+    media = file.mime_type.split(";", 1)[0].strip().lower()
     block: ImageContent | EmbeddedResource
     if media in _IMAGES:
         said = f"{name} ({media}, {file.size} bytes)"

@@ -255,6 +255,7 @@ async def test_a_returned_raster_image_is_sent_as_image_content():
     async with connect(app) as client:
         for mime, expected_mime in [
             ("image/png", "image/png"),
+            ("image/png; charset=binary", "image/png"),
             ("IMAGE/JPEG", "image/jpeg"),
             ("image/gif", "image/gif"),
             ("image/webp", "image/webp"),
@@ -288,13 +289,12 @@ async def test_a_returned_raster_image_is_sent_as_image_content():
             b"\x89PNG",
         )
 
-        for non_vision in ("image/svg+xml", "image/png; custom=1"):
-            result = await client.tools.call(
-                "render", {"mime": non_vision, "name": "diagram.svg"}
-            )
-            [_, embedded] = result.content
-            assert isinstance(embedded, EmbeddedResource)
-            assert embedded.resource.mime_type == non_vision
+        result = await client.tools.call(
+            "render", {"mime": "image/svg+xml", "name": "diagram.svg"}
+        )
+        [_, embedded] = result.content
+        assert isinstance(embedded, EmbeddedResource)
+        assert embedded.resource.mime_type == "image/svg+xml"
 
 
 @asynchronous

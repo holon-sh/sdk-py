@@ -10,11 +10,10 @@ import socket
 import sys
 import sysconfig
 import time
-import traceback
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Iterable
+from contextlib import suppress
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated
 
 from pydantic import BaseModel, Field
 from pydantic_core import from_json
@@ -75,79 +74,50 @@ def _base_path() -> tuple[bool, list[str]]:
     return has_cwd, [p for p in paths if p not in inherited] + kept
 
 
-@contextmanager
-def _receive(conn: socket.socket) -> Iterator[tuple[_Request, list[int]]]:
+def _receive(conn: socket.socket, fds: list[int]) -> _Request:
     deadline = time.monotonic() + 5.0
     conn.settimeout(5.0)
-    raw, fds, flags, _ = socket.recv_fds(conn, _MAX_BODY, 2)
-    try:
-        if flags & socket.MSG_CTRUNC:
-            raise ValueError("truncated control message")
-        buf = bytearray(raw)
-        while True:
-            try:
-                parsed = from_json(buf)
-                break
-            except ValueError:
-                from_json(buf, allow_partial="trailing-strings")
-                conn.settimeout(deadline - time.monotonic())
-                if not (chunk := conn.recv(_MAX_BODY - len(buf))):
-                    raise
-                buf.extend(chunk)
-        yield _Request.model_validate(parsed), fds
-    finally:
+    raw, received, flags, _ = socket.recv_fds(conn, _MAX_BODY, 2)
+    fds += received
+    if flags & socket.MSG_CTRUNC:
+        raise ValueError("truncated control message")
+    buf = bytearray(raw)
+    while True:
+        try:
+            parsed = from_json(buf)
+            break
+        except ValueError:
+            from_json(buf, allow_partial="trailing-strings")
+            conn.settimeout(deadline - time.monotonic())
+            if not (chunk := conn.recv(_MAX_BODY - len(buf))):
+                raise
+            buf.extend(chunk)
+    return _Request.model_validate(parsed)
+
+
+def _fork(server: socket.socket) -> tuple[_Request, list[int], socket.socket]:
+    """Fork for each request on ``server``, and return only in the children."""
+    while True:
+        conn, _ = server.accept()
+        fds: list[int] = []
+        with suppress(OSError, ValueError):
+            req = _receive(conn, fds)
+            _flush_std()
+            signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+            if os.fork() == 0:
+                return req, fds, conn
+        conn.close()
         _close_fds(fds)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
 
 
-def run(socket_path: str, serve: Callable[[str], None]) -> None:
-    """Pre-import the SDK and fork workers from requests on ``socket_path``."""
+def fork_workers(socket_path: str) -> str:
+    """Pre-import the SDK, fork a worker for each request on ``socket_path``, and return its entry in the worker."""
     if sys.platform == "win32":
         raise RuntimeError("holon.serve --zygote requires a POSIX platform.")
     for name in _PREWARM:
         importlib.import_module(name)
     has_cwd, base_path = _base_path()
-
-    def worker(req: _Request, fds: list[int], conn: socket.socket) -> NoReturn:
-        code = 1
-        try:
-            server.close()
-            os.setsid()
-            for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
-                signal.signal(sig, signal.SIG_DFL)
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
-            conn.settimeout(5.0)
-            conn.sendall(f"{os.getpid()}\n".encode())
-            if conn.recv(1) != b"\x01":
-                os._exit(code)
-            conn.close()
-            try:
-                for target, (name, fd) in enumerate(zip(("stdout", "stderr"), fds), 1):
-                    os.dup2(fd, target)
-                    if getattr(sys, name) is None:
-                        setattr(sys, name, os.fdopen(target, "w", closefd=False))
-                _close_fds(set(fds) - {1, 2})
-                for key, value in (req.env or {}).items():
-                    if value is None:
-                        os.environ.pop(key, None)
-                    else:
-                        os.environ[key] = value
-                if req.cwd is not None:
-                    os.chdir(req.cwd)
-                cwd = _cwd()
-                sys.path[:] = ([cwd] if has_cwd else []) + _pythonpath(cwd) + base_path
-                importlib.invalidate_caches()
-                serve(req.entry)
-                code = 0
-            except SystemExit as exc:
-                code = exc.code if isinstance(exc.code, int) else 1
-            except BaseException:
-                traceback.print_exc()
-                raise
-            finally:
-                _flush_std()
-        finally:
-            os._exit(code)
-
     path = Path(socket_path)
     for sig in _STOP_SIGNALS:
         signal.signal(sig, lambda *_: sys.exit(0))
@@ -161,17 +131,37 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
         inode = path.lstat().st_ino
         server.listen(16)
         try:
-            while True:
-                conn, _ = server.accept()
-                with conn, suppress(OSError, ValueError), _receive(conn) as (req, fds):
-                    _flush_std()
-                    signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
-                    try:
-                        if os.fork() == 0:
-                            worker(req, fds, conn)
-                    finally:
-                        signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
-        finally:
+            req, fds, conn = _fork(server)
+        except BaseException:
             with suppress(OSError):
                 if path.lstat().st_ino == inode:
                     path.unlink()
+            raise
+
+    os.setsid()
+    for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
+        signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+    acked = False
+    with conn, suppress(OSError):
+        conn.settimeout(5.0)
+        conn.sendall(f"{os.getpid()}\n".encode())
+        acked = conn.recv(1) == b"\x01"
+    if not acked:
+        sys.exit(1)
+    for target, (name, fd) in enumerate(zip(("stdout", "stderr"), fds), 1):
+        os.dup2(fd, target)
+        if getattr(sys, name) is None:
+            setattr(sys, name, os.fdopen(target, "w", closefd=False))
+    _close_fds(set(fds) - {1, 2})
+    for key, value in (req.env or {}).items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    if req.cwd is not None:
+        os.chdir(req.cwd)
+    cwd = _cwd()
+    sys.path[:] = ([cwd] if has_cwd else []) + _pythonpath(cwd) + base_path
+    importlib.invalidate_caches()
+    return req.entry

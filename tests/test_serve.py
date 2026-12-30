@@ -764,6 +764,14 @@ def version() -> str:
             w_bad, _, _, err_bad = fork_worker()
             await wait_gone(w_bad)
 
+            (tmp_path / "server.py").write_text(
+                "import atexit, sys\natexit.register(print, 'bye')\nsys.exit('No database')\n"
+            )
+            w_exit, _, out_exit, err_exit = fork_worker()
+            await wait_gone(w_exit)
+            assert out_exit.read_text() == "bye\n"
+            assert err_exit.read_text() == "No database\n"
+
             os.killpg(process.pid, signal.SIGTERM)
             assert await process.wait() == 0
             pgids.discard(process.pid)

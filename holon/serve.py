@@ -410,11 +410,11 @@ def _missing(root: Path | None, raw: str, accept: str) -> Response:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--zygote"]:
+    entry = sys.argv[1]
+    if entry == "--zygote":
         if len(sys.argv) != 3:
             raise SystemExit("Usage: python -m holon.serve --zygote <socket>")
-        from holon._zygote import run
+        from holon._zygote import fork_workers
 
-        run(sys.argv[2], lambda entry: asyncio.run(serve(load(entry))))
-    else:
-        asyncio.run(serve(load(sys.argv[1])))
+        entry = fork_workers(sys.argv[2])
+    asyncio.run(serve(load(entry)))

@@ -14,6 +14,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -21,6 +22,7 @@ from urllib.parse import quote, unquote
 from uuid import uuid4
 
 import anyio
+import pybase64
 from mcp import Client
 from mcp.client.extension import advertise
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
@@ -57,6 +59,14 @@ _FOLDER = re.compile(r"\A(.*[/\\])?([A-Za-z]:)*(\.\.?\Z)?", re.DOTALL)
 
 def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decoded(data: str, lines: bool = False) -> bytes:
+    with suppress(ValueError):
+        return pybase64.b64decode(data, validate=True)
+    if lines:
+        return _decoded("".join(data.split()))
+    return base64.b64decode(data, validate=True)
 
 
 def declared(
@@ -236,7 +246,7 @@ class _FileInput(BaseModel):
 
 def _received(value: Any, info: core_schema.ValidationInfo) -> File:
     sent = _FileInput.model_validate(value)
-    raw = base64.b64decode(sent.data, validate=True)
+    raw = _decoded(sent.data)
     if len(raw) != sent.size:
         raise ValueError(f"the file needs its {sent.size} bytes in data, as base64")
     if isinstance(info.context, Counter) and info.context[sent.id] > 1:
@@ -397,7 +407,7 @@ class Written:
                 value = b64url(hashlib.sha256(raw).digest())
                 sent[key]["digest"] = {"algorithm": "sha-256", "value": value}
                 if raw:
-                    sent[key]["data"] = base64.b64encode(raw).decode()
+                    sent[key]["data"] = pybase64.b64encode_as_string(raw)
         arguments: dict[str, Any] = json.loads(
             self._json, object_hook=lambda v: sent.get(str(v.get("id")), v)
         )
@@ -413,7 +423,7 @@ def downloads(result: CallToolResult) -> list[File]:
             name = unquote(re.split("[?#]", held.uri)[0])
             if isinstance(held, BlobResourceContents):
                 # Some encoders break it into lines.
-                raw = base64.b64decode("".join(held.blob.split()), validate=True)
+                raw = _decoded(held.blob, lines=True)
                 kind = held.mime_type
             else:
                 raw, kind = held.text.encode(), held.mime_type or "text/plain"
@@ -441,7 +451,7 @@ async def returned(file: Any) -> CallToolResult:
     resource = BlobResourceContents(
         uri=f"file:///{quote(name, safe='')}",
         mime_type=file.mime_type,
-        blob=base64.b64encode(await file.read()).decode(),
+        blob=pybase64.b64encode_as_string(await file.read()),
     )
     return CallToolResult(
         content=[

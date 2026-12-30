@@ -33,7 +33,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from pydantic import BaseModel
 from starlette.datastructures import Headers
-from starlette.responses import RedirectResponse
+from starlette.responses import RedirectResponse, Response
 
 from holon._client import App as Dependency
 from holon._client import Link
@@ -330,6 +330,52 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
 
 
 @asynchronous
+async def test_an_app_that_is_not_required_is_called_where_holon_says_it_is(
+    monkeypatch,
+):
+    server, sent = MCPServer("crm"), []
+
+    @server.tool()
+    async def ping() -> str:
+        return "pong"
+
+    def recording(answer):
+        async def recorded(scope, receive, send):
+            if scope["type"] == "http":
+                headers = Headers(scope=scope)
+                url = f"http://{headers['host']}{scope['path']}"
+                who = headers.get("x-holon-subject"), headers.get("authorization")
+                sent.append((scope["method"], url, *who))
+            await answer(scope, receive, send)
+
+        return recorded
+
+    async def holon(scope, receive, send):
+        status = {"/crm/mcp": 307, "/away/mcp": 503}.get(scope["path"], 403)
+        answer = Response(status_code=status, headers={"location": f"{crm}/mcp"})
+        await answer(scope, receive, send)
+
+    async with (
+        served(recording(server.streamable_http_app(stateless_http=True))) as crm,
+        served(recording(holon), lifespan="off") as remote,
+    ):
+        monkeypatch.setenv("HOLON_APPS_URL", remote)
+        monkeypatch.setenv("CRM_MCP_TOKEN", "for the app's own endpoint")
+        apps = index(Link(IDENTITY), {}).act_as("ada")
+        pong = await apps["crm"].tools.call("ping")
+        assert pong.structured_content == {"result": "pong"}
+        assert sent == [
+            ("GET", f"{remote}/crm/mcp", None, None),
+            ("POST", f"{crm}/mcp", "ada", None),
+        ]
+        with pytest.raises(RuntimeError, match="missing is unavailable"):
+            await apps["missing"].tools.call("ping")
+        with pytest.raises(MCPError) as away:
+            await apps["away"].tools.call("ping")
+        assert away.value.status == 503
+
+
+@asynchronous
 async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_request_state():
     authenticated = []
     server = MCPServer("vault")
@@ -556,31 +602,37 @@ def _free_port():
         return reserved.getsockname()[1]
 
 
-def test_python_m_holon_serve_runs_an_entry_and_exports_spans(tmp_path, collector):
+def test_python_m_holon_serve_runs_an_entry_with_arguments_and_exports_spans(
+    tmp_path, collector
+):
     (tmp_path / "src").mkdir()
     (tmp_path / "web").mkdir()
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
     (tmp_path / "src/server.py").write_text(
         """import asyncio
+from argparse import ArgumentParser
 from pathlib import Path
 
 from holon.app import App
 
 app = App("large", version="1", description="Large")
+parser = ArgumentParser()
+parser.add_argument("--workspace")
+workspace = parser.parse_args().workspace
 
 @app.fn.read
 async def ping() -> str:
     \"\"\"Ping slowly.\"\"\"
     Path("started").touch()
     await asyncio.sleep(1.5)
-    return "pong"
+    return workspace
 
 frontend = "web"
 """
     )
     port = _free_port()
     process = subprocess.Popen(
-        [sys.executable, "-m", "holon.serve", "src/server.py"],
+        [sys.executable, "-m", "holon.serve", "src/server.py", "--workspace=legal"],
         cwd=tmp_path,
         env={
             **os.environ,
@@ -618,7 +670,7 @@ frontend = "web"
             process.send_signal(signal.SIGTERM)
             async for _ in subscription:
                 pass
-            assert (await calling).structured_content == {"result": "pong"}
+            assert (await calling).structured_content == {"result": "legal"}
 
     try:
         asyncio.run(asyncio.wait_for(exercise(), timeout=20))
@@ -769,8 +821,8 @@ def version() -> str:
 
             assert "SyntaxError" in (await run_to_exit("def broken(\n"))[1]
             assert await run_to_exit(
-                "import atexit, sys\natexit.register(print, 'bye')\nsys.exit('No database')\n"
-            ) == ("bye\n", "No database\n")
+                "import atexit, sys\natexit.register(print, sys.argv)\nsys.exit('No database')\n"
+            ) == ("['server.py']\n", "No database\n")
 
             os.killpg(process.pid, signal.SIGTERM)
             assert await process.wait() == 0

@@ -77,6 +77,7 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         with pytest.raises(RuntimeError):
             await env.legacy_orders.read(id="good")
         monkeypatch.setenv("LEGACY_ORDERS_MCP_URL", url)
+        assert env["legacy-orders"] is env.legacy_orders
         with pytest.raises(RuntimeError):
             await bound.legacy_orders.read(id="")
         assert await env.legacy_orders.read(id="good") == {"total": 5}

@@ -159,8 +159,8 @@ class RequestContext:
     Attributes:
         principal: The person the request acts for, or ``None`` when nobody is signed in.
         caller: The app that made the request, or ``None`` when no app did. It is also ``None`` when
-            an app whose ``server.json`` says ``reach: person`` acts for the person, through
-            ``with_subject``, on an app that it does not require. Then ``principal.actor`` names it.
+            an app acts for a person, through ``with_subject``, on an app that it does not require.
+            Then ``principal.actor`` names it.
     """
 
     principal: Principal | None

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import fcntl
 import importlib
 import os
-import select
 import signal
 import site
 import socket
@@ -13,9 +11,8 @@ import sys
 import sysconfig
 import time
 import traceback
-from collections.abc import Callable, Iterable
-from contextlib import suppress
-from itertools import takewhile
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -30,8 +27,8 @@ _PREWARM = (
 )
 _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _MAX_BODY = 65536
-_PathStr = Annotated[str, Field(min_length=1, pattern=r"\A[^\x00]+\z")]
-_EnvKey = Annotated[str, Field(min_length=1, pattern=r"\A[^\x00=]+\z")]
+_PathStr = Annotated[str, Field(pattern=r"\A[^\x00]+\z")]
+_EnvKey = Annotated[str, Field(pattern=r"\A[^\x00=]+\z")]
 _EnvValue = Annotated[str, Field(pattern=r"\A[^\x00]*\z")]
 
 
@@ -68,23 +65,18 @@ def _pythonpath(cwd: str) -> list[str]:
 def _base_path() -> tuple[bool, list[str]]:
     cwd = _cwd()
     has_cwd = sys.path[:1] in ([""], [cwd])
+    paths = sys.path[1:] if has_cwd else sys.path
     inherited = _pythonpath(cwd)
-    offset = int(has_cwd)
-    keys = set(inherited)
-    stripped = list(
-        takewhile(keys.__contains__, sys.path[offset : offset + len(inherited)])
-    )
-    if not stripped:
-        return has_cwd, sys.path[offset:]
     dirs = [*site.getsitepackages(), *sysconfig.get_paths().values()]
     if site.ENABLE_USER_SITE and site.USER_SITE:
         dirs.append(site.USER_SITE)
     runtime_dirs = {os.path.realpath(p) for p in dirs}
-    kept = [p for p in stripped if os.path.realpath(p) in runtime_dirs]
-    return has_cwd, [*sys.path[offset + len(stripped) :], *kept]
+    kept = [p for p in paths if p in inherited and os.path.realpath(p) in runtime_dirs]
+    return has_cwd, [p for p in paths if p not in inherited] + kept
 
 
-def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
+@contextmanager
+def _receive(conn: socket.socket) -> Iterator[tuple[_Request, list[int]]]:
     deadline = time.monotonic() + 5.0
     conn.settimeout(5.0)
     raw, fds, flags, _ = socket.recv_fds(conn, _MAX_BODY, 2)
@@ -98,16 +90,13 @@ def _read_request(conn: socket.socket) -> tuple[_Request, list[int]]:
                 break
             except ValueError:
                 from_json(buf, allow_partial="trailing-strings")
-                if len(buf) >= _MAX_BODY or (rem := deadline - time.monotonic()) <= 0:
-                    raise
-                conn.settimeout(rem)
+                conn.settimeout(deadline - time.monotonic())
                 if not (chunk := conn.recv(_MAX_BODY - len(buf))):
                     raise
                 buf.extend(chunk)
-        return _Request.model_validate(parsed), fds
-    except BaseException:
+        yield _Request.model_validate(parsed), fds
+    finally:
         _close_fds(fds)
-        raise
 
 
 def run(socket_path: str, serve: Callable[[str], None]) -> None:
@@ -117,32 +106,23 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
     for name in _PREWARM:
         importlib.import_module(name)
     has_cwd, base_path = _base_path()
-    in_handoff = False
 
-    def reap(*_: object) -> None:
-        if not in_handoff:
-            with suppress(ChildProcessError):
-                while os.waitpid(-1, os.WNOHANG)[0] > 0:
-                    pass
-
-    def worker(
-        req: _Request, fds: list[int], ready_fd: int, drop: tuple[int, ...]
-    ) -> NoReturn:
+    def worker(req: _Request, fds: list[int], conn: socket.socket) -> NoReturn:
         code = 1
         try:
+            server.close()
+            os.setsid()
+            for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
+                signal.signal(sig, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+            conn.settimeout(5.0)
+            conn.sendall(f"{os.getpid()}\n".encode())
+            if conn.recv(1) != b"\x01":
+                os._exit(code)
+            conn.close()
             try:
-                _close_fds(drop)
-                os.setsid()
-                os.write(ready_fd, b"\x01")
-                os.close(ready_fd)
-                for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
-                    signal.signal(sig, signal.SIG_DFL)
-                signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
-                if fds[1:2] == [1]:
-                    fds[1] = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 3)
                 for target, (name, fd) in enumerate(zip(("stdout", "stderr"), fds), 1):
                     os.dup2(fd, target)
-                    os.set_inheritable(target, True)
                     if getattr(sys, name) is None:
                         setattr(sys, name, os.fdopen(target, "w", closefd=False))
                 _close_fds(set(fds) - {1, 2})
@@ -171,7 +151,7 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
     path = Path(socket_path)
     for sig in _STOP_SIGNALS:
         signal.signal(sig, lambda *_: sys.exit(0))
-    signal.signal(signal.SIGCHLD, reap)
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         old_umask = os.umask(0o177)
         try:
@@ -183,41 +163,13 @@ def run(socket_path: str, serve: Callable[[str], None]) -> None:
         try:
             while True:
                 conn, _ = server.accept()
-                with conn, suppress(OSError, ValueError):
-                    req, fds = _read_request(conn)
+                with conn, suppress(OSError, ValueError), _receive(conn) as (req, fds):
+                    _flush_std()
                     signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
-                    close_after: list[int] = []
                     try:
-                        try:
-                            r_fd, w_fd = os.pipe()
-                            close_after.append(r_fd)
-                            fds.append(w_fd)
-                            in_handoff = True
-                            _flush_std()
-                            pid = os.fork()
-                            if pid == 0:
-                                drop = (server.fileno(), conn.fileno(), r_fd)
-                                worker(req, fds[:-1], w_fd, drop)
-                        finally:
-                            _close_fds(fds)
-                        acked = False
-                        try:
-                            poller = select.poll()
-                            poller.register(r_fd, select.POLLIN)
-                            if poller.poll(5000) and os.read(r_fd, 1) == b"\x01":
-                                conn.settimeout(5.0)
-                                conn.sendall(f"{pid}\n".encode())
-                                acked = conn.recv(1) == b"\x01"
-                        finally:
-                            if not acked:
-                                with suppress(OSError):
-                                    os.killpg(pid, signal.SIGKILL)
-                                with suppress(OSError):
-                                    os.kill(pid, signal.SIGKILL)
+                        if os.fork() == 0:
+                            worker(req, fds, conn)
                     finally:
-                        _close_fds(close_after)
-                        in_handoff = False
-                        reap()
                         signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
         finally:
             with suppress(OSError):

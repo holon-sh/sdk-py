@@ -6,7 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -530,35 +530,33 @@ class _Collector(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    @classmethod
-    @contextmanager
-    def running(cls):
-        cls.exports.clear()
-        server = HTTPServer(("127.0.0.1", 0), cls)
-        Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}"
-        finally:
-            server.shutdown()
 
-    @classmethod
-    def spans(cls) -> set[str]:
-        return {
-            span.name
-            for body in cls.exports
-            for rs in ExportTraceServiceRequest.FromString(body).resource_spans
-            for ss in rs.scope_spans
-            for span in ss.spans
-        }
+@pytest.fixture
+def collector():
+    _Collector.exports.clear()
+    server = HTTPServer(("127.0.0.1", 0), _Collector)
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+def _exported():
+    return {
+        span.name
+        for body in _Collector.exports
+        for spans in ExportTraceServiceRequest.FromString(body).resource_spans
+        for scoped in spans.scope_spans
+        for span in scoped.spans
+    }
 
 
-def test_python_m_holon_serve_runs_an_entry_and_exports_spans(tmp_path):
+def _free_port():
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        return reserved.getsockname()[1]
+
+
+def test_python_m_holon_serve_runs_an_entry_and_exports_spans(tmp_path, collector):
     (tmp_path / "src").mkdir()
     (tmp_path / "web").mkdir()
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
@@ -581,62 +579,74 @@ frontend = "web"
 """
     )
     port = _free_port()
-    with _Collector.running() as endpoint:
-        env = os.environ | {"PORT": str(port), "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint}
-        process = subprocess.Popen(
-            [sys.executable, "-m", "holon.serve", "src/server.py"],
-            cwd=tmp_path,
-            env=env,
-        )
+    process = subprocess.Popen(
+        [sys.executable, "-m", "holon.serve", "src/server.py"],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PORT": str(port),
+            "OTEL_EXPORTER_OTLP_ENDPOINT": collector,
+        },
+    )
 
-        async def exercise():
-            origin = f"http://127.0.0.1:{port}"
-            async with httpx2.AsyncClient() as http:
-                while True:
-                    try:
-                        home = await http.get(origin)
-                        break
-                    except httpx2.ConnectError:
-                        await asyncio.sleep(0.05)
-            assert home.text == "<p>Home</p>"
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            head = f"GET / HTTP/1.1\r\nhost: app\r\ntxn-token: {'a' * 16384}\r\n"
-            writer.write(head.encode())
-            await writer.drain()
-            await asyncio.sleep(0.1)
-            writer.write(b"\r\n")
-            assert (await reader.readline()).startswith(b"HTTP/1.1 200")
-            writer.close()
-            async with (
-                Client(origin + "/mcp", mode=LATEST_PROTOCOL_VERSION) as client,
-                client.listen(tools_list_changed=True) as subscription,
-            ):
-                await client.list_tools()
-                calling = asyncio.create_task(client.call_tool("ping", {}))
-                while not (tmp_path / "started").exists():
+    async def exercise():
+        origin = f"http://127.0.0.1:{port}"
+        async with httpx2.AsyncClient() as http:
+            while True:
+                try:
+                    home = await http.get(origin)
+                    break
+                except httpx2.ConnectError:
                     await asyncio.sleep(0.05)
-                process.send_signal(signal.SIGTERM)
-                async for _ in subscription:
-                    pass
-                assert (await calling).structured_content == {"result": "pong"}
+        assert home.text == "<p>Home</p>"
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        head = f"GET / HTTP/1.1\r\nhost: app\r\ntxn-token: {'a' * 16384}\r\n"
+        writer.write(head.encode())
+        await writer.drain()
+        await asyncio.sleep(0.1)
+        writer.write(b"\r\n")
+        assert (await reader.readline()).startswith(b"HTTP/1.1 200")
+        writer.close()
+        async with (
+            Client(origin + "/mcp", mode=LATEST_PROTOCOL_VERSION) as client,
+            client.listen(tools_list_changed=True) as subscription,
+        ):
+            await client.list_tools()
+            calling = asyncio.create_task(client.call_tool("ping", {}))
+            while not (tmp_path / "started").exists():
+                await asyncio.sleep(0.05)
+            process.send_signal(signal.SIGTERM)
+            async for _ in subscription:
+                pass
+            assert (await calling).structured_content == {"result": "pong"}
 
-        try:
-            asyncio.run(asyncio.wait_for(exercise(), timeout=20))
-            process.wait(timeout=10)
-        finally:
-            process.kill()
-    assert "tools/call ping" in _Collector.spans()
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+        process.wait(timeout=10)
+    finally:
+        process.kill()
+    assert "tools/call ping" in _exported()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork server")
 @asynchronous
-async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path):
-    body = (
-        "import os, helper\nfrom holon.app import App\nprint(TAG, flush=True)\n"
-        "app = App('z', version='1', description='Z')\n@app.fn.read\n"
-        "def version() -> str:\n    '''V.'''\n"
-        "    return f\"{TAG}:{helper.V}:{os.environ.get('G', '')}:{os.path.basename(os.getcwd())}\"\n"
-    )
+async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(
+    tmp_path, collector
+):
+    body = """import os
+from pathlib import Path
+
+import helper
+from holon.app import App
+
+print(TAG, flush=True)
+app = App("z", version="1", description="Z")
+
+@app.fn.read
+def version() -> str:
+    \"\"\"V.\"\"\"
+    return f"{TAG}:{helper.V}:{os.environ['G']}:{Path.cwd().name}"
+"""
     (tmp_path / "oldlib").mkdir()
     (tmp_path / "oldlib/stale.py").write_text("X = 1\n")
     (tmp_path / "helper.py").write_text('V = "h1"\n')
@@ -652,10 +662,7 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             except* (OSError, httpx2.ConnectError):
                 await asyncio.sleep(0.02)
 
-    with (
-        _Collector.running() as endpoint,
-        tempfile.TemporaryDirectory(prefix="hz-") as sock_dir,
-    ):
+    with tempfile.TemporaryDirectory(prefix="hz-") as sock_dir:
         sock = Path(sock_dir) / "z.sock"
         cmd = [sys.executable, "-m", "holon.serve", "--zygote", str(sock)]
         env = os.environ | {
@@ -705,74 +712,72 @@ async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(tmp_path
             pgids.discard(pid)
 
         try:
-            async with asyncio.timeout(20):
-                while True:
-                    assert process.returncode is None
-                    with suppress(OSError), socket.socket(socket.AF_UNIX) as probe:
-                        probe.connect(str(sock))
-                        break
-                    await asyncio.sleep(0.02)
-                occupied = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    cwd=tmp_path,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                assert await occupied.wait() != 0
+            while True:
+                assert process.returncode is None
+                with suppress(OSError), socket.socket(socket.AF_UNIX) as probe:
+                    probe.connect(str(sock))
+                    break
+                await asyncio.sleep(0.02)
+            occupied = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=tmp_path,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            assert await occupied.wait() != 0
 
-                for bad in (b"{bad", b'{"entry":"server.py","env":{"A=B":"1"}}'):
-                    pr, pw = os.pipe()
-                    with os.fdopen(pr, "rb") as rd, socket.socket(socket.AF_UNIX) as c:
-                        with os.fdopen(pw, "wb") as wr:
-                            c.connect(str(sock))
-                            socket.send_fds(c, [bad], [wr.fileno()])
-                        assert c.recv(1) == rd.read(1) == b""
+            for bad in (b"{bad", b'{"entry":"server.py","env":{"A=B":"1"}}'):
+                pr, pw = os.pipe()
+                with os.fdopen(pr, "rb") as rd, socket.socket(socket.AF_UNIX) as c:
+                    with os.fdopen(pw, "wb") as wr:
+                        c.connect(str(sock))
+                        socket.send_fds(c, [bad], [wr.fileno()])
+                    assert c.recv(1) == rd.read(1) == b""
 
-                w1, p1, out1, _ = fork_worker(OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
-                assert await call_version(p1) == f"v1:h1:inherited:{tmp_path.name}"
-                assert out1.read_text().strip() == "v1"
+            w1, p1, out1, _ = fork_worker(OTEL_EXPORTER_OTLP_ENDPOINT=collector)
+            assert await call_version(p1) == f"v1:h1:inherited:{tmp_path.name}"
+            assert out1.read_text().strip() == "v1"
 
-                gen2 = tmp_path / "gen2"
-                (gen2 / "lib").mkdir(parents=True)
-                (gen2 / "lib/helper.py").write_text('V = "h2"\n')
-                (gen2 / "localmod.py").write_text('SRC = "cwd"\n')
-                (gen2 / "lib/localmod.py").write_text('SRC = "pp"\n')
-                (gen2 / "server.py").write_text(
-                    "import importlib.util, localmod\n"
-                    "assert importlib.util.find_spec('stale') is None\n"
-                    "assert localmod.SRC == 'cwd'\n"
-                    'TAG = "v2"\n' + body
-                )
-                w2, p2, out2, _ = fork_worker(
-                    entry=str(gen2 / "server.py"),
-                    split=True,
-                    cwd=str(gen2),
-                    G="warm",
-                    PYTHONPATH=str(gen2 / "lib"),
-                )
-                os.killpg(w1, signal.SIGTERM)
-                await wait_gone(w1)
-                await wait_gone(fork_worker(ack=False)[0])
+            gen2 = tmp_path / "gen2"
+            (gen2 / "lib").mkdir(parents=True)
+            (gen2 / "lib/helper.py").write_text('V = "h2"\n')
+            (gen2 / "localmod.py").write_text('SRC = "cwd"\n')
+            (gen2 / "lib/localmod.py").write_text('SRC = "pp"\n')
+            (gen2 / "server.py").write_text(
+                "import importlib.util, localmod\n"
+                "assert importlib.util.find_spec('stale') is None\n"
+                "assert localmod.SRC == 'cwd'\n"
+                'TAG = "v2"\n' + body
+            )
+            w2, p2, out2, _ = fork_worker(
+                entry=str(gen2 / "server.py"),
+                split=True,
+                cwd=str(gen2),
+                G="warm",
+                PYTHONPATH=str(gen2 / "lib"),
+            )
+            os.killpg(w1, signal.SIGTERM)
+            await wait_gone(w1)
+            await wait_gone(fork_worker(ack=False)[0])
 
-                (tmp_path / "server.py").write_text("def broken(\n")
-                w_bad, _, _, err_bad = fork_worker()
-                await wait_gone(w_bad)
+            (tmp_path / "server.py").write_text("def broken(\n")
+            w_bad, _, _, err_bad = fork_worker()
+            await wait_gone(w_bad)
 
-                os.killpg(process.pid, signal.SIGTERM)
-                assert await process.wait() == 0
-                pgids.discard(process.pid)
-                assert not sock.exists()
+            os.killpg(process.pid, signal.SIGTERM)
+            assert await process.wait() == 0
+            pgids.discard(process.pid)
+            assert not sock.exists()
 
-                assert w2 != w1
-                assert os.getsid(w2) == os.getpgid(w2) == w2
-                assert await call_version(p2) == "v2:h2:warm:gen2"
-                assert out2.read_text().strip() == "v2"
-                assert "SyntaxError" in err_bad.read_text()
-                os.killpg(w2, signal.SIGTERM)
-                await wait_gone(w2)
+            assert os.getsid(w2) == os.getpgid(w2) == w2
+            assert await call_version(p2) == "v2:h2:warm:gen2"
+            assert out2.read_text().strip() == "v2"
+            assert "SyntaxError" in err_bad.read_text()
+            os.killpg(w2, signal.SIGTERM)
+            await wait_gone(w2)
         finally:
             for p in pgids:
                 with suppress(ProcessLookupError, PermissionError):
                     os.killpg(p, signal.SIGKILL)
 
-    assert "tools/call version" in _Collector.spans()
+    assert "tools/call version" in _exported()

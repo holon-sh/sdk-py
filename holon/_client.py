@@ -181,6 +181,26 @@ class Link:
         return replace(self, override=override)
 
 
+class _Located(httpx2.AsyncHTTPTransport):
+    """Sends each request to where Holon says that the app is."""
+
+    def __init__(self, unknown: str) -> None:
+        super().__init__(trust_env=False)
+        self._unknown = unknown
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        asked = httpx2.Request("GET", request.url, extensions=request.extensions)
+        answer = await super().handle_async_request(asked)
+        if answer.status_code >= 500:
+            return answer
+        await answer.aclose()
+        if not answer.has_redirect_location:
+            raise RuntimeError(self._unknown)
+        request.url = request.url.join(answer.headers["Location"])
+        request.headers["Host"] = request.url.netloc.decode("ascii")
+        return await super().handle_async_request(request)
+
+
 class _HolonAuth(httpx2.Auth):
     def __init__(self, override: _Identity | None, token: str | None) -> None:
         self._override, self._token = override, token
@@ -221,26 +241,6 @@ class _HolonAuth(httpx2.Auth):
         # Holon reads the trace from the headers, not from the _meta where the MCP SDK puts it.
         propagate.inject(request.headers)
         yield request
-
-
-class _Located(httpx2.AsyncHTTPTransport):
-    """Sends each request to where Holon says that the app is."""
-
-    def __init__(self, unknown: str) -> None:
-        super().__init__(trust_env=False)
-        self._unknown = unknown
-
-    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        asked = httpx2.Request("GET", request.url, extensions=request.extensions)
-        answer = await super().handle_async_request(asked)
-        if answer.status_code >= 500:
-            return answer
-        await answer.aclose()
-        if not answer.has_redirect_location:
-            raise RuntimeError(self._unknown)
-        request.url = request.url.join(answer.headers["Location"])
-        request.headers["Host"] = request.url.netloc.decode("ascii")
-        return await super().handle_async_request(request)
 
 
 async def _decline(

@@ -30,7 +30,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from pydantic import BaseModel
 from starlette.datastructures import Headers
-from starlette.responses import RedirectResponse
+from starlette.responses import RedirectResponse, Response
 
 from holon._client import App as Dependency
 from holon._client import Link
@@ -324,6 +324,52 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
         with pytest.raises(MCPError):
             await Dependency(Link(IDENTITY), "peer").tools.call("ping")
     assert reached == ["/mcp"]
+
+
+@asynchronous
+async def test_an_app_that_is_not_required_is_called_where_holon_says_it_is(
+    monkeypatch,
+):
+    server, sent = MCPServer("crm"), []
+
+    @server.tool()
+    async def ping() -> str:
+        return "pong"
+
+    def recording(answer):
+        async def recorded(scope, receive, send):
+            if scope["type"] == "http":
+                headers = Headers(scope=scope)
+                url = f"http://{headers['host']}{scope['path']}"
+                who = headers.get("x-holon-subject"), headers.get("authorization")
+                sent.append((scope["method"], url, *who))
+            await answer(scope, receive, send)
+
+        return recorded
+
+    async def holon(scope, receive, send):
+        status = {"/crm/mcp": 307, "/away/mcp": 503}.get(scope["path"], 403)
+        answer = Response(status_code=status, headers={"location": f"{crm}/mcp"})
+        await answer(scope, receive, send)
+
+    async with (
+        served(recording(server.streamable_http_app(stateless_http=True))) as crm,
+        served(recording(holon), lifespan="off") as remote,
+    ):
+        monkeypatch.setenv("HOLON_APPS_URL", remote)
+        monkeypatch.setenv("CRM_MCP_TOKEN", "for the app's own endpoint")
+        apps = index(Link(IDENTITY), {}).act_as("ada")
+        pong = await apps["crm"].tools.call("ping")
+        assert pong.structured_content == {"result": "pong"}
+        assert sent == [
+            ("GET", f"{remote}/crm/mcp", None, None),
+            ("POST", f"{crm}/mcp", "ada", None),
+        ]
+        with pytest.raises(RuntimeError, match="missing is unavailable"):
+            await apps["missing"].tools.call("ping")
+        with pytest.raises(MCPError) as away:
+            await apps["away"].tools.call("ping")
+        assert away.value.status == 503
 
 
 @asynchronous

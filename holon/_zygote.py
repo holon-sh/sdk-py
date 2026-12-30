@@ -13,6 +13,7 @@ import sysconfig
 import time
 from collections.abc import Iterable
 from contextlib import suppress
+from importlib.machinery import PathFinder
 from pathlib import Path
 from typing import Annotated
 
@@ -26,6 +27,7 @@ _PREWARM = (
     "anyio._backends._asyncio",
 )
 _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+_SITE_HOOKS = ("sitecustomize", "usercustomize")
 _MAX_BODY = 65536
 _PathStr = Annotated[str, Field(pattern=r"\A[^\x00]+\z")]
 _EnvKey = Annotated[str, Field(pattern=r"\A[^\x00=]+\z")]
@@ -65,6 +67,13 @@ def _base_path() -> list[str]:
     return [p for p in paths if p not in inherited] + kept
 
 
+def _needs_cold_start(launch_path: list[str]) -> bool:
+    """Whether the app has a file that a cold start would import instead of a module that is already loaded."""
+    names = {name.partition(".")[0] for name in sys.modules} - {"__main__"}
+    specs = (PathFinder.find_spec(n, launch_path) for n in names.union(_SITE_HOOKS))
+    return any(spec and spec.origin for spec in specs)
+
+
 def _receive(conn: socket.socket, fds: list[int]) -> _Request:
     deadline = time.monotonic() + 5.0
     conn.settimeout(5.0)
@@ -87,18 +96,38 @@ def _receive(conn: socket.socket, fds: list[int]) -> _Request:
 
 
 def _fork(server: socket.socket) -> tuple[_Request, list[int], socket.socket]:
-    """Fork for each request on ``server``, and return only in the children."""
+    """Fork for each request on ``server``, and return only in the children.
+
+    A worker's connection stays open to send its wait status when it ends, because only its parent can read that.
+    """
+    handled = (*_STOP_SIGNALS, signal.SIGCHLD)
+    workers: dict[int, socket.socket] = {}
+
+    def reap(*_: object) -> None:
+        with suppress(ChildProcessError):
+            while (ended := os.waitpid(-1, os.WNOHANG))[0]:
+                if conn := workers.pop(ended[0], None):
+                    with conn, suppress(OSError):
+                        conn.sendall(f"exit {ended[1]}\n".encode())
+
+    signal.signal(signal.SIGCHLD, reap)
     while True:
         conn, _ = server.accept()
         fds: list[int] = []
-        with suppress(OSError, ValueError):
+        try:
             req = _receive(conn, fds)
-            signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
-            if os.fork() == 0:
+            signal.pthread_sigmask(signal.SIG_BLOCK, handled)
+            pid = os.fork()
+        except (OSError, ValueError):
+            conn.close()
+        else:
+            if pid == 0:
+                for other in workers.values():
+                    other.close()
                 return req, fds, conn
-        conn.close()
+            workers[pid] = conn
         _close_fds(fds)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, handled)
 
 
 def fork_workers(socket_path: str) -> str:
@@ -115,7 +144,6 @@ def fork_workers(socket_path: str) -> str:
     path = Path(socket_path)
     for sig in _STOP_SIGNALS:
         signal.signal(sig, lambda *_: sys.exit(0))
-    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         old_umask = os.umask(0o177)
         server.bind(socket_path)
@@ -130,10 +158,11 @@ def fork_workers(socket_path: str) -> str:
                     path.unlink()
             raise
 
-    os.setsid()
-    for sig in (*_STOP_SIGNALS, signal.SIGCHLD):
-        signal.signal(sig, signal.SIG_DFL)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+    os.setpgid(0, 0)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, (*_STOP_SIGNALS, signal.SIGCHLD))
     acked = False
     with conn, suppress(OSError):
         conn.settimeout(5.0)
@@ -153,6 +182,9 @@ def fork_workers(socket_path: str) -> str:
             os.environ[key] = value
     if req.cwd is not None:
         os.chdir(req.cwd)
-    sys.path[:] = _launch_path() + base_path
     importlib.invalidate_caches()
+    launch_path = _launch_path()
+    if _needs_cold_start(launch_path):
+        os.execv(sys.executable, [sys.executable, "-m", "holon.serve", req.entry])
+    sys.path[:] = launch_path + base_path
     return req.entry

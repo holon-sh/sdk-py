@@ -734,7 +734,9 @@ def version() -> str:
         )
         pgids = {process.pid}
 
-        def fork_worker(*, entry="server.py", ack=True, split=False, cwd=None, **extra):
+        def fork_worker(
+            *, entry="server.py", ack=True, split=False, cwd=None, replies=None, **extra
+        ):
             port = _free_port()
             out_p, err_p = tmp_path / f"out-{port}", tmp_path / f"err-{port}"
             req = {
@@ -751,10 +753,14 @@ def version() -> str:
                 c.connect(str(sock))
                 socket.send_fds(c, [raw[:cut]], [out_f.fileno(), err_f.fileno()])
                 c.sendall(raw[cut:])
-                pid = int(c.makefile().readline())
+                reply = c.makefile()
+                pid = int(reply.readline())
                 pgids.add(pid)
                 if ack:
                     c.sendall(b"\x01")
+                if replies is not None:
+                    c.settimeout(20)
+                    replies.append(reply.readline())
             return pid, port, out_p, err_p
 
         async def wait_gone(pid: int) -> None:
@@ -763,11 +769,15 @@ def version() -> str:
                     await asyncio.sleep(0.02)
             pgids.discard(pid)
 
-        async def run_to_exit(source: str) -> tuple[str, str]:
+        async def run_to_exit(source: str) -> tuple[str, str, int]:
             (tmp_path / "server.py").write_text(source)
-            pid, _, out, err = fork_worker()
+            replies: list[str] = []
+            pid, _, out, err = fork_worker(
+                replies=replies, PYTHONPATH=str(tmp_path)
+            )
             await wait_gone(pid)
-            return out.read_text(), err.read_text()
+            status = os.waitstatus_to_exitcode(int(replies[0].removeprefix("exit ")))
+            return out.read_text(), err.read_text(), status
 
         try:
             while True:
@@ -821,15 +831,35 @@ def version() -> str:
 
             assert "SyntaxError" in (await run_to_exit("def broken(\n"))[1]
             assert await run_to_exit(
-                "import atexit, sys\natexit.register(print, sys.argv)\nsys.exit('No database')\n"
-            ) == ("['server.py']\n", "No database\n")
+                """import atexit, os, signal, sys
+atexit.register(print, sys.argv)
+os.setpgrp()
+try:
+    signal.raise_signal(signal.SIGINT)
+except KeyboardInterrupt:
+    sys.exit("No database")
+"""
+            ) == ("['server.py']\n", "No database\n", 1)
+            assert await run_to_exit(
+                "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"
+            ) == ("", "", -signal.SIGKILL)
+            # As on a cold start, the app's own file wins over a loaded module of that name,
+            # whether the app, the SDK or Python itself imports it.
+            for name, source in (
+                ("html", "import html"),
+                ("secrets", ""),
+                ("sitecustomize", ""),
+            ):
+                own = tmp_path / f"{name}.py"
+                own.write_text("print('own copy')\n")
+                assert (await run_to_exit(source))[0] == "own copy\n"
+                own.unlink()
 
             os.killpg(process.pid, signal.SIGTERM)
             assert await process.wait() == 0
             pgids.discard(process.pid)
             assert not sock.exists()
 
-            assert os.getsid(w2) == os.getpgid(w2) == w2
             assert await call_version(p2) == "v2:h2:warm:gen2"
             assert out2.read_text().strip() == "v2"
             os.killpg(w2, signal.SIGTERM)

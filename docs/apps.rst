@@ -31,7 +31,8 @@ Who a call is for
    says whom it is for, with :meth:`~Apps.with_subject`.
 
    A call made outside any request, such as in the app's ``lifespan`` or a task started there, is the app's own, for
-   nobody.
+   nobody. That includes a thread that the request's work started without its context: ``asyncio.to_thread`` carries
+   the context, and a ``threading.Thread`` may not.
 
    Holon says where each app is in the environment, as ``<NAME>_MCP_URL``, where ``NAME`` is the app's name in capitals
    with ``_`` for ``-``. To run an app without Holon, set it yourself, with a bearer token in ``<NAME>_MCP_TOKEN`` if the

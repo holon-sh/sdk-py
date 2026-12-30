@@ -138,10 +138,7 @@ CHECK = """from typing import Any
 from mcp.types import CallToolResult, ElicitRequestParams, ElicitResult, InputRequiredResult, Tool
 
 from holon.app import (
-    Binding,
-    Caller,
     Cancelled,
-    EgressDestination,
     Event,
     Failed,
     Subscription,
@@ -213,11 +210,6 @@ dynamic = apps.with_subject()["planner"]
 
 async def dispatch() -> ToolResult[object]:
     return await dynamic.tools.call(prepared)
-
-bound: Binding = Binding(
-    env={"DB": Caller("tasks", "production").identifier},
-    egress=[EgressDestination(host="db.internal", ports=[5432])],
-)
 """
 
 # What the types of this package refuse. What the generated ones refuse is the CLI's to test.

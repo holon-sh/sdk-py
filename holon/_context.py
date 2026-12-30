@@ -13,7 +13,7 @@ from typing import Any, Literal, NoReturn, TypeAlias, cast
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 _logger = logging.getLogger(__name__)
@@ -150,18 +150,6 @@ class EgressDestination(BaseModel):
 
     host: str
     ports: list[int]
-
-
-class Binding(BaseModel):
-    """What the ``bind`` tool of a binding provider returns.
-
-    Attributes:
-        env: The environment variables that the bound app gets.
-        egress: The destinations that it may reach.
-    """
-
-    env: dict[str, str] = Field(default_factory=dict)
-    egress: list[EgressDestination] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)

@@ -1,23 +1,17 @@
 from __future__ import annotations
 
 import pytest
-from helpers import asynchronous
-from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 
 from holon.app import (
-    Binding,
     Caller,
-    EgressDestination,
     Principal,
     RequestContext,
     ToolError,
-    context,
     get_context,
 )
-from holon.testing import connect
 
 
 def test_caller_identifier() -> None:
@@ -80,27 +74,3 @@ def test_caller_identifier_and_get_context_reject_invalid_or_reserved_names(
         assert get_context().caller is None
     finally:
         auth_context_var.reset(token)
-
-
-def test_binding_fields_are_optional() -> None:
-    assert Binding().model_dump() == {"env": {}, "egress": []}
-
-
-@asynchronous
-async def test_a_bind_tool_answers_the_calling_app() -> None:
-    server = MCPServer("postgres")
-
-    @server.tool()
-    def bind() -> Binding:
-        return Binding(
-            env={"DATABASE_NAME": context().caller.identifier},
-            egress=[EgressDestination(host="postgres.internal", ports=[5432])],
-        )
-
-    async with connect(server, caller=Caller("tasks", "production")) as tasks:
-        bound = await tasks.tools.call("bind")
-        assert not bound.is_error
-        assert bound.structured_content == {
-            "env": {"DATABASE_NAME": "app_tasks"},
-            "egress": [{"host": "postgres.internal", "ports": [5432]}],
-        }

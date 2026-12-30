@@ -1,9 +1,12 @@
 import asyncio
+import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -577,7 +580,34 @@ class _Collector(BaseHTTPRequestHandler):
         pass
 
 
-def test_python_m_holon_serve_runs_an_entry_with_arguments_and_exports_spans(tmp_path):
+@pytest.fixture
+def collector():
+    _Collector.exports.clear()
+    server = HTTPServer(("127.0.0.1", 0), _Collector)
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+def _exported():
+    return {
+        span.name
+        for body in _Collector.exports
+        for spans in ExportTraceServiceRequest.FromString(body).resource_spans
+        for scoped in spans.scope_spans
+        for span in scoped.spans
+    }
+
+
+def _free_port():
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        return reserved.getsockname()[1]
+
+
+def test_python_m_holon_serve_runs_an_entry_with_arguments_and_exports_spans(
+    tmp_path, collector
+):
     (tmp_path / "src").mkdir()
     (tmp_path / "web").mkdir()
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
@@ -603,18 +633,14 @@ async def ping() -> str:
 frontend = "web"
 """
     )
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        port = reserved.getsockname()[1]
-    collector = HTTPServer(("127.0.0.1", 0), _Collector)
-    Thread(target=collector.serve_forever, daemon=True).start()
+    port = _free_port()
     process = subprocess.Popen(
         [sys.executable, "-m", "holon.serve", "src/server.py", "--workspace=legal"],
         cwd=tmp_path,
         env={
             **os.environ,
             "PORT": str(port),
-            "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{collector.server_port}",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": collector,
         },
     )
 
@@ -654,12 +680,196 @@ frontend = "web"
         process.wait(timeout=10)
     finally:
         process.kill()
-        collector.shutdown()
-    exported = {
-        span.name
-        for body in _Collector.exports
-        for spans in ExportTraceServiceRequest.FromString(body).resource_spans
-        for scoped in spans.scope_spans
-        for span in scoped.spans
-    }
-    assert "tools/call ping" in exported
+    assert "tools/call ping" in _exported()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork server")
+@asynchronous
+async def test_python_m_holon_serve_zygote_reloads_and_isolates_workers(
+    tmp_path, collector
+):
+    body = """import os
+from pathlib import Path
+
+import helper
+from holon.app import App
+
+print(TAG, flush=True)
+app = App("z", version="1", description="Z")
+
+@app.fn.read
+def version() -> str:
+    \"\"\"V.\"\"\"
+    return f"{TAG}:{helper.V}:{os.environ['G']}:{Path.cwd().name}"
+"""
+    (tmp_path / "oldlib").mkdir()
+    (tmp_path / "oldlib/stale.py").write_text("X = 1\n")
+    (tmp_path / "helper.py").write_text('V = "h1"\n')
+    (tmp_path / "server.py").write_text('TAG = "v1"\n' + body)
+
+    async def call_version(port: int) -> str:
+        url = f"http://127.0.0.1:{port}/mcp"
+        while True:
+            try:
+                async with Client(url, mode=LATEST_PROTOCOL_VERSION) as c:
+                    res = await c.call_tool("version", {})
+                    return res.structured_content["result"]
+            except* (OSError, httpx2.ConnectError):
+                await asyncio.sleep(0.02)
+
+    with tempfile.TemporaryDirectory(prefix="hz-") as sock_dir:
+        sock = Path(sock_dir) / "z.sock"
+        cmd = [sys.executable, "-m", "holon.serve", "--zygote", str(sock)]
+        env = os.environ | {
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "G": "inherited",
+            "PYTHONPATH": f"oldlib{os.pathsep}oldlib",
+        }
+        close1 = "import os, sys; os.close(1); os.execv(sys.argv[1], sys.argv[1:])"
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            close1,
+            *cmd,
+            cwd=tmp_path,
+            env=env,
+            start_new_session=True,
+        )
+        pgids = {process.pid}
+
+        def fork_worker(
+            *, entry="server.py", ack=True, split=False, cwd=None, replies=None, **extra
+        ):
+            port = _free_port()
+            out_p, err_p = tmp_path / f"out-{port}", tmp_path / f"err-{port}"
+            req = {
+                "entry": entry,
+                "env": {"HOST": "127.0.0.1", "PORT": str(port), **extra},
+            } | ({"cwd": cwd} if cwd else {})
+            raw = json.dumps(req).encode()
+            cut = 12 if split else len(raw)
+            with (
+                socket.socket(socket.AF_UNIX) as c,
+                out_p.open("wb") as out_f,
+                err_p.open("wb") as err_f,
+            ):
+                c.connect(str(sock))
+                socket.send_fds(c, [raw[:cut]], [out_f.fileno(), err_f.fileno()])
+                c.sendall(raw[cut:])
+                reply = c.makefile()
+                pid = int(reply.readline())
+                pgids.add(pid)
+                if ack:
+                    c.sendall(b"\x01")
+                if replies is not None:
+                    c.settimeout(20)
+                    replies.append(reply.readline())
+            return pid, port, out_p, err_p
+
+        async def wait_gone(pid: int) -> None:
+            with suppress(ProcessLookupError, PermissionError):
+                while not os.killpg(pid, 0):
+                    await asyncio.sleep(0.02)
+            pgids.discard(pid)
+
+        async def run_to_exit(source: str) -> tuple[str, str, int]:
+            (tmp_path / "server.py").write_text(source)
+            replies: list[str] = []
+            pid, _, out, err = fork_worker(
+                replies=replies, PYTHONPATH=str(tmp_path)
+            )
+            await wait_gone(pid)
+            status = os.waitstatus_to_exitcode(int(replies[0].removeprefix("exit ")))
+            return out.read_text(), err.read_text(), status
+
+        try:
+            while True:
+                assert process.returncode is None
+                with suppress(OSError), socket.socket(socket.AF_UNIX) as probe:
+                    probe.connect(str(sock))
+                    break
+                await asyncio.sleep(0.02)
+            assert sock.stat().st_mode & 0o777 == 0o600
+            occupied = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=tmp_path,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            assert await occupied.wait() != 0
+
+            for bad in (b"{bad", b'{"entry":"server.py","env":{"A=B":"1"}}'):
+                pr, pw = os.pipe()
+                with os.fdopen(pr, "rb") as rd, socket.socket(socket.AF_UNIX) as c:
+                    with os.fdopen(pw, "wb") as wr:
+                        c.connect(str(sock))
+                        socket.send_fds(c, [bad], [wr.fileno()])
+                    assert c.recv(1) == rd.read(1) == b""
+
+            w1, p1, out1, _ = fork_worker(OTEL_EXPORTER_OTLP_ENDPOINT=collector)
+            assert await call_version(p1) == f"v1:h1:inherited:{tmp_path.name}"
+            assert out1.read_text().strip() == "v1"
+
+            gen2 = tmp_path / "gen2"
+            (gen2 / "lib").mkdir(parents=True)
+            (gen2 / "lib/helper.py").write_text('V = "h2"\n')
+            (gen2 / "localmod.py").write_text('SRC = "cwd"\n')
+            (gen2 / "lib/localmod.py").write_text('SRC = "pp"\n')
+            (gen2 / "server.py").write_text(
+                "import importlib.util, localmod\n"
+                "assert importlib.util.find_spec('stale') is None\n"
+                "assert localmod.SRC == 'cwd'\n"
+                'TAG = "v2"\n' + body
+            )
+            w2, p2, out2, _ = fork_worker(
+                entry=str(gen2 / "server.py"),
+                split=True,
+                cwd=str(gen2),
+                G="warm",
+                PYTHONPATH=str(gen2 / "lib"),
+            )
+            os.killpg(w1, signal.SIGTERM)
+            await wait_gone(w1)
+            await wait_gone(fork_worker(ack=False)[0])
+
+            assert "SyntaxError" in (await run_to_exit("def broken(\n"))[1]
+            assert await run_to_exit(
+                """import atexit, os, signal, sys
+atexit.register(print, sys.argv)
+os.setpgrp()
+try:
+    signal.raise_signal(signal.SIGINT)
+except KeyboardInterrupt:
+    sys.exit("No database")
+"""
+            ) == ("['server.py']\n", "No database\n", 1)
+            assert await run_to_exit(
+                "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"
+            ) == ("", "", -signal.SIGKILL)
+            # As on a cold start, the app's own file wins over a loaded module of that name,
+            # whether the app, the SDK or Python itself imports it.
+            for name, source in (
+                ("html", "import html"),
+                ("secrets", ""),
+                ("sitecustomize", ""),
+            ):
+                own = tmp_path / f"{name}.py"
+                own.write_text("print('own copy')\n")
+                assert (await run_to_exit(source))[0] == "own copy\n"
+                own.unlink()
+
+            os.killpg(process.pid, signal.SIGTERM)
+            assert await process.wait() == 0
+            pgids.discard(process.pid)
+            assert not sock.exists()
+
+            assert await call_version(p2) == "v2:h2:warm:gen2"
+            assert out2.read_text().strip() == "v2"
+            os.killpg(w2, signal.SIGTERM)
+            await wait_gone(w2)
+        finally:
+            for p in pgids:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(p, signal.SIGKILL)
+
+    assert "tools/call version" in _exported()

@@ -172,7 +172,7 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
         """Return caller owner."""
         return context().owner
 
-    # Simulated waypoint in holon.testing translates for_person/caller and carries inherited identity.
+    # Simulated waypoint in holon.testing translates on_behalf_of/caller and carries inherited identity.
     shop = HolonApp("com.example/shop", version="1", description="Shop")
 
     @shop.fn.read
@@ -194,9 +194,9 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
                 "shop": await contract(shop),
             },
         )
-        assert await apps.for_person("ada").reports.whoami() == "user:https://issuer.test:ada"
-        assert await apps.for_nobody().reports.whoami() == shop_caller.identifier
-        assert await apps.for_person("ada").shop.forward() == "user:https://issuer.test:ada"
+        assert await apps.on_behalf_of("ada").reports.whoami() == "user:https://issuer.test:ada"
+        assert await apps.on_own_behalf().reports.whoami() == shop_caller.identifier
+        assert await apps.on_behalf_of("ada").shop.forward() == "user:https://issuer.test:ada"
 
 
 @asynchronous
@@ -265,9 +265,9 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         async with served(_asgi(App(serving))) as origin:
             for view, expected in [
                 (apps, (None, None, ann, "Bearer secret")),
-                (apps.for_person("bob", actor="  "), ("bob", None, None, "Bearer secret")),
-                (apps.for_person("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
-                (apps.for_nobody().using(timeout=5), nobody),
+                (apps.on_behalf_of("bob", actor="  "), ("bob", None, None, "Bearer secret")),
+                (apps.on_behalf_of("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
+                (apps.on_own_behalf().using(timeout=5), nobody),
                 (explicit, (None, None, None, None)),
             ]:
                 assert (await during(ann, view.peer.ping))[1] == {expected}
@@ -288,10 +288,10 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             assert "identity has expired" in refused.content[0].text
 
             received.clear()
-            await apps.peer.ping()  # In no request, so the app's own.
+            await apps.peer.ping()  # On the platform, but in no request.
             assert received == {nobody}
 
-            bob = apps.for_person("bob")
+            bob = apps.on_behalf_of("bob")
             for ctx_token, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
                 await after(ctx_token, view.peer.ping)
 
@@ -305,9 +305,9 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         assert received == {("bob", None, None, "Bearer secret"), nobody}
 
     with pytest.raises(ValueError):
-        apps.for_person("   ")
+        apps.on_behalf_of("   ")
     with pytest.raises(TypeError):
-        explicit.for_person("bob")
+        explicit.on_behalf_of("bob")
 
 
 @asynchronous
@@ -326,7 +326,7 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
 
 
 @asynchronous
-async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_request_state():
+async def test_callers_on_own_behalf_are_not_authenticated_users_and_do_not_share_request_state():
     authenticated = []
     server = MCPServer("vault")
 
@@ -496,7 +496,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
 
     @app.tool()
     async def fan_out() -> None:
-        for name, reached in [("held", apps), ("own", apps.for_nobody())]:
+        for name, reached in [("held", apps), ("own", apps.on_own_behalf())]:
             kept.append(asyncio.create_task(reached.peer.slow(name=name)))
         await asyncio.wait(kept)
 
@@ -509,7 +509,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
             async with asyncio.timeout(0.3):
                 await Dependency(Link(IDENTITY, bound), "app").tools.call("fan_out")
         held, own = kept
-        with pytest.raises(RuntimeError, match="for_person"):
+        with pytest.raises(RuntimeError, match="on_behalf_of"):
             await held
         assert (await own).structured_content == {"result": "own"}
     assert ended == ["held"]

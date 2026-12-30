@@ -392,7 +392,7 @@ def waypoint(app: App | MCPServer[Any], *, caller: Caller | None = None) -> ASGI
     """Return ``app`` as an ASGI application that takes a request's caller from headers, as Holon states them.
 
     Run it on a local port with uvicorn, and set ``<NAME>_MCP_URL`` to its address, to try the clients of
-    ``holon.apps`` with ``for_person`` and ``for_nobody`` without Holon. Never serve it to anyone: it believes
+    ``holon.apps`` with ``on_behalf_of`` and ``on_own_behalf`` without Holon. Never serve it to anyone: it believes
     whoever a request says it comes from.
 
     Args:

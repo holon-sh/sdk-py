@@ -95,7 +95,7 @@ Page = TypeVar("Page", bound=types.PaginatedResult)
 Item = TypeVar("Item")
 Extra = TypeVar("Extra")
 
-_For: TypeAlias = tuple[str, str | None] | Literal["nobody"]
+_Identity: TypeAlias = tuple[str, str | None] | Literal["app"]
 _Annotations: TypeAlias = Mapping[str, Mapping[str, object]]
 Elicit: TypeAlias = Callable[[types.ElicitRequestParams], Awaitable[types.ElicitResult]]
 
@@ -151,38 +151,38 @@ class ToolCall(dict[str, object], Generic[Output_co]):
 
 @dataclass(frozen=True)
 class Link:
-    """Whom a set of apps is called for, and how it connects."""
+    """Who a set of apps calls as, and how it connects."""
 
     identity: Mapping[str, str]
     bindings: Mapping[str, Binding] | None = None
     _: KW_ONLY
-    whom: _For | None = None
+    override: _Identity | None = None
     timeout: float | None = None
     meta: types.RequestParamsMeta | None = None
     elicit: Elicit | None = None
 
-    def for_person(self, subject: str, actor: str | None = None) -> Link:
-        """Return a link whose calls are for ``subject`` (RFC 8693)."""
+    def on_behalf_of(self, subject: str, actor: str | None = None) -> Link:
+        """Return a link calling on behalf of ``subject`` (RFC 8693)."""
         if not (trimmed := subject.strip()):
-            raise ValueError("for_person requires a non-empty subject")
-        return self._calling_for((trimmed, (actor or "").strip() or None))
+            raise ValueError("on_behalf_of requires a non-empty subject")
+        return self._calling_as((trimmed, (actor or "").strip() or None))
 
-    def for_nobody(self) -> Link:
-        """Return a link whose calls are the application's own, for no person."""
-        return self._calling_for("nobody")
+    def on_own_behalf(self) -> Link:
+        """Return a link calling as this application itself, with no user principal."""
+        return self._calling_as("app")
 
-    def _calling_for(self, whom: _For) -> Link:
+    def _calling_as(self, override: _Identity) -> Link:
         if self.bindings is not None:
             raise TypeError(
-                "for_person and for_nobody are only available on environment-bound apps"
+                "on_behalf_of and on_own_behalf are only available on environment-bound apps"
             )
-        return replace(self, whom=whom)
+        return replace(self, override=override)
 
 
 class _HolonAuth(httpx2.Auth):
-    def __init__(self, whom: _For | None, token: str | None) -> None:
-        self._whom, self._token = whom, token
-        self._request = None if whom is not None else _request.get()
+    def __init__(self, override: _Identity | None, token: str | None) -> None:
+        self._override, self._token = override, token
+        self._request = None if override is not None else _request.get()
 
     def _context_token(self) -> str | None:
         current = self._request
@@ -191,12 +191,12 @@ class _HolonAuth(httpx2.Auth):
         if current.ended or not current.token:
             if current.ended and current.token and current.authenticated:
                 raise RuntimeError(
-                    "Cannot call an environment-bound dependency after its request has ended without for_person(...) or for_nobody()."
+                    "Cannot call an environment-bound dependency after its request has ended without on_behalf_of(...) or on_own_behalf()."
                 )
             return None
         if current.expires_at is not None and time.time() >= current.expires_at:
             _refuse(
-                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with for_person(...) or for_nobody().",
+                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with on_behalf_of(...) or on_own_behalf().",
                 ToolError,
             )
         return current.token
@@ -206,11 +206,11 @@ class _HolonAuth(httpx2.Auth):
     ) -> Generator[httpx2.Request, httpx2.Response, None]:
         if self._token:
             request.headers["Authorization"] = f"Bearer {self._token}"
-        if isinstance(self._whom, tuple):
-            request.headers["X-Holon-Subject"] = self._whom[0]
-            if self._whom[1] is not None:
-                request.headers["X-Holon-Actor"] = self._whom[1]
-        elif self._whom is None and (context_token := self._context_token()):
+        if isinstance(self._override, tuple):
+            request.headers["X-Holon-Subject"] = self._override[0]
+            if self._override[1] is not None:
+                request.headers["X-Holon-Actor"] = self._override[1]
+        elif self._override is None and (context_token := self._context_token()):
             request.headers["Txn-Token"] = context_token
         # Holon reads the trace from the headers, not from the _meta where the MCP SDK puts it.
         propagate.inject(request.headers)
@@ -633,7 +633,7 @@ class _Peer:
         if through_holon and (holon := os.environ.get("HOLON_APPS_URL")):
             # The token is for the app's own endpoint.
             endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
-        auth = _HolonAuth(link.whom, token)
+        auth = _HolonAuth(link.override, token)
         return {"endpoint": endpoint, "http_client": partial(http_client, auth=auth)}
 
     @asynccontextmanager
@@ -642,7 +642,7 @@ class _Peer:
     ) -> AsyncIterator[Transport]:
         binding = self._binding(through_holon=through_holon)
         link = self.link
-        own = link.whom or link.bindings is not None
+        own = link.override or link.bindings is not None
         req = None if own else _request.get()
         refused: list[int] = []
 

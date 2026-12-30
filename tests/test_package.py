@@ -118,10 +118,10 @@ class _Apps(_Base):
         )
 
 class _HolonApps(_Apps):
-    def for_person(self, subject: str, *, actor: str | None = None) -> _Apps:
-        return _Apps(self._link.for_person(subject, actor))
-    def for_nobody(self) -> _Apps:
-        return _Apps(self._link.for_nobody())
+    def on_behalf_of(self, subject: str, *, actor: str | None = None) -> _Apps:
+        return _Apps(self._link.on_behalf_of(subject, actor))
+    def on_own_behalf(self) -> _Apps:
+        return _Apps(self._link.on_own_behalf())
 
 _LINK = _Link({"name": "example.com/planner", "version": "1.2.0"})
 apps = _HolonApps(_LINK)
@@ -157,8 +157,8 @@ async def ask(asked: ElicitRequestParams) -> ElicitResult:
 
 async def run() -> None:
     opened: list[int] = [order["id"] for order in await apps.shop.open(store="sf")]
-    await apps.for_person("bob", actor="demo").shop.open(store="sf")
-    await apps.for_nobody().using(timeout=5).shop.ping()
+    await apps.on_behalf_of("bob", actor="demo").shop.open(store="sf")
+    await apps.on_own_behalf().using(timeout=5).shop.ping()
     await apps.using(meta={"example.com/person": "theo"}, elicit=ask).billing.charge(amount=1.5)
     await create_apps({"shop": {"endpoint": "http://127.0.0.1:1"}}).shop.ping()
     whole: CallToolResult | InputRequiredResult = await apps.shop.tools.call("export", {"store": "sf"})
@@ -190,7 +190,7 @@ async def follow() -> str:
             said = error
         case Cancelled():
             pass
-    stream: WatchStream[list[shop.OrderRow]] = apps.for_nobody().shop.open.watch(store="sf")
+    stream: WatchStream[list[shop.OrderRow]] = apps.on_own_behalf().shop.open.watch(store="sf")
     async with stream as watching:
         async for now in watching:
             opened: list[int] = [order["id"] for order in now]
@@ -224,7 +224,7 @@ REFUSED = {
     "await apps.shop.tools.call(prepared, {'week': 2})": "call-overload",
     "await apps.planner.tools.call('plan.week')": "attr-defined",
     "apps.using(timeout='soon')": "arg-type",
-    "apps.for_nobody().for_person('bob')": "attr-defined",
+    "apps.on_own_behalf().on_behalf_of('bob')": "attr-defined",
     "create_apps({'shop': {'endpoint': 1}})": "typeddict-item",
     "_bad_rows: ToolResult[list[shop.OrderRow]] = await apps.shop.tools.call(open_call)": "assignment",
 }

@@ -574,24 +574,28 @@ class _Collector(BaseHTTPRequestHandler):
         pass
 
 
-def test_python_m_holon_serve_runs_an_entry_and_exports_spans(tmp_path):
+def test_python_m_holon_serve_runs_an_entry_with_arguments_and_exports_spans(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "web").mkdir()
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
     (tmp_path / "src/server.py").write_text(
         """import asyncio
+from argparse import ArgumentParser
 from pathlib import Path
 
 from holon.app import App
 
 app = App("large", version="1", description="Large")
+parser = ArgumentParser()
+parser.add_argument("--workspace")
+workspace = parser.parse_args().workspace
 
 @app.fn.read
 async def ping() -> str:
     \"\"\"Ping slowly.\"\"\"
     Path("started").touch()
     await asyncio.sleep(1.5)
-    return "pong"
+    return workspace
 
 frontend = "web"
 """
@@ -602,7 +606,7 @@ frontend = "web"
     collector = HTTPServer(("127.0.0.1", 0), _Collector)
     Thread(target=collector.serve_forever, daemon=True).start()
     process = subprocess.Popen(
-        [sys.executable, "-m", "holon.serve", "src/server.py"],
+        [sys.executable, "-m", "holon.serve", "src/server.py", "--workspace=legal"],
         cwd=tmp_path,
         env={
             **os.environ,
@@ -640,7 +644,7 @@ frontend = "web"
             process.send_signal(signal.SIGTERM)
             async for _ in subscription:
                 pass
-            assert (await calling).structured_content == {"result": "pong"}
+            assert (await calling).structured_content == {"result": "legal"}
 
     try:
         asyncio.run(asyncio.wait_for(exercise(), timeout=20))

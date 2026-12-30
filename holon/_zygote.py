@@ -185,6 +185,7 @@ def fork_workers(socket_path: str) -> str:
     importlib.invalidate_caches()
     launch_path = _launch_path()
     if _needs_cold_start(launch_path):
-        os.execv(sys.executable, [sys.executable, "-m", "holon.serve", req.entry])
+        # The same command, with the entry in place of `--zygote <socket>`.
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:-2], req.entry])
     sys.path[:] = launch_path + base_path
     return req.entry

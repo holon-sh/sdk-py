@@ -148,7 +148,7 @@ from holon.app import (
     WatchStream,
     Working,
 )
-from holon._client import App, Link, ToolResult
+from holon._client import ToolResult
 from holon._tasks import CreateTaskResult, DetailedTask
 from holon.apps import apps, create_apps, shop
 
@@ -206,7 +206,7 @@ async def follow() -> str:
 open_call = apps.shop.open.prepare(store="sf")
 prepared: ToolCall[CallToolResult] = apps.planner.plan_week.prepare(week=1)
 carried: list[ToolCall[CallToolResult]] = [prepared, apps.shop.ping.prepare()]
-dynamic = App(Link({"name": "example.com/scheduler", "version": "1"}), "planner")
+dynamic = apps.as_app()["planner"]
 
 async def dispatch() -> ToolResult[object]:
     return await dynamic.tools.call(prepared)

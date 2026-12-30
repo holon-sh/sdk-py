@@ -36,6 +36,13 @@ Who a call is for
 
 .. py:class:: Apps
 
+   .. describe:: apps[name]
+
+      Any app of the session by its name, which ``server.json`` need not require. Call its tools by their own names, as
+      in ``apps.act_as(subject)["crm"].tools.call("find", {"q": "tea"})``. Holon lets an app call one that it does not
+      require only for a person, with :meth:`~Apps.act_as`, and only if its ``server.json`` says ``reach: person`` or
+      the ``actor`` it names requires that app.
+
    .. py:method:: act_as(subject, *, actor=None) -> Apps
 
       Return the same apps, called for a person who need not be there, once they have allowed it.

@@ -55,7 +55,8 @@ async def test_prepared_calls_travel_as_data_and_reject_misuse():
         with pytest.raises(TypeError, match="call the function itself"):
             await own.plan_week(week=12)
 
-    assert isinstance(Unread().ping.prepare(week=12), ToolCall) and len(received) == 2
+    assert isinstance(Unread()["a"].ping.prepare(week=12), ToolCall)
+    assert len(received) == 2
 
 
 @asynchronous

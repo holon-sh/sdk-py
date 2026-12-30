@@ -25,14 +25,13 @@ Who a call is for
 .. py:data:: apps
    :type: Apps
 
-   The clients of the apps that this one requires. A call made while the app answers a request is made on behalf of
-   that request's caller: the called app sees the same person, and this app as its ``caller``. That lasts until the
-   request ends, and no longer than its identity, which Holon issues for five minutes. After that, a call from the same
-   work raises unless it says on whose behalf it is made, with :meth:`~Apps.on_behalf_of` or
-   :meth:`~Apps.on_own_behalf`.
+   The clients of the apps that this one requires. A call made while the app answers a request carries that request's
+   caller: the called app sees the same person, and this app as its ``caller``. That lasts until the request ends, and no
+   longer than its identity, which Holon issues for five minutes. After that, a call from the same work raises unless it
+   says whom it is for, with :meth:`~Apps.with_subject`.
 
-   A call made outside any request, such as in the app's ``lifespan`` or a task started there, is made on the app's own
-   behalf.
+   A call made outside any request, such as in the app's ``lifespan`` or a task started there, is the app's own, for
+   nobody.
 
    Holon says where each app is in the environment, as ``<NAME>_MCP_URL``, where ``NAME`` is the app's name in capitals
    with ``_`` for ``-``. To run an app without Holon, set it yourself, with a bearer token in ``<NAME>_MCP_TOKEN`` if the
@@ -40,20 +39,18 @@ Who a call is for
 
 .. py:class:: Apps
 
-   .. py:method:: on_behalf_of(subject, *, actor=None) -> Apps
+   .. py:method:: with_subject() -> Apps
+                  with_subject(subject, /, *, actor=None) -> Apps
 
-      Return the same apps, called on behalf of a person who need not be there, once they have allowed it.
+      Return the same apps, called for a person who need not be there, once they have allowed it.
 
-      :param str subject: The ``principal.subject`` that the app read from an earlier request of theirs, and the subject
-         of `RFC 8693 <https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1>`_. Never take it from an argument.
-      :param str actor: Another app as the RFC's actor, one that lets this app act for it with ``mayAct`` in its
-         ``server.json``.
+      With no argument, they are called by this app itself, for nobody, as calls outside a request already are. Inside a
+      request, use this for an answer that is the same for everyone, and for work that goes on after the request.
 
-   .. py:method:: on_own_behalf() -> Apps
-
-      Return the same apps, called on this app's own behalf, for no person, as calls outside a request already are.
-      Inside a request, use them for an answer that is the same for everyone, and for work that goes on after the
-      request.
+      :param str subject: The ``principal.subject`` that the app read from an earlier request of theirs. Never take it
+         from an argument. An empty subject, or ``None``, raises :exc:`ValueError`.
+      :param str actor: Another app to make the call for, one that lets this app act for it with ``mayAct`` in its
+         ``server.json``. It needs a ``subject``.
 
    .. automethod:: holon._client::Apps.using
 

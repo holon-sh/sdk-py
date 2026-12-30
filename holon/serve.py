@@ -405,4 +405,5 @@ def _missing(root: Path | None, raw: str, accept: str) -> Response:
 
 
 if __name__ == "__main__":
-    asyncio.run(serve(load(sys.argv[1])))
+    del sys.argv[0]
+    asyncio.run(serve(load(sys.argv[0])))

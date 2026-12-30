@@ -30,7 +30,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from pydantic import BaseModel
 from starlette.datastructures import Headers
-from starlette.responses import RedirectResponse
+from starlette.responses import RedirectResponse, Response
 
 from holon._client import App as Dependency
 from holon._client import Link
@@ -172,7 +172,7 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
         """Return caller owner."""
         return context().owner
 
-    # Simulated waypoint in holon.testing translates on_behalf_of/caller and carries inherited identity.
+    # Simulated waypoint in holon.testing translates with_subject/caller and carries inherited identity.
     shop = HolonApp("com.example/shop", version="1", description="Shop")
 
     @shop.fn.read
@@ -194,9 +194,9 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
                 "shop": await contract(shop),
             },
         )
-        assert await apps.on_behalf_of("ada").reports.whoami() == "user:https://issuer.test:ada"
-        assert await apps.on_own_behalf().reports.whoami() == shop_caller.identifier
-        assert await apps.on_behalf_of("ada").shop.forward() == "user:https://issuer.test:ada"
+        assert await apps.with_subject("ada").reports.whoami() == "user:https://issuer.test:ada"
+        assert await apps.with_subject().reports.whoami() == shop_caller.identifier
+        assert await apps.with_subject("ada").shop.forward() == "user:https://issuer.test:ada"
 
 
 @asynchronous
@@ -265,9 +265,9 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         async with served(_asgi(App(serving))) as origin:
             for view, expected in [
                 (apps, (None, None, ann, "Bearer secret")),
-                (apps.on_behalf_of("bob", actor="  "), ("bob", None, None, "Bearer secret")),
-                (apps.on_behalf_of("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
-                (apps.on_own_behalf().using(timeout=5), nobody),
+                (apps.with_subject("bob", actor="  "), ("bob", None, None, "Bearer secret")),
+                (apps.with_subject("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
+                (apps.with_subject().using(timeout=5), nobody),
                 (explicit, (None, None, None, None)),
             ]:
                 assert (await during(ann, view.peer.ping))[1] == {expected}
@@ -291,7 +291,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             await apps.peer.ping()  # On the platform, but in no request.
             assert received == {nobody}
 
-            bob = apps.on_behalf_of("bob")
+            bob = apps.with_subject("bob")
             for ctx_token, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
                 await after(ctx_token, view.peer.ping)
 
@@ -304,10 +304,13 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         ]
         assert received == {("bob", None, None, "Bearer secret"), nobody}
 
-    with pytest.raises(ValueError):
-        apps.on_behalf_of("   ")
+    for subject in (None, "", "   "):
+        with pytest.raises(ValueError):
+            apps.with_subject(subject)
     with pytest.raises(TypeError):
-        explicit.on_behalf_of("bob")
+        apps.with_subject(actor="hr")
+    with pytest.raises(TypeError):
+        explicit.with_subject("bob")
 
 
 @asynchronous
@@ -326,7 +329,53 @@ async def test_a_peer_that_redirects_is_not_followed(monkeypatch):
 
 
 @asynchronous
-async def test_callers_on_own_behalf_are_not_authenticated_users_and_do_not_share_request_state():
+async def test_an_app_that_is_not_required_is_called_where_holon_says_it_is(
+    monkeypatch,
+):
+    server, sent = MCPServer("crm"), []
+
+    @server.tool()
+    async def ping() -> str:
+        return "pong"
+
+    def recording(answer):
+        async def recorded(scope, receive, send):
+            if scope["type"] == "http":
+                headers = Headers(scope=scope)
+                url = f"http://{headers['host']}{scope['path']}"
+                who = headers.get("x-holon-subject"), headers.get("authorization")
+                sent.append((scope["method"], url, *who))
+            await answer(scope, receive, send)
+
+        return recorded
+
+    async def holon(scope, receive, send):
+        status = {"/crm/mcp": 307, "/away/mcp": 503}.get(scope["path"], 403)
+        answer = Response(status_code=status, headers={"location": f"{crm}/mcp"})
+        await answer(scope, receive, send)
+
+    async with (
+        served(recording(server.streamable_http_app(stateless_http=True))) as crm,
+        served(recording(holon), lifespan="off") as remote,
+    ):
+        monkeypatch.setenv("HOLON_APPS_URL", remote)
+        monkeypatch.setenv("CRM_MCP_TOKEN", "for the app's own endpoint")
+        apps = index(Link(IDENTITY), {}).with_subject("ada")
+        pong = await apps["crm"].tools.call("ping")
+        assert pong.structured_content == {"result": "pong"}
+        assert sent == [
+            ("GET", f"{remote}/crm/mcp", None, None),
+            ("POST", f"{crm}/mcp", "ada", None),
+        ]
+        with pytest.raises(RuntimeError, match="missing is unavailable"):
+            await apps["missing"].tools.call("ping")
+        with pytest.raises(MCPError) as away:
+            await apps["away"].tools.call("ping")
+        assert away.value.status == 503
+
+
+@asynchronous
+async def test_callers_without_a_subject_are_not_authenticated_users_and_do_not_share_request_state():
     authenticated = []
     server = MCPServer("vault")
 
@@ -496,7 +545,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
 
     @app.tool()
     async def fan_out() -> None:
-        for name, reached in [("held", apps), ("own", apps.on_own_behalf())]:
+        for name, reached in [("held", apps), ("own", apps.with_subject())]:
             kept.append(asyncio.create_task(reached.peer.slow(name=name)))
         await asyncio.wait(kept)
 
@@ -509,7 +558,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
             async with asyncio.timeout(0.3):
                 await Dependency(Link(IDENTITY, bound), "app").tools.call("fan_out")
         held, own = kept
-        with pytest.raises(RuntimeError, match="on_behalf_of"):
+        with pytest.raises(RuntimeError, match="with_subject"):
             await held
         assert (await own).structured_content == {"result": "own"}
     assert ended == ["held"]
@@ -527,24 +576,28 @@ class _Collector(BaseHTTPRequestHandler):
         pass
 
 
-def test_python_m_holon_serve_runs_an_entry_and_exports_spans(tmp_path):
+def test_python_m_holon_serve_runs_an_entry_with_arguments_and_exports_spans(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "web").mkdir()
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
     (tmp_path / "src/server.py").write_text(
         """import asyncio
+from argparse import ArgumentParser
 from pathlib import Path
 
 from holon.app import App
 
 app = App("large", version="1", description="Large")
+parser = ArgumentParser()
+parser.add_argument("--workspace")
+workspace = parser.parse_args().workspace
 
 @app.fn.read
 async def ping() -> str:
     \"\"\"Ping slowly.\"\"\"
     Path("started").touch()
     await asyncio.sleep(1.5)
-    return "pong"
+    return workspace
 
 frontend = "web"
 """
@@ -555,7 +608,7 @@ frontend = "web"
     collector = HTTPServer(("127.0.0.1", 0), _Collector)
     Thread(target=collector.serve_forever, daemon=True).start()
     process = subprocess.Popen(
-        [sys.executable, "-m", "holon.serve", "src/server.py"],
+        [sys.executable, "-m", "holon.serve", "src/server.py", "--workspace=legal"],
         cwd=tmp_path,
         env={
             **os.environ,
@@ -593,7 +646,7 @@ frontend = "web"
             process.send_signal(signal.SIGTERM)
             async for _ in subscription:
                 pass
-            assert (await calling).structured_content == {"result": "pong"}
+            assert (await calling).structured_content == {"result": "legal"}
 
     try:
         asyncio.run(asyncio.wait_for(exercise(), timeout=20))

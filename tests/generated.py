@@ -88,10 +88,7 @@ def index(link, servers):
                 held = client(link, name, listed, annotations, events)
                 setattr(self, name.replace("-", "_"), held)
 
-        def on_behalf_of(self, subject, *, actor=None):
-            return Index(self._link.on_behalf_of(subject, actor))
-
-        def on_own_behalf(self):
-            return Index(self._link.on_own_behalf())
+        def with_subject(self, *subject, actor=None):
+            return Index(self._link.with_subject(*subject, actor=actor))
 
     return Index(link)

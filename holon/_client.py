@@ -37,6 +37,7 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import quote
 
 import httpx2
 from mcp import Client, Method, types
@@ -161,22 +162,38 @@ class Link:
     meta: types.RequestParamsMeta | None = None
     elicit: Elicit | None = None
 
-    def on_behalf_of(self, subject: str, actor: str | None = None) -> Link:
-        """Return a link calling on behalf of ``subject`` (RFC 8693)."""
-        if not (trimmed := subject.strip()):
-            raise ValueError("on_behalf_of requires a non-empty subject")
-        return self._calling_as((trimmed, (actor or "").strip() or None))
-
-    def on_own_behalf(self) -> Link:
-        """Return a link calling as this application itself, with no user principal."""
-        return self._calling_as("app")
-
-    def _calling_as(self, override: _Identity) -> Link:
+    def with_subject(self, *subject: str, actor: str | None = None) -> Link:
+        """Return a link calling on behalf of ``subject`` (RFC 8693), or without one as this application itself."""
         if self.bindings is not None:
-            raise TypeError(
-                "on_behalf_of and on_own_behalf are only available on environment-bound apps"
-            )
+            raise TypeError("with_subject is only available on environment-bound apps")
+        if len(subject) > 1 or (actor is not None and not subject):
+            raise TypeError("with_subject takes one subject, and an actor only with it")
+        override: _Identity = "app"
+        if subject:
+            if not isinstance(subject[0], str) or not (trimmed := subject[0].strip()):
+                raise ValueError("with_subject requires a non-empty subject")
+            override = trimmed, (actor or "").strip() or None
         return replace(self, override=override)
+
+
+class _Located(httpx2.AsyncHTTPTransport):
+    """Sends each request to where Holon says that the app is."""
+
+    def __init__(self, unknown: str) -> None:
+        super().__init__(trust_env=False)
+        self._unknown = unknown
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        asked = httpx2.Request("GET", request.url, extensions=request.extensions)
+        answer = await super().handle_async_request(asked)
+        if answer.status_code >= 500:
+            return answer
+        await answer.aclose()
+        if not answer.has_redirect_location:
+            raise RuntimeError(self._unknown)
+        request.url = request.url.join(answer.headers["Location"])
+        request.headers["Host"] = request.url.netloc.decode("ascii")
+        return await super().handle_async_request(request)
 
 
 class _HolonAuth(httpx2.Auth):
@@ -191,12 +208,12 @@ class _HolonAuth(httpx2.Auth):
         if current.ended or not current.token:
             if current.ended and current.token and current.authenticated:
                 raise RuntimeError(
-                    "Cannot call an environment-bound dependency after its request has ended without on_behalf_of(...) or on_own_behalf()."
+                    "Cannot call an environment-bound dependency after its request has ended without with_subject(...)."
                 )
             return None
         if current.expires_at is not None and time.time() >= current.expires_at:
             _refuse(
-                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with on_behalf_of(...) or on_own_behalf().",
+                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer must use with_subject(...).",
                 ToolError,
             )
         return current.token
@@ -625,14 +642,17 @@ class _Peer:
                 raise RuntimeError(f"Dependency {self.name} has no binding.")
             return {"http_client": http_client, **link.bindings[self.name]}
         prefix = self.name.upper().replace("-", "_") + "_MCP_"
-        if not (endpoint := os.environ.get(prefix + "URL")):
-            raise RuntimeError(
-                f"Dependency {self.name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
-            )
+        unknown = f"Dependency {self.name} is unavailable ({prefix}URL). Set the endpoint or supply a binding."
+        endpoint = os.environ.get(prefix + "URL")
         token = os.environ.get(prefix + "TOKEN") or None
-        if through_holon and (holon := os.environ.get("HOLON_APPS_URL")):
+        holon = os.environ.get("HOLON_APPS_URL")
+        if holon and (through_holon or not endpoint):
+            if not through_holon:
+                http_client = partial(http_client, transport=_Located(unknown))
             # The token is for the app's own endpoint.
-            endpoint, token = f"{holon.rstrip('/')}/{self.name}/mcp", None
+            endpoint, token = f"{holon.rstrip('/')}/{quote(self.name, safe='')}/mcp", None
+        if not endpoint:
+            raise RuntimeError(unknown)
         auth = _HolonAuth(link.override, token)
         return {"endpoint": endpoint, "http_client": partial(http_client, auth=auth)}
 
@@ -1003,6 +1023,8 @@ class Unread:
     def __getattr__(self, name: str) -> Any:
         return self
 
+    __getitem__ = __getattr__
+
     def __call__(self, /, *arguments: object, **named: object) -> Any:
         return self
 
@@ -1015,6 +1037,13 @@ class Apps:
 
     def __init__(self, link: Link) -> None:
         self._link = link
+
+    def __getitem__(self, name: str) -> App:
+        """Return any app of the session by its name, which ``server.json`` need not require."""
+        for app in vars(self).values():
+            if isinstance(app, App) and app._name == name:
+                return app
+        return App(self._link, name)
 
     def using(
         self,

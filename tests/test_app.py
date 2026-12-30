@@ -882,8 +882,8 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
             apps,
             bound,
             apps.using(timeout=5),
-            apps.on_behalf_of("ada"),
-            apps.on_own_behalf().using(timeout=5),
+            apps.with_subject("ada"),
+            apps.with_subject().using(timeout=5),
         ):
             catalog = view.catalog
             for call in [

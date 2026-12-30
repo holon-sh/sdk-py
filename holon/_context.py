@@ -103,8 +103,8 @@ class Principal:
         client_id: The OAuth client the person signed in through.
         scopes: The OAuth scopes the request was granted.
         claims: What the identity provider says of the person, such as ``claims.get("name")``.
-        actor: The ``act`` claim of RFC 8693: who acts for the person, such as an app that called
-            with ``on_behalf_of``.
+        actor: The ``act`` claim of RFC 8693: who acts for the person, such as an app that used
+            ``with_subject``.
     """
 
     issuer: str
@@ -171,8 +171,8 @@ class RequestContext:
     Attributes:
         principal: The person the request acts for, or ``None`` when nobody is signed in.
         caller: The app that made the request, or ``None`` when no app did. It is also ``None`` when
-            an app whose ``server.json`` says ``reach: person`` acts for the person, with ``on_behalf_of``,
-            on an app that it does not require. Then ``principal.actor`` names it.
+            an app whose ``server.json`` says ``reach: person`` acts for the person, through
+            ``with_subject``, on an app that it does not require. Then ``principal.actor`` names it.
     """
 
     principal: Principal | None
@@ -255,7 +255,7 @@ class _Request:
         if scope.cancelled_caught:
             raise RuntimeError(
                 "The request that this call was made for is over, so the call was ended. "
-                "Work that outlives its request must call with on_behalf_of(...) or on_own_behalf()."
+                "Work that outlives its request must use with_subject(...)."
             )
 
     def end(self, *, hung_up: bool) -> None:

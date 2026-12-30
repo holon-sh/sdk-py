@@ -41,7 +41,6 @@ from starlette.datastructures import Headers
 from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-import holon._context as _holon_context
 from holon._context import _Request, _request, _valid_caller
 
 if TYPE_CHECKING:
@@ -198,11 +197,7 @@ def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
-            _holon_context._serving_on_platform += platform
-            try:
-                await served(scope, receive, send)
-            finally:
-                _holon_context._serving_on_platform -= platform
+            await served(scope, receive, send)
             return
         headers = scope["headers"]
         scope["headers"] = [

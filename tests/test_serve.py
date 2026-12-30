@@ -288,9 +288,8 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             assert "identity has expired" in refused.content[0].text
 
             received.clear()
-            with pytest.raises(RuntimeError):  # On the platform, but in no request.
-                await apps.peer.ping()
-            assert not received
+            await apps.peer.ping()  # On the platform, but in no request.
+            assert received == {nobody}
 
             bob = apps.act_as("bob")
             for ctx_token, view in [(ann, apps), (ann, bob), (anonymous, apps)]:

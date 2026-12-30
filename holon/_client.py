@@ -53,7 +53,6 @@ from opentelemetry import propagate
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypeVar
 
-import holon._context as _holon_context
 from holon import _errors, _events, _tasks
 from holon._context import (
     _RANK,
@@ -209,10 +208,6 @@ class _HolonAuth(httpx2.Auth):
     def _context_token(self) -> str | None:
         current = self._request
         if current is None:
-            if _holon_context._serving_on_platform > 0:
-                raise RuntimeError(
-                    "Cannot call an environment-bound dependency outside an active request without act_as(...) or as_app()."
-                )
             return None
         if current.ended or not current.token:
             if current.ended and current.token and current.authenticated:

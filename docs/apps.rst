@@ -27,8 +27,11 @@ Who a call is for
 
    The clients of the apps that this one requires. A call made while the app answers a request carries that request's
    caller: the called app sees the same person, and this app as its ``caller``. That lasts until the request ends, and no
-   longer than its identity, which Holon issues for five minutes. After that, and outside a request, such as on a timer,
-   a call raises unless it says whom it is for, with :meth:`~Apps.act_as` or :meth:`~Apps.as_app`.
+   longer than its identity, which Holon issues for five minutes. After that, a call from the same work raises unless it
+   says whom it is for, with :meth:`~Apps.act_as` or :meth:`~Apps.as_app`.
+
+   A call made outside any request, such as in the app's ``lifespan`` or a task started there, is the app's own, for
+   nobody.
 
    Holon says where each app is in the environment, as ``<NAME>_MCP_URL``, where ``NAME`` is the app's name in capitals
    with ``_`` for ``-``. To run an app without Holon, set it yourself, with a bearer token in ``<NAME>_MCP_TOKEN`` if the
@@ -47,7 +50,8 @@ Who a call is for
 
    .. py:method:: as_app() -> Apps
 
-      Return the same apps, called by this app itself, for nobody. Watch and subscribe in the background with these.
+      Return the same apps, called by this app itself, for nobody, as calls outside a request already are. Inside a
+      request, use them for an answer that is the same for everyone, and for work that goes on after the request.
 
    .. automethod:: holon._client::Apps.using
 
@@ -84,7 +88,7 @@ Functions
 
    .. code-block:: python
 
-      async for price in apps.as_app().shop.price_of.watch(item="tea"):
+      async for price in apps.shop.price_of.watch(item="tea"):
           print(price["cents"])
 
 .. currentmodule:: holon.app
@@ -150,7 +154,7 @@ Events
 
 .. code-block:: python
 
-   order_placed = apps.as_app().shop.order_placed
+   order_placed = apps.shop.order_placed
    since = load_cursor() or await order_placed.now(store="main")
    async for event in order_placed.subscribe(store="main", since=since):
        print(event.data["item"])

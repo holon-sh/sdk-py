@@ -163,6 +163,7 @@ async def serve(app: App) -> None:
         host=os.environ.get("HOST", "127.0.0.1"),
         port=int(os.environ.get("PORT", "3000")),
         lifespan="on",
+        http="h11",
         h11_max_incomplete_event_size=65536,
         access_log=False,
         proxy_headers=False,

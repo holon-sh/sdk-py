@@ -581,6 +581,7 @@ def test_python_m_holon_serve_runs_an_entry_with_arguments_and_exports_spans(tmp
     (tmp_path / "src").mkdir()
     (tmp_path / "web").mkdir()
     (tmp_path / "web/index.html").write_text("<p>Home</p>")
+    (tmp_path / "httptools.py").write_text("raise RuntimeError('h11 must parse requests')")
     (tmp_path / "src/server.py").write_text(
         """import asyncio
 from argparse import ArgumentParser

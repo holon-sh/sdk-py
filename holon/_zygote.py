@@ -43,35 +43,25 @@ def _close_fds(fds: Iterable[int]) -> None:
             os.close(fd)
 
 
-def _flush_std() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        with suppress(AttributeError, OSError, ValueError):
-            stream.flush()
-
-
-def _cwd() -> str:
+def _launch_path() -> list[str]:
+    cwd = ""
     with suppress(OSError):
-        return os.getcwd()
-    return ""
+        cwd = os.getcwd()
+    paths = [] if sys.flags.safe_path else [cwd]
+    if not sys.flags.ignore_environment and (raw := os.environ.get("PYTHONPATH")):
+        paths += [os.path.normpath(os.path.join(cwd, p)) for p in raw.split(os.pathsep)]
+    return paths
 
 
-def _pythonpath(cwd: str) -> list[str]:
-    if sys.flags.ignore_environment or not (raw := os.environ.get("PYTHONPATH")):
-        return []
-    return [os.path.abspath(p) if p else cwd for p in raw.split(os.pathsep)]
-
-
-def _base_path() -> tuple[bool, list[str]]:
-    cwd = _cwd()
-    has_cwd = sys.path[:1] in ([""], [cwd])
-    paths = sys.path[1:] if has_cwd else sys.path
-    inherited = _pythonpath(cwd)
+def _base_path() -> list[str]:
+    start = 0 if sys.flags.safe_path else 1
+    paths, inherited = sys.path[start:], _launch_path()[start:]
     dirs = [*site.getsitepackages(), *sysconfig.get_paths().values()]
-    if site.ENABLE_USER_SITE and site.USER_SITE:
-        dirs.append(site.USER_SITE)
+    if site.ENABLE_USER_SITE:
+        dirs.append(site.getusersitepackages())
     runtime_dirs = {os.path.realpath(p) for p in dirs}
     kept = [p for p in paths if p in inherited and os.path.realpath(p) in runtime_dirs]
-    return has_cwd, [p for p in paths if p not in inherited] + kept
+    return [p for p in paths if p not in inherited] + kept
 
 
 def _receive(conn: socket.socket, fds: list[int]) -> _Request:
@@ -102,7 +92,6 @@ def _fork(server: socket.socket) -> tuple[_Request, list[int], socket.socket]:
         fds: list[int] = []
         with suppress(OSError, ValueError):
             req = _receive(conn, fds)
-            _flush_std()
             signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
             if os.fork() == 0:
                 return req, fds, conn
@@ -117,17 +106,18 @@ def fork_workers(socket_path: str) -> str:
         raise RuntimeError("holon.serve --zygote requires a POSIX platform.")
     for name in _PREWARM:
         importlib.import_module(name)
-    has_cwd, base_path = _base_path()
+    for stream in (sys.stdout, sys.stderr):
+        with suppress(AttributeError, OSError, ValueError):
+            stream.flush()
+    base_path = _base_path()
     path = Path(socket_path)
     for sig in _STOP_SIGNALS:
         signal.signal(sig, lambda *_: sys.exit(0))
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         old_umask = os.umask(0o177)
-        try:
-            server.bind(socket_path)
-        finally:
-            os.umask(old_umask)
+        server.bind(socket_path)
+        os.umask(old_umask)
         inode = path.lstat().st_ino
         server.listen(16)
         try:
@@ -161,7 +151,6 @@ def fork_workers(socket_path: str) -> str:
             os.environ[key] = value
     if req.cwd is not None:
         os.chdir(req.cwd)
-    cwd = _cwd()
-    sys.path[:] = ([cwd] if has_cwd else []) + _pythonpath(cwd) + base_path
+    sys.path[:] = _launch_path() + base_path
     importlib.invalidate_caches()
     return req.entry

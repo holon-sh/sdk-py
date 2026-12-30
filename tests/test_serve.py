@@ -711,6 +711,12 @@ def version() -> str:
                     await asyncio.sleep(0.02)
             pgids.discard(pid)
 
+        async def run_to_exit(source: str) -> tuple[str, str]:
+            (tmp_path / "server.py").write_text(source)
+            pid, _, out, err = fork_worker()
+            await wait_gone(pid)
+            return out.read_text(), err.read_text()
+
         try:
             while True:
                 assert process.returncode is None
@@ -718,6 +724,7 @@ def version() -> str:
                     probe.connect(str(sock))
                     break
                 await asyncio.sleep(0.02)
+            assert sock.stat().st_mode & 0o777 == 0o600
             occupied = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=tmp_path,
@@ -760,17 +767,10 @@ def version() -> str:
             await wait_gone(w1)
             await wait_gone(fork_worker(ack=False)[0])
 
-            (tmp_path / "server.py").write_text("def broken(\n")
-            w_bad, _, _, err_bad = fork_worker()
-            await wait_gone(w_bad)
-
-            (tmp_path / "server.py").write_text(
+            assert "SyntaxError" in (await run_to_exit("def broken(\n"))[1]
+            assert await run_to_exit(
                 "import atexit, sys\natexit.register(print, 'bye')\nsys.exit('No database')\n"
-            )
-            w_exit, _, out_exit, err_exit = fork_worker()
-            await wait_gone(w_exit)
-            assert out_exit.read_text() == "bye\n"
-            assert err_exit.read_text() == "No database\n"
+            ) == ("bye\n", "No database\n")
 
             os.killpg(process.pid, signal.SIGTERM)
             assert await process.wait() == 0
@@ -780,7 +780,6 @@ def version() -> str:
             assert os.getsid(w2) == os.getpgid(w2) == w2
             assert await call_version(p2) == "v2:h2:warm:gen2"
             assert out2.read_text().strip() == "v2"
-            assert "SyntaxError" in err_bad.read_text()
             os.killpg(w2, signal.SIGTERM)
             await wait_gone(w2)
         finally:

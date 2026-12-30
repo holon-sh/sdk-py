@@ -1049,6 +1049,9 @@ class Apps:
 
     def __getitem__(self, name: str) -> App:
         """Return any app of the session by its name, which ``server.json`` need not require."""
+        for app in vars(self).values():
+            if isinstance(app, App) and app._name == name:
+                return app
         return App(self._link, name)
 
     def using(

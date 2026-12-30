@@ -92,6 +92,7 @@ class Planner:
 
 APPS = """
 from collections.abc import Mapping as _Mapping
+from typing import overload as _Overload
 from holon._client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own
 from . import billing as _billing, planner as _planner, shop as _shop
 
@@ -118,10 +119,12 @@ class _Apps(_Base):
         )
 
 class _HolonApps(_Apps):
-    def act_as(self, subject: str, *, actor: str | None = None) -> _Apps:
-        return _Apps(self._link.act_as(subject, actor))
-    def as_app(self) -> _Apps:
-        return _Apps(self._link.as_app())
+    @_Overload
+    def with_subject(self) -> _Apps: ...
+    @_Overload
+    def with_subject(self, subject: str, /, *, actor: str | None = None) -> _Apps: ...
+    def with_subject(self, *subject: str, actor: str | None = None) -> _Apps:
+        return _Apps(self._link.with_subject(*subject, actor=actor))
 
 _LINK = _Link({"name": "example.com/planner", "version": "1.2.0"})
 apps = _HolonApps(_LINK)
@@ -157,8 +160,8 @@ async def ask(asked: ElicitRequestParams) -> ElicitResult:
 
 async def run() -> None:
     opened: list[int] = [order["id"] for order in await apps.shop.open(store="sf")]
-    await apps.act_as("bob", actor="demo").shop.open(store="sf")
-    await apps.as_app().using(timeout=5).shop.ping()
+    await apps.with_subject("bob", actor="demo").shop.open(store="sf")
+    await apps.with_subject().using(timeout=5).shop.ping()
     await apps.using(meta={"example.com/person": "theo"}, elicit=ask).billing.charge(amount=1.5)
     await create_apps({"shop": {"endpoint": "http://127.0.0.1:1"}}).shop.ping()
     whole: CallToolResult | InputRequiredResult = await apps.shop.tools.call("export", {"store": "sf"})
@@ -190,7 +193,7 @@ async def follow() -> str:
             said = error
         case Cancelled():
             pass
-    stream: WatchStream[list[shop.OrderRow]] = apps.as_app().shop.open.watch(store="sf")
+    stream: WatchStream[list[shop.OrderRow]] = apps.with_subject().shop.open.watch(store="sf")
     async with stream as watching:
         async for now in watching:
             opened: list[int] = [order["id"] for order in now]
@@ -206,7 +209,7 @@ async def follow() -> str:
 open_call = apps.shop.open.prepare(store="sf")
 prepared: ToolCall[CallToolResult] = apps.planner.plan_week.prepare(week=1)
 carried: list[ToolCall[CallToolResult]] = [prepared, apps.shop.ping.prepare()]
-dynamic = apps.as_app()["planner"]
+dynamic = apps.with_subject()["planner"]
 
 async def dispatch() -> ToolResult[object]:
     return await dynamic.tools.call(prepared)
@@ -224,7 +227,8 @@ REFUSED = {
     "await apps.shop.tools.call(prepared, {'week': 2})": "call-overload",
     "await apps.planner.tools.call('plan.week')": "attr-defined",
     "apps.using(timeout='soon')": "arg-type",
-    "apps.as_app().act_as('bob')": "attr-defined",
+    "apps.with_subject().with_subject('bob')": "attr-defined",
+    "apps.with_subject(None)": "call-overload",
     "create_apps({'shop': {'endpoint': 1}})": "typeddict-item",
     "_bad_rows: ToolResult[list[shop.OrderRow]] = await apps.shop.tools.call(open_call)": "assignment",
 }

@@ -163,21 +163,17 @@ class Link:
     meta: types.RequestParamsMeta | None = None
     elicit: Elicit | None = None
 
-    def act_as(self, subject: str, actor: str | None = None) -> Link:
-        """Return a link calling on behalf of ``subject`` (RFC 8693)."""
-        if not (trimmed := subject.strip()):
-            raise ValueError("act_as requires a non-empty subject")
-        return self._calling_as((trimmed, (actor or "").strip() or None))
-
-    def as_app(self) -> Link:
-        """Return a link calling as this application itself, with no user principal."""
-        return self._calling_as("app")
-
-    def _calling_as(self, override: _Identity) -> Link:
+    def with_subject(self, *subject: str, actor: str | None = None) -> Link:
+        """Return a link calling on behalf of ``subject`` (RFC 8693), or without one as this application itself."""
         if self.bindings is not None:
-            raise TypeError(
-                "act_as and as_app are only available on environment-bound apps"
-            )
+            raise TypeError("with_subject is only available on environment-bound apps")
+        if len(subject) > 1 or (actor is not None and not subject):
+            raise TypeError("with_subject takes one subject, and an actor only with it")
+        override: _Identity = "app"
+        if subject:
+            if not isinstance(subject[0], str) or not (trimmed := subject[0].strip()):
+                raise ValueError("with_subject requires a non-empty subject")
+            override = trimmed, (actor or "").strip() or None
         return replace(self, override=override)
 
 
@@ -211,18 +207,18 @@ class _HolonAuth(httpx2.Auth):
         if current is None:
             if _holon_context._serving_on_platform > 0:
                 raise RuntimeError(
-                    "Cannot call an environment-bound dependency outside an active request without act_as(...) or as_app()."
+                    "Cannot call an environment-bound dependency outside an active request without with_subject(...)."
                 )
             return None
         if current.ended or not current.token:
             if current.ended and current.token and current.authenticated:
                 raise RuntimeError(
-                    "Cannot call an environment-bound dependency after its request has ended without act_as(...) or as_app()."
+                    "Cannot call an environment-bound dependency after its request has ended without with_subject(...)."
                 )
             return None
         if current.expires_at is not None and time.time() >= current.expires_at:
             _refuse(
-                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with act_as(...) or as_app().",
+                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer must use with_subject(...).",
                 ToolError,
             )
         return current.token

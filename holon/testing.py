@@ -444,6 +444,7 @@ async def connect(
     server, offered = (app.server, app._tools) if isinstance(app, App) else (app, {})
     asgi = _asgi(ServeApp(server), platform=True)
     failure: BaseException | None = None
+    _context._serving_on_platform += 1
     try:
         async with server.session_manager.run():
             try:
@@ -451,5 +452,6 @@ async def connect(
             except BaseException as error:  # noqa: BLE001
                 failure = error
     finally:
+        _context._serving_on_platform -= 1
         if failure is not None:
             raise failure

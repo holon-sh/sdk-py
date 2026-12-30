@@ -266,6 +266,7 @@ class _Request:
 
 
 _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None)
+_serving_on_platform: int = 0
 
 
 _Effect: TypeAlias = Literal["read", "write", "destructive"]

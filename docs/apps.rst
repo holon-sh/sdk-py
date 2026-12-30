@@ -27,12 +27,8 @@ Who a call is for
 
    The clients of the apps that this one requires. A call made while the app answers a request carries that request's
    caller: the called app sees the same person, and this app as its ``caller``. That lasts until the request ends, and no
-   longer than its identity, which Holon issues for five minutes. After that, a call from the same work raises unless it
-   says whom it is for, with :meth:`~Apps.with_subject`.
-
-   A call made outside any request, such as in the app's ``lifespan`` or a task started there, is the app's own, for
-   nobody. That includes a thread that the request's work started without its context: ``asyncio.to_thread`` carries
-   the context, and a ``threading.Thread`` may not.
+   longer than its identity, which Holon issues for five minutes. After that, and outside a request, such as on a timer,
+   a call raises unless it says whom it is for, with :meth:`~Apps.with_subject`.
 
    Holon says where each app is in the environment, as ``<NAME>_MCP_URL``, where ``NAME`` is the app's name in capitals
    with ``_`` for ``-``. To run an app without Holon, set it yourself, with a bearer token in ``<NAME>_MCP_TOKEN`` if the
@@ -45,8 +41,9 @@ Who a call is for
 
       Return the same apps, called for a person who need not be there, once they have allowed it.
 
-      With no argument, they are called by this app itself, for nobody, as calls outside a request already are. Inside a
-      request, use this for an answer that is the same for everyone, and for work that goes on after the request.
+      With no argument, they are called by this app itself, for nobody. Use this outside a request, such as to watch or
+      subscribe in the background, and inside one for an answer that is the same for everyone or for work that goes on
+      after the request.
 
       :param str subject: The ``principal.subject`` that the app read from an earlier request of theirs. Never take it
          from an argument. An empty subject, or ``None``, raises :exc:`ValueError`.
@@ -88,7 +85,7 @@ Functions
 
    .. code-block:: python
 
-      async for price in apps.shop.price_of.watch(item="tea"):
+      async for price in apps.with_subject().shop.price_of.watch(item="tea"):
           print(price["cents"])
 
 .. currentmodule:: holon.app
@@ -154,7 +151,7 @@ Events
 
 .. code-block:: python
 
-   order_placed = apps.shop.order_placed
+   order_placed = apps.with_subject().shop.order_placed
    since = load_cursor() or await order_placed.now(store="main")
    async for event in order_placed.subscribe(store="main", since=since):
        print(event.data["item"])

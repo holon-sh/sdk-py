@@ -392,7 +392,7 @@ def waypoint(app: App | MCPServer[Any], *, caller: Caller | None = None) -> ASGI
     """Return ``app`` as an ASGI application that takes a request's caller from headers, as Holon states them.
 
     Run it on a local port with uvicorn, and set ``<NAME>_MCP_URL`` to its address, to try the clients of
-    ``holon.apps`` with ``act_as`` and ``as_app`` without Holon. Never serve it to anyone: it believes
+    ``holon.apps`` with ``for_person`` and ``for_nobody`` without Holon. Never serve it to anyone: it believes
     whoever a request says it comes from.
 
     Args:
@@ -444,7 +444,6 @@ async def connect(
     server, offered = (app.server, app._tools) if isinstance(app, App) else (app, {})
     asgi = _asgi(ServeApp(server), platform=True)
     failure: BaseException | None = None
-    _context._serving_on_platform += 1
     try:
         async with server.session_manager.run():
             try:
@@ -452,6 +451,5 @@ async def connect(
             except BaseException as error:  # noqa: BLE001
                 failure = error
     finally:
-        _context._serving_on_platform -= 1
         if failure is not None:
             raise failure

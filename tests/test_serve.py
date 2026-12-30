@@ -172,7 +172,7 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
         """Return caller owner."""
         return context().owner
 
-    # Simulated waypoint in holon.testing translates act_as/caller and carries inherited identity.
+    # Simulated waypoint in holon.testing translates for_person/caller and carries inherited identity.
     shop = HolonApp("com.example/shop", version="1", description="Shop")
 
     @shop.fn.read
@@ -194,9 +194,9 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
                 "shop": await contract(shop),
             },
         )
-        assert await apps.act_as("ada").reports.whoami() == "user:https://issuer.test:ada"
-        assert await apps.as_app().reports.whoami() == shop_caller.identifier
-        assert await apps.act_as("ada").shop.forward() == "user:https://issuer.test:ada"
+        assert await apps.for_person("ada").reports.whoami() == "user:https://issuer.test:ada"
+        assert await apps.for_nobody().reports.whoami() == shop_caller.identifier
+        assert await apps.for_person("ada").shop.forward() == "user:https://issuer.test:ada"
 
 
 @asynchronous
@@ -265,9 +265,9 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         async with served(_asgi(App(serving))) as origin:
             for view, expected in [
                 (apps, (None, None, ann, "Bearer secret")),
-                (apps.act_as("bob", actor="  "), ("bob", None, None, "Bearer secret")),
-                (apps.act_as("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
-                (apps.as_app().using(timeout=5), nobody),
+                (apps.for_person("bob", actor="  "), ("bob", None, None, "Bearer secret")),
+                (apps.for_person("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
+                (apps.for_nobody().using(timeout=5), nobody),
                 (explicit, (None, None, None, None)),
             ]:
                 assert (await during(ann, view.peer.ping))[1] == {expected}
@@ -288,11 +288,10 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
             assert "identity has expired" in refused.content[0].text
 
             received.clear()
-            with pytest.raises(RuntimeError):  # On the platform, but in no request.
-                await apps.peer.ping()
-            assert not received
+            await apps.peer.ping()  # In no request, so the app's own.
+            assert received == {nobody}
 
-            bob = apps.act_as("bob")
+            bob = apps.for_person("bob")
             for ctx_token, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
                 await after(ctx_token, view.peer.ping)
 
@@ -306,9 +305,9 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         assert received == {("bob", None, None, "Bearer secret"), nobody}
 
     with pytest.raises(ValueError):
-        apps.act_as("   ")
+        apps.for_person("   ")
     with pytest.raises(TypeError):
-        explicit.act_as("bob")
+        explicit.for_person("bob")
 
 
 @asynchronous
@@ -497,7 +496,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
 
     @app.tool()
     async def fan_out() -> None:
-        for name, reached in [("held", apps), ("own", apps.as_app())]:
+        for name, reached in [("held", apps), ("own", apps.for_nobody())]:
             kept.append(asyncio.create_task(reached.peer.slow(name=name)))
         await asyncio.wait(kept)
 
@@ -510,7 +509,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
             async with asyncio.timeout(0.3):
                 await Dependency(Link(IDENTITY, bound), "app").tools.call("fan_out")
         held, own = kept
-        with pytest.raises(RuntimeError, match="act_as"):
+        with pytest.raises(RuntimeError, match="for_person"):
             await held
         assert (await own).structured_content == {"result": "own"}
     assert ended == ["held"]

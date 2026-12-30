@@ -114,7 +114,7 @@ async def test_a_subscription_starts_from_now_and_resumes_from_event_cursor(
             await anext(placed)
 
         # Positional form: subscribe(since, store=...)
-        async with apps.as_app().shop.order_placed.subscribe(saved, store="sf") as again:
+        async with apps.for_nobody().shop.order_placed.subscribe(saved, store="sf") as again:
             assert [(await anext(again)).data["item"] for _ in range(2)] == [
                 "milk",
                 "jam",

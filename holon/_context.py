@@ -104,7 +104,7 @@ class Principal:
         scopes: The OAuth scopes the request was granted.
         claims: What the identity provider says of the person, such as ``claims.get("name")``.
         actor: The ``act`` claim of RFC 8693: who acts for the person, such as an app that called
-            with ``act_as``.
+            with ``for_person``.
     """
 
     issuer: str
@@ -171,7 +171,7 @@ class RequestContext:
     Attributes:
         principal: The person the request acts for, or ``None`` when nobody is signed in.
         caller: The app that made the request, or ``None`` when no app did. It is also ``None`` when
-            an app whose ``server.json`` says ``reach: person`` acts for the person, with ``act_as``,
+            an app whose ``server.json`` says ``reach: person`` acts for the person, with ``for_person``,
             on an app that it does not require. Then ``principal.actor`` names it.
     """
 
@@ -255,7 +255,7 @@ class _Request:
         if scope.cancelled_caught:
             raise RuntimeError(
                 "The request that this call was made for is over, so the call was ended. "
-                "Work that outlives its request must call with act_as(...) or as_app()."
+                "Work that outlives its request must call with for_person(...) or for_nobody()."
             )
 
     def end(self, *, hung_up: bool) -> None:
@@ -266,7 +266,6 @@ class _Request:
 
 
 _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None)
-_serving_on_platform: int = 0
 
 
 _Effect: TypeAlias = Literal["read", "write", "destructive"]

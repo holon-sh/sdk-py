@@ -311,7 +311,7 @@ class Warehouse:
 
 
 @asynchronous
-async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
+async def test_a_test_calls_a_function_with_its_own_types():
     opened = []
 
     @contextlib.asynccontextmanager
@@ -404,9 +404,6 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
 
         async with connect(shop, principal={"subject": "bob"}) as bob:
             assert await bob.call(relay) == {"value": "eve mail"}
-        monkeypatch.setenv("PEER_MCP_URL", "http://127.0.0.1:1/mcp")
-        with pytest.raises(RuntimeError, match="outside an active request"):
-            await Dependency(Link(identity), "peer").tools.call("ping")
         with pytest.raises(ValueError, match="Holon names an app"):
             await ada.as_(None, caller=Caller("com.example/mail", "s1")).call(who)
     assert opened == [app, "closed"]
@@ -885,8 +882,8 @@ async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypat
             apps,
             bound,
             apps.using(timeout=5),
-            apps.act_as("ada"),
-            apps.as_app().using(timeout=5),
+            apps.for_person("ada"),
+            apps.for_nobody().using(timeout=5),
         ):
             catalog = view.catalog
             for call in [

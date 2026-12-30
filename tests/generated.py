@@ -88,10 +88,10 @@ def index(link, servers):
                 held = client(link, name, listed, annotations, events)
                 setattr(self, name.replace("-", "_"), held)
 
-        def act_as(self, subject, *, actor=None):
-            return Index(self._link.act_as(subject, actor))
+        def for_person(self, subject, *, actor=None):
+            return Index(self._link.for_person(subject, actor))
 
-        def as_app(self):
-            return Index(self._link.as_app())
+        def for_nobody(self):
+            return Index(self._link.for_nobody())
 
     return Index(link)

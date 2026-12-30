@@ -141,7 +141,7 @@ class Caller:
 
 
 class EgressDestination(BaseModel):
-    """An outbound TCP destination that a bound app may reach.
+    """An outbound TCP destination that an app may reach.
 
     Attributes:
         host: The host.
@@ -159,7 +159,7 @@ class RequestContext:
     Attributes:
         principal: The person the request acts for, or ``None`` when nobody is signed in.
         caller: The app that made the request, or ``None`` when no app did. It is also ``None`` when
-            an app whose ``server.json`` says ``reach: person`` acts for the person, through
+            an app that declares ``App(reach="person")`` acts for the person, through
             ``with_subject``, on an app that it does not require. Then ``principal.actor`` names it.
     """
 

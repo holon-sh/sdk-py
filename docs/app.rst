@@ -12,6 +12,10 @@ The app
 .. autoclass:: App
    :members: changed, server
 
+.. autoclass:: Setting
+
+.. autoclass:: Requirement
+
 Functions
 ---------
 

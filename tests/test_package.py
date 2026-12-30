@@ -355,8 +355,21 @@ async def lifespan(app: App) -> AsyncIterator[str]:
     yield app.server.name
 
 
-App("com.example/stock", version="1", description="Stock", lifespan=lifespan)
-App()
+App(
+    "com.example/stock",
+    version="1",
+    description="Stock",
+    settings=[{"name": "API_KEY", "isSecret": True}],
+    requires={"shop": {}, "audit": {"mayAct": True}},
+    lifespan=lifespan,
+)
+App(
+    "com.example/stock",
+    version="1",
+    description="Stock",
+    settings=[{"name": "API_KEY", "secret": True}],  # type: ignore[typeddict-item]
+)
+App("com.example/stock")  # type: ignore[call-arg]
 
 
 async def check_types() -> None:

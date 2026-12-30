@@ -4,14 +4,12 @@ import functools
 import importlib
 import json
 import re
-import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from functools import partial
 from operator import attrgetter, methodcaller
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
@@ -30,6 +28,7 @@ from mcp.types import (
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     ElicitationCapability,
     ElicitResult,
+    Icon,
     InputRequiredResult,
     UrlElicitationCapability,
 )
@@ -51,6 +50,7 @@ from holon._client import Link
 from holon.app import (
     App,
     Caller,
+    EgressDestination,
     InputRequired,
     Principal,
     RequestContext,
@@ -621,66 +621,66 @@ def test_a_question_says_something():
             blank()
 
 
-ORDERS = {
-    "name": "com.example/orders",
-    "version": "1.2.3",
-    "description": "Customer orders",
-    "title": "Orders",
-    "websiteUrl": "https://orders.example",
-}
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+@asynchronous
+async def test_an_app_tells_its_clients_what_it_declares(mode):
+    async def told(app):
+        async with Client(app.server, mode=mode) as client:
+            info = client.server_info.model_dump(by_alias=True, exclude_none=True)
+            return info, client.server_capabilities.extensions
 
-
-def test_an_app_reads_its_metadata_from_server_json(tmp_path):
-    def metadata(files, given="", entry="server.py"):
-        root = Path(tempfile.mkdtemp(dir=tmp_path))
-        (root / entry).parent.mkdir(parents=True, exist_ok=True)
-        (root / entry).write_text(f"from holon.app import App\napp = App({given})\n")
-        for name, content in files.items():
-            text = content if isinstance(content, str) else json.dumps(content)
-            (root / name).write_text(text)
-        server = load(str(root / entry)).server
-        return {
-            "name": server.name,
-            "version": server.version,
-            "description": server.description,
-            "title": server.title,
-            "websiteUrl": server.website_url,
-        }
-
-    untitled = {"title": None, "websiteUrl": None}
-    own = {"name": "com.example/own", "version": "9", "description": "Own"}
-    for files, given, entry, expected in [
-        ({"server.json": ORDERS}, "", "server.py", ORDERS),
-        ({"server.json": ORDERS}, "", "src/orders/core.py", ORDERS),
-        (
-            {"server.json": ORDERS, "src/server.json": own},
-            "",
-            "src/server.py",
-            {**own, **untitled},
-        ),
-        (
-            {"server.json": ORDERS},
-            "'com.example/own', version='9'",
-            "server.py",
-            {**ORDERS, "name": "com.example/own", "version": "9"},
-        ),
-        (
-            {"server.json": {**ORDERS, "title": " ", "websiteUrl": 123}},
-            "",
-            "server.py",
-            {**ORDERS, **untitled},
-        ),
-    ]:
-        assert metadata(files, given, entry) == expected
-    for files, given, entry, refusal in [
-        ({}, "", "server.py", "name, version, description"),
-        ({"server.json": {**ORDERS, "version": ""}}, "", "server.py", "empty version,"),
-        ({"server.json": ORDERS}, "version=' '", "server.py", "empty version,"),
-        ({"server.json": "{"}, "", "server.py", "not valid JSON"),
-        ({"server.json": "[]"}, "", "server.py", "must contain a JSON object"),
-    ]:
-        with pytest.raises((TypeError, ValueError), match=refusal):
-            metadata(files, given, entry)
+    orders = {
+        "name": "com.example/orders",
+        "version": "0.1.0",
+        "description": "Orders",
+    }
+    icon = {"src": "https://orders.example/icon.png", "mimeType": "image/png"}
+    settings = [
+        {
+            "name": "DATABASE_URL",
+            "description": "The database.",
+            "isRequired": True,
+            "isSecret": True,
+        },
+        {"name": "DATABASE_LIMIT", "default": "30"},
+    ]
+    requires = {
+        "stock": {},
+        "audit": {"mayAct": True},
+        "hf": {"url": "https://huggingface.co/mcp"},
+        "billing": {"name": "io.github.acme/billing", "version": "1.2.0"},
+    }
+    app = offering(
+        title="Orders",
+        website_url="https://orders.example",
+        icons=[Icon(src=icon["src"], mime_type=icon["mimeType"])],
+        settings=settings,
+        egress=[EgressDestination(host="{DATABASE_HOST}", ports=[5432, 6432])],
+        reach="person",
+        requires=requires,
+        bindings=["postgres"],
+        well_known=["oauth-protected-resource"],
+    )
+    assert await told(app) == (
+        {
+            **orders,
+            "title": "Orders",
+            "websiteUrl": "https://orders.example",
+            "icons": [icon],
+        },
+        {
+            "sh.holon/app": {
+                "settings": settings,
+                "egress": [{"host": "{DATABASE_HOST}", "ports": [5432, 6432]}],
+                "reach": "person",
+                "requires": requires,
+                "bindings": ["postgres"],
+                "wellKnown": ["oauth-protected-resource"],
+            }
+        },
+    )
+    assert await told(offering()) == (orders, None)
+    assert await told(offering(egress=[])) == (orders, {"sh.holon/app": {"egress": []}})
 
 
 def test_an_app_that_would_miss_a_function_is_refused(tmp_path, monkeypatch):

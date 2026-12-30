@@ -40,8 +40,7 @@ can call a declared function like any other, in the thread it is in, unless the 
 Bindings
 --------
 
-An app that hands out resources, such as databases, declares a function named ``bind`` that returns a :class:`Binding`.
-
-.. autoclass:: Binding
+An app that hands out resources, such as databases, declares a function named ``bind``. It returns the environment
+variables under ``env``, named in its return type, and the destinations that the bound app may reach under ``egress``.
 
 .. autoclass:: EgressDestination

@@ -52,7 +52,6 @@ from holon._app import App, Question, ask
 from holon._client import Task, ToolCall
 from holon._context import (
     AddressClaims,
-    Binding,
     Caller,
     EgressDestination,
     IdentityClaims,
@@ -82,7 +81,6 @@ __all__ = [
     "Accept",
     "AddressClaims",
     "App",
-    "Binding",
     "Caller",
     "Cancelled",
     "Completed",

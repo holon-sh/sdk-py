@@ -28,12 +28,14 @@ from mcp.server.extension import Extension
 from mcp.server.mcpserver.tools import Tool
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    AudioContent,
     BlobResourceContents,
     CallToolResult,
     ClientCapabilities,
     DiscoverRequest,
     DiscoverResult,
     EmbeddedResource,
+    ImageContent,
     ServerCapabilities,
     TextContent,
 )
@@ -52,6 +54,8 @@ from holon._errors import FnError
 EXTENSION = "io.modelcontextprotocol/files"
 FILES = advertise(EXTENSION)
 _CHUNK = 1 << 16
+_IMAGES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_NAME_META = "sh.holon/name"
 # Folders and Windows drives, and a name that is itself a folder.
 _FOLDER = re.compile(r"\A(.*[/\\])?([A-Za-z]:)*(\.\.?\Z)?", re.DOTALL)
 
@@ -405,20 +409,33 @@ class Written:
         return arguments, ready
 
 
+def _decode_base64(encoded: str) -> bytes:
+    # Some encoders break it into lines.
+    return base64.b64decode("".join(encoded.split()), validate=True)
+
+
 def downloads(result: CallToolResult) -> list[File]:
-    """Return the files in a tool's result: its embedded resources."""
+    """Return the files in a tool's result: its embedded resources, images, and audio."""
     files: list[File] = []
     for part in result.content:
         if isinstance(part, EmbeddedResource):
             held = part.resource
             name = unquote(re.split("[?#]", held.uri)[0])
             if isinstance(held, BlobResourceContents):
-                # Some encoders break it into lines.
-                raw = base64.b64decode("".join(held.blob.split()), validate=True)
-                kind = held.mime_type
+                raw, kind = _decode_base64(held.blob), held.mime_type
             else:
                 raw, kind = held.text.encode(), held.mime_type or "text/plain"
             files.append(File(raw, name=name, mime_type=kind))
+        elif isinstance(part, (ImageContent, AudioContent)):
+            meta = part.meta if isinstance(part.meta, Mapping) else {}
+            named = meta.get(_NAME_META)
+            files.append(
+                File(
+                    _decode_base64(part.data),
+                    name=named if isinstance(named, str) else None,
+                    mime_type=part.mime_type,
+                )
+            )
     return files
 
 
@@ -438,18 +455,22 @@ async def returned(file: Any) -> CallToolResult:
     if not isinstance(file, File):
         raise TypeError(f"returned {type(file).__name__}, not a File")
     name = file.name or "file"
-    said = f"{name} ({file.mime_type}, {file.size} bytes)"
-    resource = BlobResourceContents(
-        uri=f"file:///{quote(name, safe='')}",
-        mime_type=file.mime_type,
-        blob=base64.b64encode(await file.read()).decode(),
-    )
-    return CallToolResult(
-        content=[
-            TextContent(type="text", text=said),
-            EmbeddedResource(type="resource", resource=resource),
-        ]
-    )
+    data = base64.b64encode(await file.read()).decode()
+    media = file.mime_type.strip().lower()
+    block: ImageContent | EmbeddedResource
+    if media in _IMAGES:
+        said = f"{name} ({media}, {file.size} bytes)"
+        meta = {_NAME_META: file.name} if file.name else None
+        block = ImageContent(type="image", data=data, mime_type=media, _meta=meta)
+    else:
+        said = f"{name} ({file.mime_type}, {file.size} bytes)"
+        resource = BlobResourceContents(
+            uri=f"file:///{quote(name, safe='')}",
+            mime_type=file.mime_type,
+            blob=data,
+        )
+        block = EmbeddedResource(type="resource", resource=resource)
+    return CallToolResult(content=[TextContent(type="text", text=said), block])
 
 
 def inline_bytes(schema: Mapping[str, Any]) -> int:

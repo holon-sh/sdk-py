@@ -114,6 +114,11 @@ async def test_client_unwraps_value_and_void_outputs(monkeypatch):
         """Download receipt."""
         return File(b"Paid", name="receipt.pdf", mime_type="application/pdf")
 
+    @app.fn.read
+    def screenshot() -> File:
+        """Download screenshot."""
+        return File(b"\x89PNG", name="shot.png", mime_type="image/png")
+
     async with behind_holon(monkeypatch, shop=app) as (apps, _):
         assert await apps.shop.orders() == [{"id": 1, "item": "tea"}]
         assert await apps.shop.find() is None
@@ -123,6 +128,12 @@ async def test_client_unwraps_value_and_void_outputs(monkeypatch):
             "receipt.pdf",
             "application/pdf",
             b"Paid",
+        )
+        [shot] = downloads(await apps.shop.screenshot())
+        assert (shot.name, shot.mime_type, await shot.read()) == (
+            "shot.png",
+            "image/png",
+            b"\x89PNG",
         )
 
 

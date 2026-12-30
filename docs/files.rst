@@ -27,3 +27,5 @@ A function that takes a file is ``async``, because reading one is awaited.
 .. autoclass:: Accept
 
 .. autoclass:: MaxSize
+
+.. autofunction:: downloads

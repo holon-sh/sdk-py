@@ -172,7 +172,7 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
         """Return caller owner."""
         return context().owner
 
-    # Simulated waypoint in holon.testing translates act_as/caller and carries inherited identity.
+    # Simulated waypoint in holon.testing translates with_subject/caller and carries inherited identity.
     shop = HolonApp("com.example/shop", version="1", description="Shop")
 
     @shop.fn.read
@@ -194,9 +194,9 @@ async def test_outside_holon_unverified_identity_headers_are_ignored_and_waypoin
                 "shop": await contract(shop),
             },
         )
-        assert await apps.act_as("ada").reports.whoami() == "user:https://issuer.test:ada"
-        assert await apps.as_app().reports.whoami() == shop_caller.identifier
-        assert await apps.act_as("ada").shop.forward() == "user:https://issuer.test:ada"
+        assert await apps.with_subject("ada").reports.whoami() == "user:https://issuer.test:ada"
+        assert await apps.with_subject().reports.whoami() == shop_caller.identifier
+        assert await apps.with_subject("ada").shop.forward() == "user:https://issuer.test:ada"
 
 
 @asynchronous
@@ -265,9 +265,9 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         async with served(_asgi(App(serving))) as origin:
             for view, expected in [
                 (apps, (None, None, ann, "Bearer secret")),
-                (apps.act_as("bob", actor="  "), ("bob", None, None, "Bearer secret")),
-                (apps.act_as("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
-                (apps.as_app().using(timeout=5), nobody),
+                (apps.with_subject("bob", actor="  "), ("bob", None, None, "Bearer secret")),
+                (apps.with_subject("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
+                (apps.with_subject().using(timeout=5), nobody),
                 (explicit, (None, None, None, None)),
             ]:
                 assert (await during(ann, view.peer.ping))[1] == {expected}
@@ -292,7 +292,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
                 await apps.peer.ping()
             assert not received
 
-            bob = apps.act_as("bob")
+            bob = apps.with_subject("bob")
             for ctx_token, view in [(ann, apps), (ann, bob), (anonymous, apps)]:
                 await after(ctx_token, view.peer.ping)
 
@@ -305,10 +305,13 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         ]
         assert received == {("bob", None, None, "Bearer secret"), nobody}
 
-    with pytest.raises(ValueError):
-        apps.act_as("   ")
+    for subject in (None, "", "   "):
+        with pytest.raises(ValueError):
+            apps.with_subject(subject)
     with pytest.raises(TypeError):
-        explicit.act_as("bob")
+        apps.with_subject(actor="hr")
+    with pytest.raises(TypeError):
+        explicit.with_subject("bob")
 
 
 @asynchronous
@@ -358,7 +361,7 @@ async def test_an_app_that_is_not_required_is_called_where_holon_says_it_is(
     ):
         monkeypatch.setenv("HOLON_APPS_URL", remote)
         monkeypatch.setenv("CRM_MCP_TOKEN", "for the app's own endpoint")
-        apps = index(Link(IDENTITY), {}).act_as("ada")
+        apps = index(Link(IDENTITY), {}).with_subject("ada")
         pong = await apps["crm"].tools.call("ping")
         assert pong.structured_content == {"result": "pong"}
         assert sent == [
@@ -373,7 +376,7 @@ async def test_an_app_that_is_not_required_is_called_where_holon_says_it_is(
 
 
 @asynchronous
-async def test_as_app_callers_are_not_authenticated_users_and_do_not_share_request_state():
+async def test_callers_without_a_subject_are_not_authenticated_users_and_do_not_share_request_state():
     authenticated = []
     server = MCPServer("vault")
 
@@ -543,7 +546,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
 
     @app.tool()
     async def fan_out() -> None:
-        for name, reached in [("held", apps), ("own", apps.as_app())]:
+        for name, reached in [("held", apps), ("own", apps.with_subject())]:
             kept.append(asyncio.create_task(reached.peer.slow(name=name)))
         await asyncio.wait(kept)
 
@@ -556,7 +559,7 @@ async def test_a_call_to_another_app_ends_when_the_caller_it_was_made_for_hangs_
             async with asyncio.timeout(0.3):
                 await Dependency(Link(IDENTITY, bound), "app").tools.call("fan_out")
         held, own = kept
-        with pytest.raises(RuntimeError, match="act_as"):
+        with pytest.raises(RuntimeError, match="with_subject"):
             await held
         assert (await own).structured_content == {"result": "own"}
     assert ended == ["held"]

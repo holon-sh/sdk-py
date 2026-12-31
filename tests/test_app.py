@@ -617,6 +617,14 @@ def test_a_question_says_something():
             blank()
 
 
+@pytest.mark.parametrize("blank", ["", " \n"])
+def test_an_app_has_a_name_a_version_and_a_description(blank):
+    orders = {"name": "com.example/orders", "version": "1", "description": "Orders"}
+    for key in orders:
+        with pytest.raises(TypeError, match=f"non-empty {key}\\."):
+            App(**{**orders, key: blank})
+
+
 @pytest.mark.parametrize("mode", ["legacy", "auto"])
 @asynchronous
 async def test_an_app_tells_its_clients_what_it_declares(mode):

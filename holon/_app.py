@@ -1498,6 +1498,9 @@ class App:
                     f"{file} is loaded as both {module} and {caller['__name__']}, which "
                     "makes two apps; make the App in a module of its own."
                 )
+        identity = {"name": name, "version": version, "description": description}
+        if blank := [key for key, given in identity.items() if not given.strip()]:
+            raise TypeError(f"App requires non-empty {', '.join(blank)}.")
         self._make = partial(
             _Server,
             name,

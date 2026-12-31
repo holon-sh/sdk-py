@@ -4,11 +4,11 @@ import copy
 import hashlib
 import logging
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, NoReturn, TypeAlias, cast
+from typing import Any, NoReturn, cast
 
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -30,16 +30,9 @@ _RESERVED_APPS = frozenset(
         "v2",
         "registry",
         ".well-known",
-        "me",
-        "upload-grants",
-        "values",
-        "config",
         "sessions",
-        "platform",
-        "egress",
         "identity",
         "mcpb",
-        "v0.1",
         "llms.txt",
     }
 )
@@ -257,48 +250,6 @@ _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None
 _serving_on_platform: int = 0
 
 
-_Effect: TypeAlias = Literal["read", "write", "destructive"]
-_RANK: dict[_Effect, int] = {"read": 0, "write": 1, "destructive": 2}
-
-
 def _refuse(refusal: str, error: type[Exception] = RuntimeError) -> NoReturn:
     _logger.error(refusal)
     raise error(refusal)
-
-
-def _live(call: _Running | None) -> _Running | None:
-    while call and call.ended:
-        call = call.within
-    return call
-
-
-def _check_call(effect: _Effect, called: str) -> None:
-    caller = _live(_running.get())
-    if caller and _RANK[effect] > _RANK[caller.effect]:
-        declared = "read" if caller.effect == "read" else "destructive=False"
-        does = "is not read-only" if effect == "write" else "may be destructive"
-        _refuse(
-            f"{caller.name} is declared {declared} and called {called}, which {does}"
-        )
-
-
-@dataclass
-class _Running:
-    name: str
-    effect: _Effect
-    after: Callable[[], None] | None = None
-    function: Callable[..., Any] | None = None
-    ended: bool = False
-
-    def __enter__(self) -> None:
-        self.within = _live(_running.get())
-        _running.set(self)
-
-    def __exit__(self, *_: object) -> None:
-        self.ended = True
-        self.within = _live(self.within)
-        if self.after is not None:
-            self.after()
-
-
-_running: ContextVar[_Running | None] = ContextVar("holon_running", default=None)

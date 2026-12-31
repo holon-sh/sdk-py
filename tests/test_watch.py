@@ -27,6 +27,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import LATEST_PROTOCOL_VERSION
 from typing_extensions import TypedDict
 
+import holon._serving
 import holon._watch
 from holon.app import App, File, MaxSize, ToolCallError
 from holon.serve import App as Served

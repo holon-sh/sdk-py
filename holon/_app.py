@@ -645,10 +645,11 @@ class _Function(FuncMetadata):
 
 
 class _HolonTool(Tool):
-    async def run_holon(
+    async def run(
         self,
         arguments: dict[str, Any],
         context: McpContext[Any, Any],
+        convert_result: bool = False,
     ) -> CallToolResult | InputRequiredResult:
         try:
             validated = self.fn_metadata.validate_arguments(arguments)
@@ -686,8 +687,11 @@ class _HolonTool(Tool):
                     "the tool returned an InputRequiredResult but its parameters use Resolve(...)"
                 )
             return result
-        except Exception as error:  # noqa: BLE001
-            return _boundary.tool_result(self.name, error)
+        except Exception as error:
+            mapped = _boundary.holon_tool_error(self.name, error)
+            if mapped is error:
+                raise
+            raise mapped from error
 
 
 def _check_declaration_basics(
@@ -1410,8 +1414,11 @@ class _Tasks(Extension, MethodMiddleware):
 
 
 class _Server(MCPServer[Any]):
-    _holon_tool_boundary = True
     page: Path | None = None
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        _boundary.install(self)
 
     def _fitting(self, options: dict[str, Any]) -> dict[str, Any]:
         inline = self.extensions.get(EXTENSION, {}).get("maxInlineBytes", 0)
@@ -1443,18 +1450,9 @@ class _Server(MCPServer[Any]):
         arguments: dict[str, Any],
         context: McpContext[Any, Any] | None = None,
     ) -> CallToolResult | InputRequiredResult:
-        tool = self._tool_manager.get_tool(name)
-        if tool is None:
+        if self._tool_manager.get_tool(name) is None:
             raise MCPError(INVALID_PARAMS, f"Unknown tool: {name}")
-        if isinstance(tool, _HolonTool):
-            if context is None:
-                context = McpContext(
-                    mcp_server=self, subscriptions=self._subscriptions
-                )
-            return await tool.run_holon(arguments, context)
-        return await _boundary.call_raw_tool(
-            name, super().call_tool(name, arguments, context)
-        )
+        return await super().call_tool(name, arguments, context)
 
 
 def _server_json(directory: Path) -> Mapping[str, Any]:

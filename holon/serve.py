@@ -85,6 +85,9 @@ class App:
     server: MCPServer[Any]
     frontend: Path | None = None
 
+    def __post_init__(self) -> None:
+        _boundary.install(self.server)
+
 
 def load(entry: str) -> App:
     """Import an app's module, such as ``server.py``, ``src/server.py``, or an absolute path.
@@ -188,7 +191,6 @@ async def serve(app: App) -> None:
 
 def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
     server = app.server
-    _boundary.wrap_raw_server(server)
     served = server.streamable_http_app(
         stateless_http=True,
         transport_security=TransportSecuritySettings(

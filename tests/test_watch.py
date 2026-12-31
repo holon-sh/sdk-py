@@ -21,6 +21,7 @@ from helpers import (
 )
 from mcp import Client
 from mcp.server.lowlevel import Server
+from mcp.server.mcpserver import Resolve
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler
 from mcp.shared.exceptions import MCPError
@@ -130,8 +131,12 @@ async def test_a_read_that_writes_does_not_wake_its_own_watch(monkeypatch):
         """Count one."""
         counted.append(by)
 
+    async def resolved() -> str:
+        await count("argument")
+        return "store"
+
     @app.fn.read
-    async def total() -> int:
+    async def total(store: Annotated[str, Resolve(resolved)]) -> int:
         """Count the reads."""
         await count("read")
         later = asyncio.create_task(count("task"))
@@ -158,7 +163,7 @@ async def test_a_read_that_writes_does_not_wake_its_own_watch(monkeypatch):
         await anext(files)
         following = asyncio.create_task(anext(totals))
         await asyncio.sleep(0.2)
-        assert sorted(counted) == ["file", "read", "task"]
+        assert sorted(counted) == ["argument", "file", "read", "task"]
         await apps.shop.count(by="caller")
         await following
         assert counted.count("read") == 2

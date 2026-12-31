@@ -77,19 +77,19 @@ class TaskId(str):
         )
 
 
-_running: ContextVar[Callable[..., Any] | None] = ContextVar(
+_running: ContextVar[list[Callable[..., Any]] | None] = ContextVar(
     "holon_running", default=None
 )
-"""The app's function that runs."""
+"""The app's function that runs, in a list that is empty once it has ended."""
 
 
 def _question_id() -> str:
-    running = _running.get()
-    if running is not None and hasattr(running, "_reads_jobs"):
-        raise TypeError(
-            f"{running.__name__} asks a new question each time it is called. Keep the "
-            "InputRequired with the job, or give it an id."
-        )
+    for running in _running.get() or ():
+        if hasattr(running, "_reads_jobs"):
+            raise TypeError(
+                f"{running.__name__} asks a new question each time it is called. Keep the "
+                "InputRequired with the job, or give it an id."
+            )
     if not sys._getframe(2).f_code.co_flags & inspect.CO_OPTIMIZED:
         raise TypeError(
             "A question made as the app loads is one and the same for every job. Make it when "

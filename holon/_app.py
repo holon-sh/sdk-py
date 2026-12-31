@@ -224,10 +224,11 @@ def _guarded(
 
     @contextmanager
     def running() -> Iterator[None]:
-        token = _running.set(function)
+        token = _running.set(held := [function])
         try:
             yield
         finally:
+            held.clear()
             _running.reset(token)
             if effect != "read" and not _reading.get():
                 changed()
@@ -252,8 +253,8 @@ def _guarded(
 
 
 @contextmanager
-def _answering(effect: _Effect) -> Iterator[None]:
-    token = _reading.set(effect == "read")
+def _answering(*, read: bool) -> Iterator[None]:
+    token = _reading.set(read)
     try:
         yield
     finally:
@@ -606,24 +607,17 @@ class _Function(FuncMetadata):
         arguments: dict[str, Any],
         arguments_to_pass_directly: dict[str, Any] | None = None,
     ) -> Any:
-        with _answering(self.effect):
-            result = await super().call_fn(
-                fn, fn_is_async, arguments, arguments_to_pass_directly
-            )
-            if isinstance(result, InputRequiredResult):
-                return result
-            if (
-                self.job is not None
-                and self.job.get.fn_metadata is self
-                and result is None
-            ):
-                raise ToolError(f"You have no such {self.job.id}.")
-            answer = await self.answer(result)
-            if self.job is not None and (
-                waits := self.job.waits(self.job.state(result))
-            ):
-                answer.content.append(TextContent(type="text", text=waits))
-            return answer
+        result = await super().call_fn(
+            fn, fn_is_async, arguments, arguments_to_pass_directly
+        )
+        if isinstance(result, InputRequiredResult):
+            return result
+        if self.job is not None and self.job.get.fn_metadata is self and result is None:
+            raise ToolError(f"You have no such {self.job.id}.")
+        answer = await self.answer(result)
+        if self.job is not None and (waits := self.job.waits(self.job.state(result))):
+            answer.content.append(TextContent(type="text", text=waits))
+        return answer
 
     def convert_result(self, result: Any) -> Any:
         return result
@@ -865,9 +859,8 @@ class _EventSource:
                 if poll.cursor in (_BEGINNING, "")
                 else poll.cursor
             )
-            with _answering("read"):
-                raw = await _run(self.fn, **validated, since=since)
-                sent = _dump_output(self._returns, self._wrap_output, raw)
+            raw = await _run(self.fn, **validated, since=since)
+            sent = _dump_output(self._returns, self._wrap_output, raw)
         except ToolError as error:
             raise MCPError(-32024, str(error)) from error
         except Exception as error:
@@ -919,7 +912,8 @@ class _Events(Extension):
     ) -> _events.PolledEvents:
         if (source := self._sources.get(poll.name)) is None:
             raise MCPError(-32023, f"There is no event {poll.name}.")
-        return await source.poll(poll)
+        with _answering(read=True):
+            return await source.poll(poll)
 
 
 def _task(start: str, id: TaskId, **state: object) -> dict[str, Any]:
@@ -1399,8 +1393,11 @@ class _Server(MCPServer[Any]):
         arguments: dict[str, Any],
         context: McpContext[Any, Any] | None = None,
     ) -> CallToolResult | InputRequiredResult:
+        tool = self._tool_manager.get_tool(name)
+        hints = tool and tool.annotations
         try:
-            return await super().call_tool(name, arguments, context)
+            with _answering(read=bool(hints and hints.read_only_hint)):
+                return await super().call_tool(name, arguments, context)
         except NoBackChannelError as error:
             raise ToolError(
                 f"{name} asks its caller first, and this connection cannot carry the question."

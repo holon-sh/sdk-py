@@ -9,10 +9,11 @@ import secrets
 import sys
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Annotated, Generic, Literal, TypeAlias, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeAlias, TypeVar
 
 from mcp import Method, types
 from mcp.client.extension import advertise
@@ -20,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyUrl, Discriminator, Field, RootModel, Tag, TypeAdapter
 from pydantic_core import PydanticCustomError, core_schema
 
-from holon._context import _live, _running, context
+from holon._context import context
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 TASKS = advertise("io.modelcontextprotocol/tasks")
@@ -76,11 +77,17 @@ class TaskId(str):
         )
 
 
+_running: ContextVar[Callable[..., Any] | None] = ContextVar(
+    "holon_running", default=None
+)
+"""The app's function that runs."""
+
+
 def _question_id() -> str:
-    running = _live(_running.get())
-    if running is not None and getattr(running.function, "_reads_jobs", False):
+    running = _running.get()
+    if running is not None and hasattr(running, "_reads_jobs"):
         raise TypeError(
-            f"{running.name} asks a new question each time it is called. Keep the "
+            f"{running.__name__} asks a new question each time it is called. Keep the "
             "InputRequired with the job, or give it an id."
         )
     if not sys._getframe(2).f_code.co_flags & inspect.CO_OPTIMIZED:

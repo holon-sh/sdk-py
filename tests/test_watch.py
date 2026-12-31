@@ -27,6 +27,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import LATEST_PROTOCOL_VERSION
 from typing_extensions import TypedDict
 
+import holon._serving
 import holon._watch
 from holon.app import App, File, MaxSize, ToolCallError
 from holon.serve import App as Served
@@ -116,6 +117,51 @@ async def test_a_watch_gives_the_answer_at_once_and_after_each_change_until_it_i
         assert not hasattr(apps.shop.place, "watch")
     # A watch goes to the app itself.
     assert holon.seen == []
+
+
+@asynchronous
+async def test_a_read_that_writes_does_not_wake_its_own_watch(monkeypatch):
+    monkeypatch.setattr(holon._serving, "_APART", 0)
+    app = App("com.example/shop", version="1", description="Shop")
+    counted = []
+
+    @app.fn.write
+    async def count(by: str) -> None:
+        """Count one."""
+        counted.append(by)
+
+    @app.fn.read
+    async def total() -> int:
+        """Count the reads."""
+        await count("read")
+        later = asyncio.create_task(count("task"))
+        await asyncio.sleep(0)
+        await later
+        return len(counted)
+
+    @app.fn.read
+    async def export() -> File:
+        """Count the reads of a file."""
+
+        async def rows():
+            await count("file")
+            yield b"a"
+
+        return File(rows(), size=1)
+
+    async with (
+        behind_holon(monkeypatch, shop=app) as (apps, _),
+        apps.shop.total.watch() as totals,
+        apps.shop.export.watch() as files,
+    ):
+        await anext(totals)
+        await anext(files)
+        following = asyncio.create_task(anext(totals))
+        await asyncio.sleep(0.2)
+        assert sorted(counted) == ["file", "read", "task"]
+        await apps.shop.count(by="caller")
+        await following
+        assert counted.count("read") == 2
 
 
 @asynchronous

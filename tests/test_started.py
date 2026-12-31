@@ -74,11 +74,6 @@ def reports():
     app = App("com.example/reports", version="1", description="Reports")
     app.jobs = {}
 
-    @app.fn.write
-    def wipe() -> None:
-        """Destructive helper."""
-        app.jobs.clear()
-
     @app.fn.read
     async def get_export(export_id: TaskId) -> Export | None:
         """Look at an export."""
@@ -140,8 +135,8 @@ def reports():
     @audit.cancel
     def stop_audit(audit: Audit) -> None:
         """Stop an audit."""
-        if isinstance(audit.state, InputRequired):
-            wipe()
+        if audit.state.status == "input_required":
+            raise ValueError(audit.state.question)
         audit.state = Cancelled()
 
     app.export_orders, app.audit = export_orders, audit
@@ -234,13 +229,12 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
         assert crash.value.error.code == INTERNAL_ERROR
         job.state = Working()
 
-        # A read task cannot run what is destructive, and an author's own refusal reaches the caller.
+        # A cancel that crashes says as much, and an author's own refusal reaches the caller.
         audit = await client.audit.start()
         checked = app.jobs[audit.id.split(":", 1)[1]]
         checked.state = InputRequired("Go on?", url="https://example.com/audit")
         with pytest.raises(MCPError, match="audit's task failed"):
             await audit.cancel()
-        assert app.jobs
         del app.jobs[checked.audit_id]
         with pytest.raises(MCPError, match="No such audit") as refused:
             await audit.status()
@@ -516,36 +510,3 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
                 with pytest.raises(raised, match=said):
                     await run.result()
     assert replies == []
-
-
-@asynchronous
-async def test_a_function_cancels_only_tasks_of_its_own_effect_or_weaker():
-    cancelled = []
-
-    async def reply(ctx, call_next):
-        cancelled.append(ctx.params["taskId"])
-        return {}
-
-    listed = [
-        tool_def("export", annotations={"destructiveHint": False}),
-        tool_def("audit", annotations={"readOnlyHint": True}),
-    ]
-    async with peer_apps("reports", reply, listed) as apps:
-
-        async def cancel(task: str, id: str) -> None:
-            """Cancel a task through the handle of a function."""
-            await getattr(apps.reports, task).task(id).cancel()
-
-        read = App("com.example/a", version="1", description="A").fn.read(cancel)
-        adds = App("com.example/a", version="1", description="A").fn(destructive=False)
-        await adds(cancel)("export", "export:1:a")
-        await read("audit", "audit:1:a")
-        await read("audit", "jobs:7")
-        for task, id, why in (
-            ("audit", "export:1:a", "is not read-only"),
-            ("audit", "unlisted:1700000000000:a", "may be destructive"),
-            ("export", "audit:7", "is not read-only"),
-        ):
-            with pytest.raises(RuntimeError, match=f"is declared read .* {why}"):
-                await read(task, id)
-    assert cancelled == ["export:1:a", "audit:1:a", "jobs:7"]

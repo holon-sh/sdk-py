@@ -242,31 +242,6 @@ async def test_a_returned_file_is_embedded_whatever_its_size():
 
 
 @asynchronous
-async def test_a_read_function_changes_nothing_while_its_file_is_read():
-    app, removed = shop(), []
-
-    @app.fn.write
-    def remove() -> None:
-        """Remove an order."""
-        removed.append("order")
-
-    @app.fn.read
-    async def export() -> File:
-        """Export orders."""
-
-        async def rows():
-            remove()
-            yield b"a,b"
-
-        return File(rows(), size=3)
-
-    async with connect(app) as client:
-        with pytest.raises(MCPError, match="export failed"):
-            await client.tools.call("export")
-    assert removed == []
-
-
-@asynchronous
 async def test_a_received_file_has_no_folder_in_its_name():
     app = shop()
 

@@ -111,7 +111,7 @@ from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import core_schema
+from pydantic_core import core_schema, to_jsonable_python
 from starlette.applications import Starlette
 
 from holon import _events, _tasks
@@ -1483,7 +1483,7 @@ class App:
         icons: list[Icon] | None = None,
         settings: list[Setting] | None = None,
         egress: list[EgressDestination] | None = None,
-        requires: Mapping[str, Requirement] | None = None,
+        requires: dict[str, Requirement] | None = None,
         bindings: list[str] | None = None,
         well_known: list[str] | None = None,
         lifespan: "Callable[[App], AbstractAsyncContextManager[Any]] | None" = None,
@@ -1516,7 +1516,9 @@ class App:
             "bindings": bindings,
             "wellKnown": well_known,
         }
-        self._declared = {k: v for k, v in declared.items() if v is not None}
+        self._declared = to_jsonable_python(
+            {k: v for k, v in declared.items() if v is not None}
+        )
         self._tools: dict[str, Tool] = {}
         self._starts: dict[str, _Job] = {}
         self._events: dict[str, _EventSource] = {}

@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Annotated, Any, Literal
 
 import httpx2
@@ -675,6 +675,18 @@ async def test_an_app_tells_its_clients_what_it_declares(mode):
     )
     assert await told(offering()) == (orders, None)
     assert await told(offering(egress=[])) == (orders, {"sh.holon/app": {"egress": []}})
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        {"requires": MappingProxyType({"stock": {}})},
+        {"settings": [MappingProxyType({"name": "DATABASE_URL"})]},
+    ],
+)
+def test_an_app_that_declares_what_json_cannot_hold_is_refused(declared):
+    with pytest.raises(ValueError, match="mappingproxy"):
+        offering(**declared)
 
 
 def test_an_app_that_would_miss_a_function_is_refused(tmp_path, monkeypatch):

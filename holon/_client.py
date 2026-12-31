@@ -515,7 +515,7 @@ class _Peer:
             ):
                 prefix, sep, _ = params.task_id.partition(":")
                 resolved_tool = (
-                    (prefix if sep and prefix else None) or tool_name or method.name
+                    tool_name or (prefix if sep and prefix else None) or method.name
                 )
                 raise CallError(
                     self.name,

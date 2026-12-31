@@ -3,8 +3,8 @@
 import asyncio
 import dataclasses
 import logging
-from collections.abc import Iterator, Mapping
-from typing import Any
+from collections.abc import Awaitable, Iterator, Mapping
+from typing import Annotated, Any
 
 import httpx2
 import pytest
@@ -21,10 +21,8 @@ from mcp import Client, RequestTimeoutError
 from mcp.server import MCPServer, MethodMiddleware
 from mcp.server.extension import Extension
 from mcp.server.mcpserver import Context as McpContext
-from mcp.server.mcpserver.exceptions import (
-    ResourceError,
-    UnexpectedToolError,
-)
+from mcp.server.mcpserver import Elicit, Resolve
+from mcp.server.mcpserver.exceptions import ResourceError, UnexpectedToolError
 from mcp.server.mcpserver.exceptions import ToolError as McpToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -59,14 +57,49 @@ from holon.app import (
 )
 from holon.serve import App as Served
 from holon.serve import _asgi, load
-from holon.testing import connect
+from holon.testing import connect, decline
 
 TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
 TRACEPARENT = f"00-{TRACE_ID}-00f067aa0ba902b7-01"
 
 
+class _Row(TypedDict):
+    id: int
+
+
 def shop() -> App:
     return App("com.example/shop", version="1", description="Shop")
+
+
+def _assert_refusal(
+    result: CallToolResult | InputRequiredResult,
+    text: str,
+    data: dict[str, Any] | None = None,
+    *,
+    forbidden: tuple[str, ...] = (),
+) -> None:
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert result.content and isinstance(result.content[0], TextContent)
+    assert result.content[0].text == text
+    assert result.structured_content == data
+    dumped = result.model_dump_json()
+    for secret in forbidden:
+        assert secret not in dumped
+
+
+async def _assert_crash(
+    coro: Awaitable[Any],
+    tool_name: str,
+    *forbidden: str,
+) -> MCPError:
+    with pytest.raises(MCPError, match=f"{tool_name} failed") as crash:
+        await coro
+    assert crash.value.error.code == INTERNAL_ERROR
+    assert crash.value.error.data is None
+    for secret in forbidden:
+        assert secret not in crash.value.error.message
+    return crash.value
 
 
 def test_public_error_types_are_disjoint_and_decoupled_from_mcp():
@@ -94,17 +127,13 @@ def test_public_error_types_are_disjoint_and_decoupled_from_mcp():
     )
     assert str(err) == "shop.price: tool failed"
 
-    asking = InputRequiredResult(request_state="s")
-    asked = CallError("shop", "price", asking)
+    asked = CallError("shop", "price", InputRequiredResult(request_state="s"))
     assert (asked.text, asked.data, asked.cancelled) == (None, None, False)
     assert str(asked) == "shop.price: additional input required"
 
 
 @asynchronous
 async def test_fn_error_data_cause_logging_and_invalid_data_crash(caplog):
-    app = shop()
-    huge_cause = RuntimeError("X" * 5000)
-
     class BrokenMapping(Mapping[str, Any]):
         def __getitem__(self, key: str) -> Any:
             raise KeyError(key)
@@ -115,6 +144,27 @@ async def test_fn_error_data_cause_logging_and_invalid_data_crash(caplog):
         def __len__(self) -> int:
             return 1
 
+    circular: dict[str, Any] = {}
+    circular["self"] = circular
+    bad_payloads: dict[str, Any] = {
+        "str": "not-a-dict",
+        "list": ["not", "an", "object"],
+        "nan": {"n": float("nan")},
+        "inf": {"n": float("inf")},
+        "unserializable": {"obj": object()},
+        "broken_mapping": BrokenMapping(),
+        "surrogate_val": {"bad": "\ud800"},
+        "surrogate_key": {"\udfff": "v"},
+        "int_key": {"1": "orig", 1: "overwrite"},
+        "none_key": {None: "x"},
+        "bool_key": {False: "x"},
+        "nested_non_str_key": {"outer": {1: "inner"}},
+        "circular": circular,
+    }
+
+    raw = MCPServer("strict-raw")
+    app = shop()
+
     @app.fn.read
     def fail(mode: str) -> str:
         """Fail in several ways."""
@@ -122,40 +172,48 @@ async def test_fn_error_data_cause_logging_and_invalid_data_crash(caplog):
             raise FnError(
                 "Out of stock.", data={"code": "out_of_stock", "remaining": 0}
             )
+        if mode == "unicode":
+            raise FnError("Out of tea.", data={"emoji": "🍵"})
         if mode == "cause":
             raise FnError("Database unavailable.") from RuntimeError(
                 "SECRET_DB_PASSWORD"
             )
         if mode == "huge_cause":
-            raise FnError("Too big.") from huge_cause
-        if mode == "list_data":
-            raise FnError("Bad.", data=["not", "an", "object"])  # type: ignore[arg-type]
-        if mode == "nan_data":
-            raise FnError("Bad.", data={"n": float("nan")})
-        if mode == "inf_data":
-            raise FnError("Bad.", data={"n": float("inf")})
-        if mode == "unserializable":
-            raise FnError("Bad.", data={"obj": object()})
-        if mode == "broken_mapping":
-            raise FnError("Bad.", data=BrokenMapping())
-        return "ok"
+            raise FnError("Too big.") from RuntimeError("X" * 5000)
+        raise FnError("BAD_DATA_SECRET", data=bad_payloads[mode])
 
-    async with connect(app) as client:
+    for server in (raw, app.server):
+
+        @server.tool()
+        def raw_fail(mode: str) -> str:
+            if mode == "unicode":
+                raise FnError("Out of tea.", data={"emoji": "🍵"})
+            raise FnError("BAD_DATA_SECRET", data=bad_payloads[mode])
+
+    async with connect(raw) as cr, connect(app) as ca:
         with pytest.raises(CallError, match="Out of stock.") as refused:
-            await client.call(fail, mode="data")
-        assert refused.value.app == "app"
-        assert refused.value.tool == "fail"
-        assert refused.value.text == "Out of stock."
-        assert refused.value.data == {"code": "out_of_stock", "remaining": 0}
-        assert refused.value.cancelled is False
+            await ca.call(fail, mode="data")
+        assert (
+            refused.value.app,
+            refused.value.tool,
+            refused.value.text,
+            refused.value.data,
+            refused.value.cancelled,
+        ) == (
+            "app",
+            "fail",
+            "Out of stock.",
+            {"code": "out_of_stock", "remaining": 0},
+            False,
+        )
 
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="holon"):
-            result = await client.tools.call("fail", {"mode": "cause"})
-        assert result.is_error
-        assert result.content[0].text == "Database unavailable."
-        assert result.structured_content is None
-        assert "SECRET_DB_PASSWORD" not in result.model_dump_json()
+            _assert_refusal(
+                await ca.tools.call("fail", {"mode": "cause"}),
+                "Database unavailable.",
+                forbidden=("SECRET_DB_PASSWORD",),
+            )
         assert any(
             r.levelno == logging.WARNING and "SECRET_DB_PASSWORD" in r.message
             for r in caplog.records
@@ -163,31 +221,37 @@ async def test_fn_error_data_cause_logging_and_invalid_data_crash(caplog):
 
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="holon"):
-            huge = await client.tools.call("fail", {"mode": "huge_cause"})
-        assert huge.is_error and huge.content[0].text == "Too big."
-        assert "XXXX" not in huge.model_dump_json()
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+            _assert_refusal(
+                await ca.tools.call("fail", {"mode": "huge_cause"}),
+                "Too big.",
+                forbidden=("XXXX",),
+            )
         assert any(
-            "X" * 5000 not in r.message and r.message.endswith("...") for r in warnings
+            r.levelno == logging.WARNING
+            and "X" * 5000 not in r.message
+            and r.message.endswith("...")
+            for r in caplog.records
         )
 
-        for bad in (
-            "list_data",
-            "nan_data",
-            "inf_data",
-            "unserializable",
-            "broken_mapping",
-        ):
-            caplog.clear()
-            with (
-                caplog.at_level(logging.ERROR, logger="holon"),
-                pytest.raises(MCPError, match="fail failed") as crash,
-            ):
-                await client.tools.call("fail", {"mode": bad})
-            assert crash.value.error.code == INTERNAL_ERROR, bad
-            assert crash.value.error.data is None, bad
-            assert "Bad." not in crash.value.error.message, bad
-            assert crash.value.error.message in caplog.text, bad
+        for client, tool_name in ((cr, "raw_fail"), (ca, "raw_fail"), (ca, "fail")):
+            _assert_refusal(
+                await client.tools.call(tool_name, {"mode": "unicode"}),
+                "Out of tea.",
+                {"emoji": "🍵"},
+            )
+            for kind in bad_payloads:
+                caplog.clear()
+                with caplog.at_level(logging.WARNING, logger="holon"):
+                    crash = await _assert_crash(
+                        client.tools.call(tool_name, {"mode": kind}),
+                        tool_name,
+                        "BAD_DATA_SECRET",
+                    )
+                assert crash.error.message in caplog.text, kind
+                assert any(r.levelno >= logging.ERROR for r in caplog.records), kind
+                assert not any(r.levelno == logging.WARNING for r in caplog.records), (
+                    kind
+                )
 
 
 @asynchronous
@@ -212,8 +276,7 @@ async def test_active_traceparent_correlates_crashes_and_refusal_logs(caplog):
             )
             req["headers"]["traceparent"] = TRACEPARENT
             with caplog.at_level(logging.WARNING, logger="holon"):
-                response = await http.post(f"{origin}/mcp", **req)
-            body = response.json()
+                body = (await http.post(f"{origin}/mcp", **req)).json()
             if fail:
                 assert body["error"]["code"] == INTERNAL_ERROR
                 assert (
@@ -276,11 +339,7 @@ async def test_mcp_and_sdk_exceptions_partition_into_holon_problems_and_crashes(
             ("Quota exceeded.", {"code": "quota_exceeded"}),
         ),
         "holon_fn_no_data": (
-            MCPError(
-                INVALID_PARAMS,
-                "Missing data.",
-                {"type": FN_ERROR_PROBLEM_TYPE},
-            ),
+            MCPError(INVALID_PARAMS, "Missing data.", {"type": FN_ERROR_PROBLEM_TYPE}),
             ("Missing data.", None),
         ),
         "holon_fn_bad_data": (
@@ -306,18 +365,17 @@ async def test_mcp_and_sdk_exceptions_partition_into_holon_problems_and_crashes(
             caplog.clear()
             with caplog.at_level(logging.WARNING, logger="holon"):
                 if expected is None:
-                    with pytest.raises(MCPError, match="trigger failed") as crash:
-                        await client.tools.call("trigger", {"kind": kind})
-                    assert crash.value.error.code == INTERNAL_ERROR, kind
-                    assert crash.value.error.data is None, kind
-                    assert str(exc) not in crash.value.error.message, kind
+                    await _assert_crash(
+                        client.tools.call("trigger", {"kind": kind}),
+                        "trigger",
+                        str(exc),
+                    )
                 else:
-                    result = await client.tools.call("trigger", {"kind": kind})
-                    assert (
-                        result.is_error,
-                        result.content[0].text,
-                        result.structured_content,
-                    ) == (True, expected[0], expected[1]), kind
+                    _assert_refusal(
+                        await client.tools.call("trigger", {"kind": kind}),
+                        expected[0],
+                        expected[1],
+                    )
                     assert any(
                         r.levelno == logging.WARNING and expected[0] in r.message
                         for r in caplog.records
@@ -340,8 +398,10 @@ async def test_validator_fn_error_and_event_boundary_classification(caplog):
                 raise RuntimeError("VALIDATOR_SECRET")
             return value
 
-    class Row(TypedDict):
-        id: int
+    def _event_mode(store: str) -> str | None:
+        if store == "unexpected":
+            raise UnexpectedToolError("LEAKED_INTERNAL")
+        return None
 
     app = shop()
 
@@ -351,31 +411,25 @@ async def test_validator_fn_error_and_event_boundary_classification(caplog):
         return flt.store
 
     @app.event(now=lambda flt: _event_mode(flt.store))
-    async def updates(flt: Filter, since: str | None = None) -> list[Row]:
+    async def updates(flt: Filter, since: str | None = None) -> list[_Row]:
         """Store updates."""
         _event_mode(flt.store)
         return []
 
-    def _event_mode(store: str) -> str | None:
-        if store == "unexpected":
-            raise UnexpectedToolError("LEAKED_INTERNAL")
-        return None
-
     async with connect(app) as client:
         with caplog.at_level(logging.WARNING, logger="holon"):
-            refused = await client.tools.call("lookup", {"flt": {"store": "closed"}})
-        assert (
-            refused.is_error,
-            refused.content[0].text,
-            refused.structured_content,
-        ) == (True, "Store is permanently closed.", {"store": "closed"})
-        assert "ARCHIVE_FLAG" not in refused.model_dump_json()
+            _assert_refusal(
+                await client.tools.call("lookup", {"flt": {"store": "closed"}}),
+                "Store is permanently closed.",
+                {"store": "closed"},
+                forbidden=("ARCHIVE_FLAG",),
+            )
         assert any("ARCHIVE_FLAG" in r.message for r in caplog.records)
-
-        with pytest.raises(MCPError, match="lookup failed") as crash:
-            await client.tools.call("lookup", {"flt": {"store": "boom"}})
-        assert crash.value.error.code == INTERNAL_ERROR
-        assert "VALIDATOR_SECRET" not in crash.value.error.message
+        await _assert_crash(
+            client.tools.call("lookup", {"flt": {"store": "boom"}}),
+            "lookup",
+            "VALIDATOR_SECRET",
+        )
 
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
         with pytest.raises(
@@ -406,19 +460,17 @@ async def test_validator_fn_error_and_event_boundary_classification(caplog):
             params: dict[str, Any] = {
                 "name": "updates",
                 "arguments": {"flt": {"store": store}},
+                **({"cursor": cursor} if cursor is not None else {}),
             }
-            if cursor is not None:
-                params["cursor"] = cursor
-            with pytest.raises(MCPError, match="updates failed") as crash_ev:
-                await client.request(POLL, params)
-            assert crash_ev.value.error.code == INTERNAL_ERROR
-            assert secret not in crash_ev.value.error.message
+            await _assert_crash(client.request(POLL, params), "updates", secret)
 
     # A peer event refusal carries the fn-error marker so an outer function calling event.now() relays it cleanly.
     outer = shop()
     async with connect(app) as evt_peer:
-        peer_link = Link(IDENTITY, {"events": evt_peer.binding})
-        peer_app = index(peer_link, {"events": await contract(app)}).events
+        peer_app = index(
+            Link(IDENTITY, {"events": evt_peer.binding}),
+            {"events": await contract(app)},
+        ).events
 
         @outer.fn.read
         async def check_peer_event() -> str:
@@ -448,7 +500,6 @@ async def test_unknown_tool_returns_invalid_params_and_raw_mcp_tool_still_delega
     with pytest.raises(MCPError, match="Unknown tool: missing") as direct:
         await app.server.call_tool("missing", {})
     assert direct.value.error.code == INVALID_PARAMS
-
     assert (await app.server.call_tool("known", {})).structured_content == {
         "result": "holon"
     }
@@ -484,9 +535,7 @@ async def test_failed_task_raises_mcp_error_and_redacts_when_relayed():
     }
 
     async def reply(ctx, call_next):
-        if ctx.method == "tasks/get":
-            return failed_wire
-        return await call_next(ctx)
+        return failed_wire if ctx.method == "tasks/get" else await call_next(ctx)
 
     caller = shop()
 
@@ -501,14 +550,13 @@ async def test_failed_task_raises_mcp_error_and_redacts_when_relayed():
     ):
         with pytest.raises(MCPError, match="REMOTE_SECRET_CRASH") as direct:
             await peer_apps_client.reports.export.task("job-1").result()
-        assert direct.value.error.code == INTERNAL_ERROR
-        assert direct.value.error.data == {"secret": "x"}
-
-        with pytest.raises(MCPError, match="run_remote failed") as relayed:
-            await client.tools.call("run_remote")
-        assert relayed.value.error.code == INTERNAL_ERROR
-        assert relayed.value.error.data is None
-        assert "REMOTE_SECRET_CRASH" not in relayed.value.error.message
+        assert (direct.value.error.code, direct.value.error.data) == (
+            INTERNAL_ERROR,
+            {"secret": "x"},
+        )
+        await _assert_crash(
+            client.tools.call("run_remote"), "run_remote", "REMOTE_SECRET_CRASH"
+        )
 
 
 @asynchronous
@@ -566,9 +614,9 @@ async def test_task_update_cancel_and_result_refusal_data_and_crash_redaction():
         return "done"
 
     async with connect(app, principal={"subject": "ada"}) as ada:
-        link = Link(IDENTITY, {"shop": ada.binding})
-        client = index(link, {"shop": await contract(app)}).shop
-
+        client = index(
+            Link(IDENTITY, {"shop": ada.binding}), {"shop": await contract(app)}
+        ).shop
         run = await client.start_job.start()
         [job] = jobs.values()
         [key] = (await run.status()).input_requests
@@ -577,25 +625,27 @@ async def test_task_update_cancel_and_result_refusal_data_and_crash_redaction():
             return {key: ElicitResult(action="accept", content={"choice": choice})}
 
         # Interactive plain-tool update path (_Tasks._ask): refusal preserves data, crash redacts.
-        asked_refused = await ada.tools.call(
-            "answer_job", {"job_id": job.job_id}, input_responses=reply_choice("bad")
-        )
-        assert (
-            asked_refused.is_error,
-            asked_refused.content[0].text,
-            asked_refused.structured_content,
-        ) == (True, "Choice rejected.", {"choice": "bad", "allowed": ["a"]})
-        with pytest.raises(MCPError, match="answer_job failed") as ask_crash:
+        _assert_refusal(
             await ada.tools.call(
                 "answer_job",
                 {"job_id": job.job_id},
+                input_responses=reply_choice("bad"),
+            ),
+            "Choice rejected.",
+            {"choice": "bad", "allowed": ["a"]},
+        )
+        await _assert_crash(
+            ada.tools.call(
+                "answer_job",
+                {"job_id": job.job_id},
                 input_responses=reply_choice("peer_err"),
-            )
-        assert ask_crash.value.error.code == INTERNAL_ERROR
-        assert "LEAKED_PEER_UPDATE" not in ask_crash.value.error.message
+            ),
+            "answer_job",
+            "LEAKED_PEER_UPDATE",
+        )
 
         # Task RPC refusals (get, update, cancel, completed result) decode to CallError with data.
-        refusal_cases = [
+        for state, mode, action, text, data in (
             (
                 job.state,
                 "lookup_refusal",
@@ -617,15 +667,8 @@ async def test_task_update_cancel_and_result_refusal_data_and_crash_redaction():
                 "Too late to cancel.",
                 {"stage": "shipping"},
             ),
-            (
-                Completed(),
-                "refuse_result",
-                run.result,
-                "Expired.",
-                {"reason": "ttl"},
-            ),
-        ]
-        for state, mode, action, text, data in refusal_cases:
+            (Completed(), "refuse_result", run.result, "Expired.", {"reason": "ttl"}),
+        ):
             job.state, job.mode = state, mode
             with pytest.raises(CallError, match=text) as err:
                 await action()
@@ -634,22 +677,15 @@ async def test_task_update_cancel_and_result_refusal_data_and_crash_redaction():
         # Foreign MCPError / unexpected errors inside task RPCs are redacted as -32603.
         waiting = InputRequired("Pick one?")
         ghost = InputRequired("Ghost?", update="removed_update")
-        crash_cases = [
-            (
-                ghost,
-                "ok",
-                run.status,
-                "start_job's task failed",
-                "removed_update",
-            ),
+        for state, mode, action, expected_name, secret in (
+            (ghost, "ok", run.status, "start_job's task", "removed_update"),
             (
                 ghost,
                 "ok",
                 lambda: client.tasks.update(
-                    run.id,
-                    {ghost._key(): ElicitResult(action="accept", content={})},
+                    run.id, {ghost._key(): ElicitResult(action="accept", content={})}
                 ),
-                "start_job's task failed",
+                "start_job's task",
                 "removed_update",
             ),
             (
@@ -663,47 +699,43 @@ async def test_task_update_cancel_and_result_refusal_data_and_crash_redaction():
                         )
                     },
                 ),
-                "start_job's task failed",
+                "start_job's task",
                 "LEAKED_PEER_UPDATE",
             ),
             (
                 waiting,
                 "cancel_mcp_error",
                 run.cancel,
-                "start_job's task failed",
+                "start_job's task",
                 "LEAKED_PEER_CANCEL",
             ),
             (
                 waiting,
                 "lookup_mcp_error",
                 run.status,
-                "start_job's task failed",
+                "start_job's task",
                 "LEAKED_PEER_LOOKUP",
             ),
             (
                 Completed(),
                 "crash_result",
                 run.status,
-                "job_result failed",
+                "job_result",
                 "SECRET_RESULT_BUG",
             ),
-        ]
-        for state, mode, action, expected_msg, secret in crash_cases:
+        ):
             job.state, job.mode = state, mode
-            with pytest.raises(MCPError, match=expected_msg) as crash:
-                await action()
-            assert crash.value.error.code == INTERNAL_ERROR
-            assert secret not in crash.value.error.message
+            await _assert_crash(action(), expected_name, secret)
 
         # Cancelling a waiting task whose update handler was removed still works via both tasks/cancel and the cancel tool.
         job.state, job.mode = ghost, "ok"
         await run.cancel()
-        cancelled = await ada.tools.call("cancel_job", {"job_id": job.job_id})
-        assert not cancelled.is_error
+        assert not (await ada.tools.call("cancel_job", {"job_id": job.job_id})).is_error
 
-        # Typed Task handles preserve their tool name when a peer uses opaque (unprefixed) task IDs.
+        # Explicit typed-handle tool_name wins over opaque task IDs (including colon-bearing ones);
+        # untyped tasks.{get,update,cancel} falls back to task-ID prefix, then method name.
         async def refuse_opaque(ctx, call_next):
-            if ctx.method in ("tasks/get", "tasks/cancel"):
+            if ctx.method in ("tasks/get", "tasks/update", "tasks/cancel"):
                 raise MCPError(
                     INVALID_PARAMS,
                     "Task locked.",
@@ -717,13 +749,31 @@ async def test_task_update_cancel_and_result_refusal_data_and_crash_redaction():
         async with peer_apps(
             "opaque", refuse_opaque, [tool_def("export")]
         ) as opaque_apps:
-            opaque_task = opaque_apps.opaque.export.task("opaque-1")
-            for op in (opaque_task.status, opaque_task.result, opaque_task.cancel):
+            for task_id in ("opaque-1", "urn:task:123"):
+                opaque_task = opaque_apps.opaque.export.task(task_id)
+                for op in (opaque_task.status, opaque_task.result, opaque_task.cancel):
+                    with pytest.raises(CallError, match="Task locked.") as err:
+                        await op()
+                    assert (err.value.app, err.value.tool, err.value.data) == (
+                        "opaque",
+                        "export",
+                        {"reason": "locked"},
+                    )
+
+            untyped = opaque_apps.opaque.tasks
+            for call, expected_tool in (
+                (untyped.get("export:job-1"), "export"),
+                (untyped.update("export:job-1", {}), "export"),
+                (untyped.cancel("export:job-1"), "export"),
+                (untyped.get("opaque-1"), "tasks/get"),
+                (untyped.update("opaque-1", {}), "tasks/update"),
+                (untyped.cancel(":job-1"), "tasks/cancel"),
+            ):
                 with pytest.raises(CallError, match="Task locked.") as err:
-                    await op()
+                    await call
                 assert (err.value.app, err.value.tool, err.value.data) == (
                     "opaque",
-                    "export",
+                    expected_tool,
                     {"reason": "locked"},
                 )
 
@@ -732,28 +782,27 @@ async def test_task_update_cancel_and_result_refusal_data_and_crash_redaction():
 async def test_returned_file_size_mismatch_crashes_without_leaking_filename(caplog):
     app = shop()
 
-    async def short_stream():
-        yield b"abc"
-
-    async def long_stream():
-        yield b"abcdef"
+    async def chunks(data: bytes):
+        yield data
 
     @app.fn.read
     async def export(kind: str) -> File:
         """Export a file whose stream disagrees with its declared size."""
-        stream = short_stream() if kind == "short" else long_stream()
-        return File(stream, name="internal-secret-dump.csv", size=4)
+        return File(
+            chunks(b"abc" if kind == "short" else b"abcdef"),
+            name="internal-secret-dump.csv",
+            size=4,
+        )
 
     async with connect(app) as client:
         for kind in ("short", "long"):
             caplog.clear()
-            with (
-                caplog.at_level(logging.ERROR, logger="holon"),
-                pytest.raises(MCPError, match="export failed") as crash,
-            ):
-                await client.tools.call("export", {"kind": kind})
-            assert crash.value.error.code == INTERNAL_ERROR
-            assert "internal-secret-dump.csv" not in crash.value.error.message
+            with caplog.at_level(logging.ERROR, logger="holon"):
+                await _assert_crash(
+                    client.tools.call("export", {"kind": kind}),
+                    "export",
+                    "internal-secret-dump.csv",
+                )
             assert "internal-secret-dump.csv" in caplog.text
 
 
@@ -776,16 +825,14 @@ async def test_typed_confirm_malformed_content_returns_canonical_refusal():
                 action="accept", content={"confirmation": "tea", "extra": True}
             ),
         ):
-            refused = await client.tools.call(
-                "remove",
-                {"item": "tea"},
-                input_responses={"confirm:remove": bad_reply},
-                request_state=asked.request_state,
-            )
-            assert refused.is_error, bad_reply
-            assert (
-                refused.content[0].text
-                == "remove was not confirmed, so it did nothing. Type tea to confirm."
+            _assert_refusal(
+                await client.tools.call(
+                    "remove",
+                    {"item": "tea"},
+                    input_responses={"confirm:remove": bad_reply},
+                    request_state=asked.request_state,
+                ),
+                "remove was not confirmed, so it did nothing. Type tea to confirm.",
             )
 
 
@@ -793,16 +840,13 @@ async def test_typed_confirm_malformed_content_returns_canonical_refusal():
 async def test_cancellation_propagates_through_holon_boundaries():
     app = shop()
 
-    class Row(TypedDict):
-        id: int
-
     @app.fn.read
     async def cancelled_fn() -> str:
         """Raise cancellation."""
         raise asyncio.CancelledError
 
     @app.event(now=lambda: None)
-    async def cancelled_event(since: str | None = None) -> list[Row]:
+    async def cancelled_event(since: str | None = None) -> list[_Row]:
         """Raise cancellation in event poll."""
         raise asyncio.CancelledError
 
@@ -817,11 +861,6 @@ async def test_cancellation_propagates_through_holon_boundaries():
 async def test_resolve_arguments_declines_and_missing_capability_surface_as_refusals(
     caplog,
 ):
-    from typing import Annotated
-
-    from mcp.server.mcpserver import Elicit, Resolve
-    from pydantic import BaseModel
-
     app = shop()
     ran = False
 
@@ -846,30 +885,34 @@ async def test_resolve_arguments_declines_and_missing_capability_surface_as_refu
         """Tool with a crashing custom resolver."""
         return val
 
-    from holon.testing import decline
-
     async with connect(app) as client:
-        with pytest.raises(CallError):
+        caplog.clear()
+        with (
+            caplog.at_level(logging.WARNING, logger="holon"),
+            pytest.raises(
+                CallError,
+                match="Resolver for parameter 'choice' could not resolve: elicitation was decline",
+            ),
+        ):
             await client.using(elicit=decline).call(pick)
         assert not ran
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
-        # 2. A legacy client lacking elicitation capability gets a readable refusal, not -32603.
+        # A legacy client lacking elicitation capability gets a readable refusal, not -32603.
         async with Client(app.server, mode="legacy") as legacy:
             res = await legacy.call_tool("pick", {})
-            assert res.is_error
-            assert isinstance(res.content[0], TextContent)
+            assert res.is_error and isinstance(res.content[0], TextContent)
             assert "asks its caller first" in res.content[0].text
         assert not ran
 
-        # 3. A crash inside a custom resolver stays redacted behind -32603.
+        # A crash inside a custom resolver stays redacted behind -32603.
         caplog.clear()
-        with (
-            caplog.at_level(logging.ERROR, logger="holon"),
-            pytest.raises(MCPError, match="crash_resolve failed") as crash,
-        ):
-            await client.tools.call("crash_resolve", {})
-        assert crash.value.error.code == INTERNAL_ERROR
-        assert "RESOLVER_SECRET" not in crash.value.error.message
+        with caplog.at_level(logging.ERROR, logger="holon"):
+            await _assert_crash(
+                client.tools.call("crash_resolve", {}),
+                "crash_resolve",
+                "RESOLVER_SECRET",
+            )
         assert "RESOLVER_SECRET" in caplog.text
 
 
@@ -881,16 +924,13 @@ async def test_unprintable_cause_never_breaks_refusal(caplog):
         def __str__(self) -> str:
             raise RuntimeError("str failed")
 
-    class Row(TypedDict):
-        id: int
-
     @app.fn.read
     def fail_fn() -> str:
         """Refuse with an unprintable cause."""
         raise FnError("Refused cleanly.") from BadStr()
 
     @app.event(now=lambda: "0")
-    def fail_evt(since: str | None = None) -> list[Row]:
+    def fail_evt(since: str | None = None) -> list[_Row]:
         """Event refusal with an unprintable cause."""
         raise FnError("Store closed.") from BadStr()
 
@@ -908,9 +948,7 @@ async def test_unprintable_cause_never_breaks_refusal(caplog):
 
 
 @asynchronous
-async def test_raw_mcp_server_and_app_server_tools_preserve_fn_error_and_call_error(
-    caplog,
-):
+async def test_raw_mcp_server_and_app_server_tools_project_holon_errors(caplog):
     downstream = shop()
 
     @downstream.fn.read
@@ -918,13 +956,34 @@ async def test_raw_mcp_server_and_app_server_tools_preserve_fn_error_and_call_er
         """Refuse with structured detail."""
         raise FnError("Downstream denied.", data={"reason": "quota"})
 
+    def closed_now() -> str | None:
+        raise FnError("Store closed.", data={"store": "sf"})
+
+    @downstream.event(now=closed_now)
+    def updates(since: str | None = None) -> list[_Row]:
+        """Store updates."""
+        return []
+
+    auth_problem = {
+        "type": "https://holonlabs.ai/problems/connection-required",
+        "title": "Connect account",
+        "connectUrl": "https://console.holon.example/connect",
+    }
+    foreign_problem = {
+        "type": "https://evil.example/problems/custom",
+        "detail": "untouched",
+    }
+
     async with connect(downstream) as downstream_client:
-        peers = index(
+        peer = index(
             Link(IDENTITY, {"downstream": downstream_client.binding}),
             {"downstream": await contract(downstream)},
-        )
+        ).downstream
 
-        def register_raw_tools(server: MCPServer[Any]) -> None:
+        raw_server = MCPServer("raw-only")
+        holon_app = shop()
+        for server in (raw_server, holon_app.server):
+
             @server.tool()
             def refuse_fn() -> str:
                 raise FnError("Out of stock.", data={"sku": "tea"}) from RuntimeError(
@@ -937,11 +996,23 @@ async def test_raw_mcp_server_and_app_server_tools_preserve_fn_error_and_call_er
 
             @server.tool()
             async def relay_peer() -> str:
-                return await peers.downstream.refuse_peer()
+                return await peer.refuse_peer()
 
             @server.tool()
-            def bad_fn_data() -> str:
-                raise FnError("Broken detail.", data="not-a-dict")  # type: ignore[arg-type]
+            async def peer_event() -> str:
+                return await peer.events.now("updates")
+
+            @server.tool()
+            def holon_auth() -> str:
+                raise MCPError(1001, "Connect account.", auth_problem)
+
+            @server.tool()
+            def plain_mcp_err() -> str:
+                raise MCPError(INVALID_PARAMS, "Plain invalid params.")
+
+            @server.tool()
+            def foreign_mcp_err() -> str:
+                raise MCPError(1001, "Foreign problem.", foreign_problem)
 
             @server.tool()
             def crash_raw() -> str:
@@ -951,8 +1022,6 @@ async def test_raw_mcp_server_and_app_server_tools_preserve_fn_error_and_call_er
             def upstream_refusal() -> str:
                 raise McpToolError("Upstream refusal.")
 
-        raw_server = MCPServer("raw-only")
-        register_raw_tools(raw_server)
         # Boundary installation is idempotent and leaves server.call_tool untouched.
         _asgi(Served(raw_server))
         installed_handler = raw_server._handle_call_tool
@@ -962,46 +1031,58 @@ async def test_raw_mcp_server_and_app_server_tools_preserve_fn_error_and_call_er
         assert raw_server._handle_call_tool is installed_handler
         assert len(raw_server.middleware) == middleware_count
 
-        holon_app = shop()
-        register_raw_tools(holon_app.server)
-
         for target in (raw_server, holon_app):
             async with connect(target) as client:
                 caplog.clear()
                 with caplog.at_level(logging.WARNING):
-                    fn_res = await client.tools.call("refuse_fn")
-                    owner_res = await client.tools.call("need_owner")
-                    peer_res = await client.tools.call("relay_peer")
+                    _assert_refusal(
+                        await client.tools.call("refuse_fn"),
+                        "Out of stock.",
+                        {"sku": "tea"},
+                        forbidden=("RAW_CAUSE_SECRET",),
+                    )
+                    _assert_refusal(
+                        await client.tools.call("need_owner"), "Sign in first."
+                    )
+                    _assert_refusal(
+                        await client.tools.call("relay_peer"),
+                        "Downstream denied.",
+                        {"reason": "quota"},
+                    )
+                    _assert_refusal(
+                        await client.tools.call("peer_event"),
+                        "Store closed.",
+                        {"store": "sf"},
+                    )
+                    _assert_refusal(
+                        await client.tools.call("holon_auth"),
+                        "Connect account.",
+                        auth_problem,
+                    )
                     upstream_res = await client.tools.call("upstream_refusal")
 
-                assert fn_res.is_error
-                assert isinstance(fn_res.content[0], TextContent)
-                assert fn_res.content[0].text == "Out of stock."
-                assert fn_res.structured_content == {"sku": "tea"}
-                assert "RAW_CAUSE_SECRET" not in fn_res.content[0].text
                 assert "RAW_CAUSE_SECRET" in caplog.text
                 assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-
-                assert owner_res.is_error
-                assert isinstance(owner_res.content[0], TextContent)
-                assert owner_res.content[0].text == "Sign in first."
-
-                assert peer_res.is_error
-                assert isinstance(peer_res.content[0], TextContent)
-                assert peer_res.content[0].text == "Downstream denied."
-                assert peer_res.structured_content == {"reason": "quota"}
-
-                assert upstream_res.is_error
-                assert isinstance(upstream_res.content[0], TextContent)
+                assert upstream_res.is_error and isinstance(
+                    upstream_res.content[0], TextContent
+                )
                 assert "Upstream refusal." in upstream_res.content[0].text
 
-                with pytest.raises(MCPError) as bad_err:
-                    await client.tools.call("bad_fn_data")
-                assert bad_err.value.error.code == INTERNAL_ERROR
+                with pytest.raises(MCPError, match="Plain invalid params.") as plain:
+                    await client.tools.call("plain_mcp_err")
+                assert plain.value.error.code == INVALID_PARAMS
+
+                with pytest.raises(MCPError, match="Foreign problem.") as foreign:
+                    await client.tools.call("foreign_mcp_err")
+                assert (foreign.value.error.code, foreign.value.error.data) == (
+                    1001,
+                    foreign_problem,
+                )
 
                 crash_res = await client.tools.call("crash_raw")
-                assert crash_res.is_error
-                assert isinstance(crash_res.content[0], TextContent)
+                assert crash_res.is_error and isinstance(
+                    crash_res.content[0], TextContent
+                )
                 assert "RAW_CRASH_SECRET" not in crash_res.content[0].text
 
         # Direct server.call_tool preserves upstream's raising contract (McpToolError, not UnexpectedToolError).
@@ -1043,20 +1124,16 @@ async def test_nested_call_tool_aborts_outer_tool_and_preserves_raising_contract
             return "shipped"
 
         async with connect(target) as client:
-            r_fn = await client.tools.call("checkout_fn")
-            r_peer = await client.tools.call("checkout_peer")
-            assert isinstance(r_fn, CallToolResult)
-            assert (r_fn.is_error, r_fn.content[0].text, r_fn.structured_content) == (
-                True,
+            _assert_refusal(
+                await client.tools.call("checkout_fn"),
                 "Card declined.",
                 {"reason": "insufficient_funds"},
             )
-            assert isinstance(r_peer, CallToolResult)
-            assert (
-                r_peer.is_error,
-                r_peer.content[0].text,
-                r_peer.structured_content,
-            ) == (True, "Peer declined.", {"reason": "limit"})
+            _assert_refusal(
+                await client.tools.call("checkout_peer"),
+                "Peer declined.",
+                {"reason": "limit"},
+            )
             assert shipped == []
 
             for tool_name in ("charge_fn", "charge_peer"):
@@ -1080,12 +1157,8 @@ async def test_nested_call_tool_aborts_outer_tool_and_preserves_raising_contract
         raise FnError("Sign in first.", data={"required": "owner"})
 
     async with connect(bank) as client:
-        res = await client.tools.call("transfer")
-        assert isinstance(res, CallToolResult)
-        assert (res.is_error, res.content[0].text, res.structured_content) == (
-            True,
-            "Sign in first.",
-            {"required": "owner"},
+        _assert_refusal(
+            await client.tools.call("transfer"), "Sign in first.", {"required": "owner"}
         )
         assert transferred == []
 
@@ -1135,12 +1208,8 @@ async def test_custom_mcp_server_subclasses_and_identity_tracking(caplog):
         raise FnError("DC refused.", data={"tenant": dc.tenant})
 
     async with connect(dc) as client:
-        r_dc = await client.tools.call("refuse_dc")
-        assert isinstance(r_dc, CallToolResult)
-        assert (r_dc.is_error, r_dc.content[0].text, r_dc.structured_content) == (
-            True,
-            "DC refused.",
-            {"tenant": "acme"},
+        _assert_refusal(
+            await client.tools.call("refuse_dc"), "DC refused.", {"tenant": "acme"}
         )
 
     # Distinct value-equal instances both install independently.
@@ -1156,33 +1225,32 @@ async def test_custom_mcp_server_subclasses_and_identity_tracking(caplog):
         raise FnError("S2.", data={"n": 2})
 
     async with connect(s1) as c1, connect(s2) as c2:
-        r1 = await c1.tools.call("refuse")
-        r2 = await c2.tools.call("refuse")
-        assert isinstance(r1, CallToolResult) and r1.structured_content == {"n": 1}
-        assert isinstance(r2, CallToolResult) and r2.structured_content == {"n": 2}
+        _assert_refusal(await c1.tools.call("refuse"), "S1.", {"n": 1})
+        _assert_refusal(await c2.tools.call("refuse"), "S2.", {"n": 2})
 
-    # Subclass overriding call_tool: direct FnError/invalid data + custom kwargs preserved.
+    # Subclass overriding call_tool: direct FnError/invalid data + delegated refusal + custom kwargs.
     guarded = GuardedServer("guarded")
     for name in ("denied_gate", "bad_gate", "ok_tool"):
         guarded.add_tool(lambda: "ok", name=name)
 
+    @guarded.tool()
+    def inner_gate() -> str:
+        raise FnError("Inner gate.", data={"step": 2})
+
     async with connect(guarded) as client:
         caplog.clear()
         with caplog.at_level(logging.WARNING):
-            r_gate = await client.tools.call("denied_gate")
-        assert isinstance(r_gate, CallToolResult)
-        assert (r_gate.is_error, r_gate.content[0].text, r_gate.structured_content) == (
-            True,
-            "Gate denied.",
-            {"audit": True},
-        )
-        assert "PRIVATE_GATE_CAUSE" not in r_gate.model_dump_json()
+            _assert_refusal(
+                await client.tools.call("denied_gate"),
+                "Gate denied.",
+                {"audit": True},
+                forbidden=("PRIVATE_GATE_CAUSE",),
+            )
+            _assert_refusal(
+                await client.tools.call("inner_gate"), "Inner gate.", {"step": 2}
+            )
         assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-
-        with pytest.raises(MCPError, match="bad_gate failed") as bad_gate:
-            await client.tools.call("bad_gate")
-        assert bad_gate.value.error.code == INTERNAL_ERROR
-        assert "GATE_SECRET" not in bad_gate.value.error.message
+        await _assert_crash(client.tools.call("bad_gate"), "bad_gate", "GATE_SECRET")
 
     kw_res = await guarded.call_tool("ok_tool", {}, audit=False)
     assert isinstance(kw_res, CallToolResult) and not kw_res.is_error
@@ -1218,8 +1286,7 @@ async def test_multi_hop_cause_chains_resources_tool_manager_and_serializers():
     @app.fn.read
     async def fn_resource(ctx: McpContext[Any, Any], which: str) -> str:
         """Read resource from @app.fn."""
-        items = await ctx.read_resource(f"resource://{which}")
-        return str(next(iter(items)).content)
+        return str(next(iter(await ctx.read_resource(f"resource://{which}"))).content)
 
     @app.fn.read
     def fn_receipt(mode: str) -> Receipt:
@@ -1255,8 +1322,9 @@ async def test_multi_hop_cause_chains_resources_tool_manager_and_serializers():
 
         @server.tool()
         async def via_resource(ctx: McpContext[Any, Any], which: str) -> str:
-            items = await ctx.read_resource(f"resource://{which}")
-            return str(next(iter(items)).content)
+            return str(
+                next(iter(await ctx.read_resource(f"resource://{which}"))).content
+            )
 
         @server.tool()
         async def via_tool_manager(ctx: McpContext[Any, Any]) -> str:
@@ -1276,73 +1344,52 @@ async def test_multi_hop_cause_chains_resources_tool_manager_and_serializers():
 
     for target in (raw, app):
         async with connect(target) as client:
-            r_owner = await client.tools.call("via_resource", {"which": "owner"})
-            assert isinstance(r_owner, CallToolResult)
-            assert (r_owner.is_error, r_owner.content[0].text) == (
-                True,
-                "Sign in first.",
+            for tool_name, args, text, data in (
+                ("via_resource", {"which": "owner"}, "Sign in first.", None),
+                ("via_tool_manager", None, "Out of stock.", {"sku": "tea"}),
+                (
+                    "raw_receipt",
+                    {"mode": "refuse"},
+                    "Discount expired.",
+                    {"code": "EXPIRED"},
+                ),
+                (
+                    "raw_tagged",
+                    {"mode": "refuse"},
+                    "Label blocked.",
+                    {"field": "label"},
+                ),
+            ):
+                _assert_refusal(await client.tools.call(tool_name, args), text, data)
+            await _assert_crash(
+                client.tools.call("via_resource", {"which": "bad"}),
+                "via_resource",
+                "BAD_RES_SECRET",
             )
-            with pytest.raises(MCPError, match="via_resource failed") as bad_res_err:
-                await client.tools.call("via_resource", {"which": "bad"})
-            assert bad_res_err.value.error.code == INTERNAL_ERROR
-            assert "BAD_RES_SECRET" not in bad_res_err.value.error.message
-
-            r_tm = await client.tools.call("via_tool_manager")
-            assert isinstance(r_tm, CallToolResult)
-            assert (r_tm.is_error, r_tm.content[0].text, r_tm.structured_content) == (
-                True,
-                "Out of stock.",
-                {"sku": "tea"},
+            await _assert_crash(
+                client.tools.call("raw_receipt", {"mode": "bad"}),
+                "raw_receipt",
+                "SER_SECRET",
             )
-
-            r_comp = await client.tools.call("raw_receipt", {"mode": "refuse"})
-            assert isinstance(r_comp, CallToolResult)
-            assert (
-                r_comp.is_error,
-                r_comp.content[0].text,
-                r_comp.structured_content,
-            ) == (True, "Discount expired.", {"code": "EXPIRED"})
-            with pytest.raises(MCPError, match="raw_receipt failed") as bad_ser:
-                await client.tools.call("raw_receipt", {"mode": "bad"})
-            assert bad_ser.value.error.code == INTERNAL_ERROR
-            assert "SER_SECRET" not in bad_ser.value.error.message
-
-            r_fser = await client.tools.call("raw_tagged", {"mode": "refuse"})
-            assert isinstance(r_fser, CallToolResult)
-            assert (
-                r_fser.is_error,
-                r_fser.content[0].text,
-                r_fser.structured_content,
-            ) == (True, "Label blocked.", {"field": "label"})
 
     async with connect(app) as client:
-        r_fn_res = await client.tools.call("fn_resource", {"which": "owner"})
-        assert isinstance(r_fn_res, CallToolResult)
-        assert (r_fn_res.is_error, r_fn_res.content[0].text) == (True, "Sign in first.")
-
-        r_fn_comp = await client.tools.call("fn_receipt", {"mode": "refuse"})
-        assert isinstance(r_fn_comp, CallToolResult)
-        assert (
-            r_fn_comp.is_error,
-            r_fn_comp.content[0].text,
-            r_fn_comp.structured_content,
-        ) == (True, "Discount expired.", {"code": "EXPIRED"})
-
-        r_fn_tag = await client.tools.call("fn_tagged", {"mode": "refuse"})
-        assert isinstance(r_fn_tag, CallToolResult)
-        assert (
-            r_fn_tag.is_error,
-            r_fn_tag.content[0].text,
-            r_fn_tag.structured_content,
-        ) == (True, "Label blocked.", {"field": "label"})
-
-        with pytest.raises(
-            MCPError, match="fn_runtime_from_fn_error failed"
-        ) as non_wrapper:
-            await client.tools.call("fn_runtime_from_fn_error")
-        assert non_wrapper.value.error.code == INTERNAL_ERROR
-        assert "INTERNAL_BUG_SECRET" not in non_wrapper.value.error.message
-        assert "Inner refusal." not in non_wrapper.value.error.message
+        for tool_name, args, text, data in (
+            ("fn_resource", {"which": "owner"}, "Sign in first.", None),
+            (
+                "fn_receipt",
+                {"mode": "refuse"},
+                "Discount expired.",
+                {"code": "EXPIRED"},
+            ),
+            ("fn_tagged", {"mode": "refuse"}, "Label blocked.", {"field": "label"}),
+        ):
+            _assert_refusal(await client.tools.call(tool_name, args), text, data)
+        await _assert_crash(
+            client.tools.call("fn_runtime_from_fn_error"),
+            "fn_runtime_from_fn_error",
+            "INTERNAL_BUG_SECRET",
+            "Inner refusal.",
+        )
 
 
 @asynchronous
@@ -1362,101 +1409,12 @@ async def test_serve_load_and_app_install_boundary_immediately(tmp_path):
     )
     loaded = load(str(entry))
     async with Client(loaded.server, mode=LATEST_PROTOCOL_VERSION) as client:
-        r_ok = await client.call_tool("refuse_fn", {})
-        assert (r_ok.is_error, r_ok.content[0].text, r_ok.structured_content) == (
-            True,
-            "Out of stock.",
-            {"sku": "tea"},
+        _assert_refusal(
+            await client.call_tool("refuse_fn", {}), "Out of stock.", {"sku": "tea"}
         )
-        with pytest.raises(MCPError, match="bad_fn_data failed") as bad_err:
-            await client.call_tool("bad_fn_data", {})
-        assert bad_err.value.error.code == INTERNAL_ERROR
-        assert "LOAD_SECRET" not in bad_err.value.error.message
-
-
-@asynchronous
-async def test_raw_tools_project_holon_problems_and_leave_other_mcp_errors_untouched(
-    caplog,
-):
-    class Row(TypedDict):
-        id: int
-
-    events = shop()
-
-    def closed_now() -> str | None:
-        raise FnError("Store closed.", data={"store": "sf"})
-
-    @events.event(now=closed_now)
-    def updates(since: str | None = None) -> list[Row]:
-        """Store updates."""
-        return []
-
-    auth_problem = {
-        "type": "https://holonlabs.ai/problems/connection-required",
-        "title": "Connect account",
-        "connectUrl": "https://console.holon.example/connect",
-    }
-    foreign_problem = {
-        "type": "https://evil.example/problems/custom",
-        "detail": "untouched",
-    }
-
-    async with connect(events) as evt_client:
-        peer = index(
-            Link(IDENTITY, {"events": evt_client.binding}),
-            {"events": await contract(events)},
-        ).events
-        raw = MCPServer("raw-problems")
-        app = shop()
-        for server in (raw, app.server):
-
-            @server.tool()
-            async def peer_event() -> str:
-                return await peer.events.now("updates")
-
-            @server.tool()
-            def holon_auth() -> str:
-                raise MCPError(1001, "Connect account.", auth_problem)
-
-            @server.tool()
-            def plain_mcp_err() -> str:
-                raise MCPError(INVALID_PARAMS, "Plain invalid params.")
-
-            @server.tool()
-            def foreign_mcp_err() -> str:
-                raise MCPError(1001, "Foreign problem.", foreign_problem)
-
-        for target in (raw, app):
-            async with connect(target) as client:
-                caplog.clear()
-                with caplog.at_level(logging.WARNING, logger="holon"):
-                    r_evt = await client.tools.call("peer_event")
-                    r_auth = await client.tools.call("holon_auth")
-                assert isinstance(r_evt, CallToolResult)
-                assert (
-                    r_evt.is_error,
-                    r_evt.content[0].text,
-                    r_evt.structured_content,
-                ) == (True, "Store closed.", {"store": "sf"})
-                assert isinstance(r_auth, CallToolResult)
-                assert (
-                    r_auth.is_error,
-                    r_auth.content[0].text,
-                    r_auth.structured_content,
-                ) == (True, "Connect account.", auth_problem)
-                assert any(r.levelno == logging.WARNING for r in caplog.records)
-                assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-
-                with pytest.raises(MCPError, match="Plain invalid params.") as plain:
-                    await client.tools.call("plain_mcp_err")
-                assert plain.value.error.code == INVALID_PARAMS
-
-                with pytest.raises(MCPError, match="Foreign problem.") as foreign:
-                    await client.tools.call("foreign_mcp_err")
-                assert (foreign.value.error.code, foreign.value.error.data) == (
-                    1001,
-                    foreign_problem,
-                )
+        await _assert_crash(
+            client.call_tool("bad_fn_data", {}), "bad_fn_data", "LOAD_SECRET"
+        )
 
 
 @asynchronous
@@ -1487,73 +1445,43 @@ async def test_extension_and_method_middleware_project_holon_refusals_and_bad_da
                 raise FnError("MW_SECRET", data="not-a-dict")  # type: ignore[arg-type]
             return await call_next(ctx, params)
 
+    mw_tools = ("mw_owner", "mw_data", "mw_call", "mw_bad")
     raw = MCPServer(
-        "raw-mw",
-        extensions=[GuardExtension()],
-        middleware=[GuardMiddleware()],
+        "raw-mw", extensions=[GuardExtension()], middleware=[GuardMiddleware()]
     )
-    for name in (
-        "ext_owner",
-        "ext_data",
-        "ext_bad",
-        "mw_owner",
-        "mw_data",
-        "mw_call",
-        "mw_bad",
-    ):
+    for name in ("ext_owner", "ext_data", "ext_bad", *mw_tools):
         raw.add_tool(lambda: "ok", name=name)
 
     app = shop()
     app.server.middleware.append(GuardMiddleware())
-    for name in ("mw_owner", "mw_data", "mw_call", "mw_bad"):
+    for name in mw_tools:
         app.server.add_tool(lambda: "ok", name=name)
 
     async with connect(raw) as client:
-        for tool_name, expected_text, expected_data in (
+        for tool_name, text, data in (
             ("ext_owner", "Sign in first.", None),
             ("ext_data", "Quota exceeded.", {"limit": 10}),
             ("mw_owner", "Sign in first.", None),
             ("mw_data", "Rate limited.", {"retryAfter": 30}),
             ("mw_call", "Session expired.", {"s": 1}),
         ):
-            res = await client.tools.call(tool_name)
-            assert isinstance(res, CallToolResult)
-            assert (res.is_error, res.content[0].text, res.structured_content) == (
-                True,
-                expected_text,
-                expected_data,
-            )
-
-        for tool_name, secret in (("ext_bad", "EXT_SECRET"), ("mw_bad", "MW_SECRET")):
-            with pytest.raises(MCPError, match=f"{tool_name} failed") as err:
-                await client.tools.call(tool_name)
-            assert err.value.error.code == INTERNAL_ERROR
-            assert secret not in err.value.error.message
+            _assert_refusal(await client.tools.call(tool_name), text, data)
+        await _assert_crash(client.tools.call("ext_bad"), "ext_bad", "EXT_SECRET")
+        await _assert_crash(client.tools.call("mw_bad"), "mw_bad", "MW_SECRET")
 
     async with Client(raw, mode="legacy") as legacy:
-        for tool_name, expected_text, expected_data in (
-            ("ext_data", "Quota exceeded.", {"limit": 10}),
-            ("mw_data", "Rate limited.", {"retryAfter": 30}),
-        ):
-            res = await legacy.call_tool(tool_name, {})
-            assert (res.is_error, res.content[0].text, res.structured_content) == (
-                True,
-                expected_text,
-                expected_data,
-            )
+        _assert_refusal(
+            await legacy.call_tool("ext_data", {}), "Quota exceeded.", {"limit": 10}
+        )
+        _assert_refusal(
+            await legacy.call_tool("mw_data", {}), "Rate limited.", {"retryAfter": 30}
+        )
 
     async with connect(app) as client:
-        res = await client.tools.call("mw_data")
-        assert isinstance(res, CallToolResult)
-        assert (res.is_error, res.content[0].text, res.structured_content) == (
-            True,
-            "Rate limited.",
-            {"retryAfter": 30},
+        _assert_refusal(
+            await client.tools.call("mw_data"), "Rate limited.", {"retryAfter": 30}
         )
-        with pytest.raises(MCPError, match="mw_bad failed") as err:
-            await client.tools.call("mw_bad")
-        assert err.value.error.code == INTERNAL_ERROR
-        assert "MW_SECRET" not in err.value.error.message
+        await _assert_crash(client.tools.call("mw_bad"), "mw_bad", "MW_SECRET")
 
 
 @asynchronous
@@ -1617,75 +1545,9 @@ async def test_broken_fn_error_and_call_error_subclasses_redact_without_leaking(
             (ca, "fn_broken"),
         ):
             for kind, (_, secret) in cases.items():
-                with pytest.raises(MCPError, match=f"{tool_name} failed") as err:
-                    await client.tools.call(tool_name, {"kind": kind})
-                assert err.value.error.code == INTERNAL_ERROR
-                assert err.value.error.data is None
-                assert secret not in err.value.error.message
-                assert "Refused." not in err.value.error.message
-
-
-@asynchronous
-async def test_fn_error_data_rejects_lone_surrogates_non_string_keys_and_cycles(caplog):
-    circular: dict[str, Any] = {}
-    circular["self"] = circular
-    bad_payloads: dict[str, dict[Any, Any]] = {
-        "surrogate_val": {"bad": "\ud800"},
-        "surrogate_key": {"\udfff": "v"},
-        "int_key": {"1": "orig", 1: "overwrite"},
-        "none_key": {None: "x"},
-        "bool_key": {False: "x"},
-        "nested_non_str_key": {"outer": {1: "inner"}},
-        "circular": circular,
-    }
-
-    raw = MCPServer("strict-raw")
-    app = shop()
-
-    @app.fn.read
-    def fn_bad(kind: str) -> str:
-        """Raise FnError with invalid RFC 8259 data."""
-        raise FnError("BAD_DATA_SECRET", data=bad_payloads[kind])
-
-    @app.fn.read
-    def fn_unicode() -> str:
-        """Raise FnError with valid astral-plane Unicode."""
-        raise FnError("Out of tea.", data={"emoji": "🍵"})
-
-    for server in (raw, app.server):
-
-        @server.tool()
-        def raw_bad(kind: str) -> str:
-            raise FnError("BAD_DATA_SECRET", data=bad_payloads[kind])
-
-        @server.tool()
-        def raw_unicode() -> str:
-            raise FnError("Out of tea.", data={"emoji": "🍵"})
-
-    async with connect(raw) as cr, connect(app) as ca:
-        for client, bad_tool, ok_tool in (
-            (cr, "raw_bad", "raw_unicode"),
-            (ca, "raw_bad", "raw_unicode"),
-            (ca, "fn_bad", "fn_unicode"),
-        ):
-            ok = await client.tools.call(ok_tool)
-            assert isinstance(ok, CallToolResult)
-            assert (ok.is_error, ok.content[0].text, ok.structured_content) == (
-                True,
-                "Out of tea.",
-                {"emoji": "🍵"},
-            )
-            for kind in bad_payloads:
-                caplog.clear()
-                with (
-                    caplog.at_level(logging.WARNING, logger="holon"),
-                    pytest.raises(MCPError, match=f"{bad_tool} failed") as err,
-                ):
-                    await client.tools.call(bad_tool, {"kind": kind})
-                assert err.value.error.code == INTERNAL_ERROR, kind
-                assert err.value.error.data is None, kind
-                assert "BAD_DATA_SECRET" not in err.value.error.message, kind
-                assert any(r.levelno >= logging.ERROR for r in caplog.records), kind
-                assert not any(r.levelno == logging.WARNING for r in caplog.records), (
-                    kind
+                await _assert_crash(
+                    client.tools.call(tool_name, {"kind": kind}),
+                    tool_name,
+                    secret,
+                    "Refused.",
                 )

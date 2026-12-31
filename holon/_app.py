@@ -688,10 +688,8 @@ class _HolonTool(Tool):
                 )
             return result
         except Exception as error:
-            mapped = _boundary.holon_tool_error(self.name, error)
-            if mapped is error:
-                raise
-            raise mapped from error
+            _boundary.raise_tool_error(self.name, error)
+            raise
 
 
 def _check_declaration_basics(

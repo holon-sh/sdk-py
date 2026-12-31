@@ -656,7 +656,6 @@ async def test_an_app_tells_its_clients_what_it_declares(mode):
         icons=[Icon(src=icon["src"], mime_type=icon["mimeType"])],
         settings=settings,
         egress=[EgressDestination(host="{DATABASE_HOST}", ports=[5432, 6432])],
-        reach="person",
         requires=requires,
         bindings=["postgres"],
         well_known=["oauth-protected-resource"],
@@ -672,7 +671,6 @@ async def test_an_app_tells_its_clients_what_it_declares(mode):
             "sh.holon/app": {
                 "settings": settings,
                 "egress": [{"host": "{DATABASE_HOST}", "ports": [5432, 6432]}],
-                "reach": "person",
                 "requires": requires,
                 "bindings": ["postgres"],
                 "wellKnown": ["oauth-protected-resource"],

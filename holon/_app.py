@@ -27,7 +27,6 @@ from typing import (
     Any,
     Concatenate,
     Generic,
-    Literal,
     NoReturn,
     ParamSpec,
     Protocol,
@@ -1460,8 +1459,6 @@ class App:
         egress: The destinations that the app may reach. ``{NAME}`` in a host stands for a setting
             that is not secret. Without ``egress`` the app may reach any public host, and with
             ``[]`` none.
-        reach: ``"person"`` asks each person to let the app act as them on any app they can use.
-            Without it, the app's calls for a person go only to the apps it requires.
         requires: The apps that this one calls, by the names they have in ``holon.apps``.
         bindings: The names of the apps whose ``bind`` gives this one variables and egress.
         well_known: The well-known URIs that the app answers itself when it is mounted at ``/``,
@@ -1483,7 +1480,6 @@ class App:
         icons: list[Icon] | None = None,
         settings: list[Setting] | None = None,
         egress: list[EgressDestination] | None = None,
-        reach: Literal["person"] | None = None,
         requires: Mapping[str, Requirement] | None = None,
         bindings: list[str] | None = None,
         well_known: list[str] | None = None,
@@ -1511,7 +1507,6 @@ class App:
         declared = {
             "settings": settings,
             "egress": egress,
-            "reach": reach,
             "requires": requires,
             "bindings": bindings,
             "wellKnown": well_known,

@@ -8,14 +8,14 @@ requires. The signatures here are those of an app that requires one named ``shop
 
 .. code-block:: python
 
-   from holon.app import ToolCallError
+   from holon.app import CallError
    from holon.apps import apps
 
 
    async def buy(item: str) -> str:
        try:
            await apps.shop.order(item=item)
-       except ToolCallError as error:
+       except CallError as error:
            return str(error)  # tea is not on sale.
        return "ordered"
 
@@ -67,7 +67,7 @@ Functions
    :async:
 
    Call a function of another app, or a tool of any MCP server. It returns what the app's function returned. A tool of
-   any other server returns its structured output, or MCP's whole ``CallToolResult`` if it declares none. Raises :exc:`~holon.app.ToolCallError` when the function refuses.
+   any other server returns its structured output, or MCP's whole ``CallToolResult`` if it declares none. Raises :exc:`~holon.app.CallError` when the function refuses.
 
 .. py:method:: apps.shop.price_of.prepare(**arguments) -> holon.app.ToolCall
 
@@ -90,7 +90,7 @@ Functions
 
 .. currentmodule:: holon.app
 
-.. autoexception:: ToolCallError()
+.. autoexception:: CallError()
 
 .. autoclass:: ToolCall()
 

@@ -5,7 +5,7 @@ The caller
 
 .. code-block:: python
 
-   from holon.app import App, ToolError, context
+   from holon.app import App, FnError, context
 
    app = App("com.example/shop", version="0.1.0", description="A shop")
 
@@ -15,7 +15,7 @@ The caller
        """Greet the caller by name."""
        principal = context().principal
        if principal is None:
-           raise ToolError("Sign in first.")
+           raise FnError("Sign in first.")
        return f"Hello, {principal.claims.get('name', 'you')}!"
 
 .. autofunction:: context

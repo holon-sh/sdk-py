@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from holon._client import App, Link, Own, Unread
-from holon.app import File, ToolCall, ToolCallError
+from holon.app import CallError, File, ToolCall
 from holon.testing import decline
 
 FILES = {"io.modelcontextprotocol/files": {"maxInlineBytes": 1024}}
@@ -129,7 +129,7 @@ async def test_a_server_that_keeps_asking_raises_the_question():
     link = Link(IDENTITY, {"orders": asgi_binding(asgi)})
     apps = index(link, {"orders": [tool_def("refund")]})
     replies[:] = [asking] * 11
-    with pytest.raises(ToolCallError) as capped:
+    with pytest.raises(CallError) as capped:
         await apps.using(elicit=decline).orders.refund()
     assert (
         capped.value.result.input_requests

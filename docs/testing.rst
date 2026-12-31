@@ -17,7 +17,7 @@ Testing
 
       Call one of the app's functions over MCP, or run one of its tasks to its end. It takes the function itself with
       its own arguments, and returns what the function returned, as it reads back from what was sent. Raises
-      :exc:`~holon.app.ToolCallError` when the function refuses.
+      :exc:`~holon.app.CallError` when the function refuses.
 
 .. autoclass:: Who()
    :members:

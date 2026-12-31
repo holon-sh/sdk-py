@@ -30,13 +30,13 @@ the `guide <https://holonlabs.ai/docs/>`_, and come here for the details.
    * - Know who is calling
      - :func:`context`
    * - Tell the caller what went wrong
-     - :exc:`ToolError`
+     - :exc:`FnError`
    * - Take or return a file
      - :class:`File`
    * - Call another app, or watch it
      - :data:`holon.apps.apps`
    * - Handle a call that was refused
-     - :exc:`ToolCallError`
+     - :exc:`CallError`
    * - Call an app's functions in a test
      - :func:`holon.testing.connect`
    * - Run an app without Holon

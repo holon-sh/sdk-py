@@ -27,7 +27,7 @@ from pydantic import BaseModel, Discriminator, Field, RootModel, Tag
 from pydantic.dataclasses import dataclass
 
 from holon._files import downloads
-from holon.app import Accept, App, File, MaxSize, ToolCallError, ToolError, ask
+from holon.app import Accept, App, CallError, File, FnError, MaxSize, ask
 from holon.serve import App as Served
 from holon.serve import _asgi
 from holon.testing import accept, connect
@@ -114,7 +114,7 @@ async def test_a_file_is_saved_whole_or_not_at_all(tmp_path):
 
     path = tmp_path / "orders.csv"
     for source, size in [(chunks(b"abc"), 4), (overflowing(), 2)]:
-        with pytest.raises(ToolError, match=f"than its size, {size}"):
+        with pytest.raises(ValueError, match=f"than its size, {size}"):
             await File(source, size=size).save(path)
         assert os.listdir(tmp_path) == []
 
@@ -564,9 +564,7 @@ async def test_a_call_whose_file_cannot_be_sent_does_not_run():
     ]:
         received = []
         async with peer(received, settings=settings) as apps:
-            with pytest.raises(
-                ToolError, match=f"reports.save did not run: .*{reason}"
-            ):
+            with pytest.raises(FnError, match=f"reports.save did not run: .*{reason}"):
                 await apps.reports.save(table=File(b"hi"))
         assert received == []
 
@@ -579,6 +577,6 @@ async def test_a_file_is_sent_once_the_approval_its_discovery_needs_is_given():
     assert ["data" in each["table"] for each in received] == [False, True]
 
     async with peer(received, settings=limits, approved=False) as apps:
-        with pytest.raises(ToolCallError, match="Allow it?.*console.example") as asked:
+        with pytest.raises(CallError, match="Allow it?.*console.example") as asked:
             await apps.reports.save(table=File(b"hi"))
     assert isinstance(asked.value.result, InputRequiredResult)

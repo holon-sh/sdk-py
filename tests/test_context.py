@@ -7,9 +7,9 @@ from mcp.server.auth.provider import AccessToken
 
 from holon.app import (
     Caller,
+    FnError,
     Principal,
     RequestContext,
-    ToolError,
     get_context,
 )
 
@@ -34,7 +34,7 @@ def test_request_context_owner() -> None:
     assert RequestContext(user, caller).owner == "user:https://id.example:ada"
     assert RequestContext(user, None).owner == "user:https://id.example:ada"
     assert RequestContext(None, caller).owner == "app_shop"
-    with pytest.raises(ToolError, match="Sign in first."):
+    with pytest.raises(FnError, match="Sign in first."):
         _ = RequestContext(None, None).owner
 
 

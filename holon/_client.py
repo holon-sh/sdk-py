@@ -45,7 +45,6 @@ from mcp.client import Transport
 from mcp.client.extension import ClientExtension, advertise
 from mcp.client.session import ClientRequestContext
 from mcp.client.streamable_http import streamable_http_client
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared import inbound
 from mcp.shared.exceptions import MCPError
 from mcp.shared.message import ClientMessageMetadata, SessionMessage
@@ -55,8 +54,8 @@ from typing_extensions import TypeVar
 
 import holon._context as _holon_context
 from holon import _errors, _events, _tasks
-from holon._context import _refuse, _request
-from holon._errors import ToolCallError, error_text
+from holon._context import _request
+from holon._errors import CallError, FnError
 from holon._events import ListedEvent, Subscription
 from holon._files import FILES, Written, repeatable
 from holon._generated import (
@@ -211,9 +210,8 @@ class _HolonAuth(httpx2.Auth):
                 )
             return None
         if current.expires_at is not None and time.time() >= current.expires_at:
-            _refuse(
-                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer must use with_subject(...).",
-                ToolError,
+            raise FnError(
+                "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer must use with_subject(...)."
             )
         return current.token
 
@@ -296,7 +294,7 @@ class _Peer:
         if isinstance(reply, CreateTaskResult):
             return await self.finished(name, reply.task_id)
         if isinstance(reply, types.InputRequiredResult) or reply.is_error:
-            raise ToolCallError(self.name, name, reply)
+            raise CallError(self.name, name, reply)
         return reply
 
     def task_state(
@@ -307,7 +305,7 @@ class _Peer:
                 return Working(message)
             case CompletedTask(result=result):
                 if result.is_error:
-                    return Failed(error_text(self.name, name, result))
+                    return Failed(str(CallError(self.name, name, result)))
                 self.check(name, result)
                 return TaskCompleted(result)
             case FailedTask(error=error):
@@ -329,27 +327,30 @@ class _Peer:
                 await waits.next()
                 continue
             waits = _errors.Waits()
-            match self.task_state(name, task):
-                case TaskCompleted(value=result):
+            match task:
+                case CompletedTask(result=result):
+                    if result.is_error:
+                        raise CallError(self.name, name, result)
+                    self.check(name, result)
                     return result
-                case Failed(message=message):
-                    result = (
-                        task.result
-                        if isinstance(task, CompletedTask)
-                        else _errors.tool_error(message)
-                    )
-                    raise ToolCallError(self.name, name, result)
-                case Cancelled():
+                case FailedTask(error=failed):
+                    raise MCPError.from_error_data(failed)
+                case CancelledTask():
                     said = f"{self.name}.{name} was cancelled."
-                    raise ToolCallError(self.name, name, _errors.tool_error(said))
-                case TaskInputRequired(input_requests=asked):
+                    raise CallError(
+                        self.name,
+                        name,
+                        _errors.tool_error(said),
+                        cancelled=True,
+                    )
+                case InputRequiredTask(input_requests=asked):
                     new = {key: asked[key] for key in asked if key not in answered}
                     answers = await self._answers(new)
                     if answers is None or any(
                         answer.action == "cancel" for answer in answers.values()
                     ):
                         asking = types.InputRequiredResult(input_requests=dict(asked))
-                        raise ToolCallError(self.name, name, asking)
+                        raise CallError(self.name, name, asking)
                     if new:
                         given = _tasks.UpdateParams(
                             task_id=task_id, input_responses={**answers}
@@ -492,11 +493,30 @@ class _Peer:
         return content
 
     async def task(
-        self, method: Method[_TaskParams, Reply], params: _TaskParams
+        self,
+        method: Method[_TaskParams, Reply],
+        params: _TaskParams,
+        *,
+        tool_name: str | None = None,
     ) -> Reply:
         params.meta = self.link.meta
-        async with self._session([_tasks.TASKS]) as client:
-            return await client.request(method, params)
+        try:
+            async with self._session([_tasks.TASKS]) as client:
+                return await client.request(method, params)
+        except MCPError as error:
+            if (
+                error.error.code == types.INVALID_PARAMS
+                and (parsed := _errors.holon_problem(error)) is not None
+                and parsed[0] == _errors.FN_ERROR_PROBLEM_TYPE
+            ):
+                prefix, sep, _ = params.task_id.partition(":")
+                resolved_tool = tool_name or (prefix if sep and prefix else method.name)
+                raise CallError(
+                    self.name,
+                    resolved_tool,
+                    _errors.tool_error(error.error.message, data=parsed[1]),
+                ) from error
+            raise
 
     async def event_poll(
         self,
@@ -1022,7 +1042,7 @@ class Apps:
                 put the call in ``asyncio.timeout``. A subscription that can't begin in this time raises.
             meta: MCP request metadata to send along.
             elicit: Answers the questions that functions ask, such as that of ``confirm``. Without one,
-                a call that asks raises ``ToolCallError``.
+                a call that asks raises ``CallError``.
         """
         now = self._link
         link = replace(

@@ -32,10 +32,7 @@ can call a declared function like any other, in the thread it is in, unless the 
 
 .. autoclass:: Question
 
-.. py:exception:: ToolError(message)
-
-   Raise it for what a caller should read, such as ``ToolError("tea is not on sale.")``. The message of any other
-   exception stays in the app's logs, and the caller gets a reference to look it up by.
+.. autoexception:: FnError(message, *, data=None)
 
 Bindings
 --------

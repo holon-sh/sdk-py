@@ -1495,15 +1495,17 @@ class App:
                     f"{file} is loaded as both {module} and {caller['__name__']}, which "
                     "makes two apps; make the App in a module of its own."
                 )
-        self._options: dict[str, Any] = {
-            "name": name,
-            "version": version,
-            "description": description,
-            "title": title,
-            "website_url": website_url,
-            "instructions": instructions,
-            "icons": icons,
-        }
+        self._make = partial(
+            _Server,
+            name,
+            version=version,
+            description=description,
+            title=title,
+            website_url=website_url,
+            instructions=instructions,
+            icons=icons,
+            lifespan=None if lifespan is None else lambda _: lifespan(self),
+        )
         declared = {
             "settings": settings,
             "egress": egress,
@@ -1512,7 +1514,6 @@ class App:
             "wellKnown": well_known,
         }
         self._declared = {k: v for k, v in declared.items() if v is not None}
-        self._lifespan = lifespan
         self._tools: dict[str, Tool] = {}
         self._starts: dict[str, _Job] = {}
         self._events: dict[str, _EventSource] = {}
@@ -1645,7 +1646,7 @@ class App:
                 FunctionResource(uri=_PAGE_URI, name="Page", fn=read_page)
             )
             extensions.append(apps)
-        lifespan, tools = self._lifespan, list(self._tools.values())
+        tools = list(self._tools.values())
         if any(marks_file(tool.parameters) for tool in tools):
             extensions.append(files := Files(tools))
             middleware.append(files.list_tools)
@@ -1656,10 +1657,8 @@ class App:
         if self._starts:
             extensions.append(tasks := _Tasks(self._starts))
             middleware.append(tasks)
-        server = _Server(
-            **self._options,
+        server = self._make(
             tools=tools,
-            lifespan=None if lifespan is None else lambda _: lifespan(self),
             extensions=extensions,
             middleware=middleware,
             subscriptions=self._changes,

@@ -1410,6 +1410,7 @@ class _Tasks(Extension, MethodMiddleware):
 
 
 class _Server(MCPServer[Any]):
+    _holon_tool_boundary = True
     page: Path | None = None
 
     def _fitting(self, options: dict[str, Any]) -> dict[str, Any]:
@@ -1451,7 +1452,9 @@ class _Server(MCPServer[Any]):
                     mcp_server=self, subscriptions=self._subscriptions
                 )
             return await tool.run_holon(arguments, context)
-        return await super().call_tool(name, arguments, context)
+        return await _boundary.call_raw_tool(
+            name, super().call_tool(name, arguments, context)
+        )
 
 
 def _server_json(directory: Path) -> Mapping[str, Any]:

@@ -205,8 +205,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
 ):
     monkeypatch.setenv("HOLON_PLATFORM", "1")
     monkeypatch.setenv("PEER_MCP_TOKEN", "secret")
-    answering = MCPServer("peer")
-    serving = HolonApp("com.example/caller", version="1", description="Caller")
+    answering, serving = MCPServer("peer"), MCPServer("caller")
     received, background, ended, job = set(), [], asyncio.Event(), None
     traces = []
 
@@ -219,9 +218,8 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         text = TextContent(type="text", text="Connect at https://example.com/auth")
         return CallToolResult(is_error=True, content=[text])
 
-    @serving.fn.write
+    @serving.tool()
     async def run() -> str:
-        """Run a peer call."""
         await job()
         return "ran"
 
@@ -264,7 +262,7 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         monkeypatch.setenv("PEER_MCP_URL", peer_origin + "/mcp")
         bound = {"peer": {"endpoint": peer_origin + "/mcp"}}
         explicit = index(Link(IDENTITY, bound), servers)
-        async with served(_asgi(App(serving.server))) as origin:
+        async with served(_asgi(App(serving))) as origin:
             for view, expected in [
                 (apps, (None, None, ann, "Bearer secret")),
                 (apps.with_subject("bob", actor="  "), ("bob", None, None, "Bearer secret")),

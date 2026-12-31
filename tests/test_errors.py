@@ -17,6 +17,7 @@ from helpers import (
     tool_def,
 )
 from mcp import Client, RequestTimeoutError
+from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import (
     ResourceError,
     UnexpectedToolError,
@@ -901,3 +902,108 @@ async def test_unprintable_cause_never_breaks_refusal(caplog):
                 await raw.request(POLL, {"name": "fail_evt", "cursor": "0"})
             assert evt_err.value.error.code == -32024
         assert "<unprintable>" in caplog.text
+
+
+@asynchronous
+async def test_raw_mcp_server_and_app_server_tools_preserve_fn_error_and_call_error(
+    caplog,
+):
+    downstream = shop()
+
+    @downstream.fn.read
+    def refuse_peer() -> str:
+        """Refuse with structured detail."""
+        raise FnError("Downstream denied.", data={"reason": "quota"})
+
+    async with connect(downstream) as downstream_client:
+        peers = index(
+            Link(IDENTITY, {"downstream": downstream_client.binding}),
+            {"downstream": await contract(downstream)},
+        )
+
+        def register_raw_tools(server: MCPServer[Any]) -> None:
+            @server.tool()
+            def refuse_fn() -> str:
+                raise FnError(
+                    "Out of stock.", data={"sku": "tea"}
+                ) from RuntimeError("RAW_CAUSE_SECRET")
+
+            @server.tool()
+            def need_owner() -> str:
+                return holon.app.context().owner
+
+            @server.tool()
+            async def relay_peer() -> str:
+                return await peers.downstream.refuse_peer()
+
+            @server.tool()
+            def bad_fn_data() -> str:
+                raise FnError("Broken detail.", data="not-a-dict")  # type: ignore[arg-type]
+
+            @server.tool()
+            def crash_raw() -> str:
+                raise RuntimeError("RAW_CRASH_SECRET")
+
+            @server.tool()
+            def upstream_refusal() -> str:
+                raise McpToolError("Upstream refusal.")
+
+        raw_server = MCPServer("raw-only")
+        register_raw_tools(raw_server)
+        # Wrapping via _asgi is idempotent across repeated calls.
+        _asgi(Served(raw_server))
+        wrapped = raw_server.call_tool
+        _asgi(Served(raw_server))
+        assert raw_server.call_tool is wrapped
+
+        holon_app = shop()
+        register_raw_tools(holon_app.server)
+
+        for target in (raw_server, holon_app):
+            async with connect(target) as client:
+                caplog.clear()
+                with caplog.at_level(logging.WARNING):
+                    fn_res = await client.tools.call("refuse_fn")
+                    owner_res = await client.tools.call("need_owner")
+                    peer_res = await client.tools.call("relay_peer")
+                    upstream_res = await client.tools.call("upstream_refusal")
+
+                assert fn_res.is_error
+                assert isinstance(fn_res.content[0], TextContent)
+                assert fn_res.content[0].text == "Out of stock."
+                assert fn_res.structured_content == {"sku": "tea"}
+                assert "RAW_CAUSE_SECRET" not in fn_res.content[0].text
+                assert "RAW_CAUSE_SECRET" in caplog.text
+                assert not [
+                    r for r in caplog.records if r.levelno >= logging.ERROR
+                ]
+
+                assert owner_res.is_error
+                assert isinstance(owner_res.content[0], TextContent)
+                assert owner_res.content[0].text == "Sign in first."
+
+                assert peer_res.is_error
+                assert isinstance(peer_res.content[0], TextContent)
+                assert peer_res.content[0].text == "Downstream denied."
+                assert peer_res.structured_content == {"reason": "quota"}
+
+                assert upstream_res.is_error
+                assert isinstance(upstream_res.content[0], TextContent)
+                assert "Upstream refusal." in upstream_res.content[0].text
+
+                with pytest.raises(MCPError) as bad_err:
+                    await client.tools.call("bad_fn_data")
+                assert bad_err.value.error.code == INTERNAL_ERROR
+
+                crash_res = await client.tools.call("crash_raw")
+                assert crash_res.is_error
+                assert isinstance(crash_res.content[0], TextContent)
+                assert "RAW_CRASH_SECRET" not in crash_res.content[0].text
+
+        # Direct app.server.call_tool also preserves FnError without going through _asgi.
+        direct = await holon_app.server.call_tool("refuse_fn", {})
+        assert isinstance(direct, CallToolResult)
+        assert direct.is_error
+        assert isinstance(direct.content[0], TextContent)
+        assert direct.content[0].text == "Out of stock."
+        assert direct.structured_content == {"sku": "tea"}

@@ -42,6 +42,7 @@ from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import holon._context as _holon_context
+from holon import _boundary
 from holon._context import _Request, _request, _valid_caller
 
 if TYPE_CHECKING:
@@ -187,6 +188,7 @@ async def serve(app: App) -> None:
 
 def _asgi(app: App, *, platform: bool | None = None) -> ASGIApp:
     server = app.server
+    _boundary.wrap_raw_server(server)
     served = server.streamable_http_app(
         stateless_http=True,
         transport_security=TransportSecuritySettings(

@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
+from weakref import WeakSet
 
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Context as McpContext
+from mcp.server.mcpserver.exceptions import UnexpectedToolError
 from mcp.shared.exceptions import MCPError, NoBackChannelError
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, CallToolResult
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    CallToolResult,
+    InputRequiredResult,
+)
 from opentelemetry import trace
 
 from holon._errors import (
@@ -23,6 +32,7 @@ from holon._errors import (
 
 _logger = logging.getLogger(__name__)
 _MAX_CAUSE_LEN = 4096
+_wrapped_servers: WeakSet[MCPServer[Any]] = WeakSet()
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,3 +169,33 @@ def rpc_error(
             data=fn_error_problem(outcome.data),
         )
     return outcome
+
+
+async def call_raw_tool(
+    name: str,
+    call: Awaitable[CallToolResult | InputRequiredResult],
+) -> CallToolResult | InputRequiredResult:
+    """Run an upstream ``MCPServer`` tool call, preserving Holon ``FnError`` and ``CallError`` refusals."""
+    try:
+        return await call
+    except UnexpectedToolError as error:
+        if isinstance(cause := error.__cause__, (FnError, CallError)):
+            return tool_result(name, cause)
+        raise
+
+
+def wrap_raw_server(server: MCPServer[Any]) -> None:
+    """Preserve Holon ``FnError`` and ``CallError`` refusals when serving a raw ``MCPServer``."""
+    if getattr(server, "_holon_tool_boundary", False) or server in _wrapped_servers:
+        return
+    original = server.call_tool
+
+    async def call_tool(
+        name: str,
+        arguments: dict[str, Any],
+        context: McpContext[Any, Any] | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        return await call_raw_tool(name, original(name, arguments, context))
+
+    server.call_tool = call_tool  # type: ignore[method-assign]
+    _wrapped_servers.add(server)

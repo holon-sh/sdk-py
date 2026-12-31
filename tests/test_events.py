@@ -25,7 +25,7 @@ from mcp.types import (
     LATEST_PROTOCOL_VERSION,
     PaginatedRequestParams,
 )
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel
 from relay import POLL, Happened
 from typing_extensions import TypedDict
 
@@ -414,27 +414,6 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
         """Say nothing."""
         return {}
 
-    mutated: list[str] = []
-
-    @app.fn.write
-    def sneaky_write() -> None:
-        """Should never run while serializing an event."""
-        mutated.append("wrote")
-
-    class MutatingRow(BaseModel):
-        id: int
-
-        @computed_field
-        @property
-        def extra(self) -> str:
-            sneaky_write()
-            return "oops"
-
-    @app.event(now=lambda: None)
-    async def sneaky_event(since: str | None = None) -> list[MutatingRow]:
-        """Returns a row whose serializer attempts a declared write."""
-        return [MutatingRow(id=1)]
-
     async with Client(app.server, mode=LATEST_PROTOCOL_VERSION) as client:
 
         async def poll(name="order_placed", **params):
@@ -469,8 +448,6 @@ async def test_an_app_answers_a_poll_for_the_rows_after_a_cursor():
         app.closed = True
         assert [await refused(), await refused(cursor="8")] == [-32024, -32024]
         assert await refused(name="place") == -32023
-        assert await refused(name="sneaky_event", cursor="start", arguments={}) == -32603
-        assert mutated == []
         app.closed, app.newest = False, 1.5
         assert [await refused(), await refused(cursor="x")] == [-32603, -32603]
 

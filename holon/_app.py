@@ -16,7 +16,12 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    asynccontextmanager,
+    contextmanager,
+)
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
@@ -27,6 +32,7 @@ from typing import (
     Any,
     Concatenate,
     Generic,
+    Literal,
     NoReturn,
     ParamSpec,
     Protocol,
@@ -113,10 +119,7 @@ from holon._context import (
     Caller,
     Principal,
     RequestContext,
-    _check_call,
-    _Effect,
     _refuse,
-    _Running,
     context,
 )
 from holon._errors import tool_error
@@ -140,6 +143,7 @@ from holon._tasks import (
     TaskId,
     TaskState,
     Working,
+    _running,
 )
 
 _PAGE_URI = "ui://page"
@@ -187,6 +191,9 @@ def ask(question: str, *, typed: str | None = None) -> Question:
     return Question(question, typed)
 
 
+_Effect: TypeAlias = Literal["read", "write", "destructive"]
+_reading: ContextVar[bool] = ContextVar("holon_reading", default=False)
+"""Whether the app answers a read. What it calls tells nobody, or a watch of it would never rest."""
 _Asked: TypeAlias = str | Question | None
 _Confirm: TypeAlias = Callable[..., _Asked | Awaitable[_Asked]]
 _Newest: TypeAlias = str | int | None
@@ -214,7 +221,17 @@ def _guarded(
     effect: _Effect, function: Callable[..., Any], changed: Callable[[], None]
 ) -> Callable[..., Any]:
     name = function.__name__
-    after = changed if effect != "read" else None
+
+    @contextmanager
+    def running() -> Iterator[None]:
+        token = _running.set(held := [function])
+        try:
+            yield
+        finally:
+            held.clear()
+            _running.reset(token)
+            if effect != "read" and not _reading.get():
+                changed()
 
     def finished(result: Any) -> Any:
         if isinstance(result, (Iterator, AsyncIterator)):
@@ -222,23 +239,26 @@ def _guarded(
         return result
 
     async def awaited(*args: Any, **kwargs: Any) -> Any:
-        with _Running(name, effect, after, function):
+        with running():
             return finished(await function(*args, **kwargs))
 
     def ran(*args: Any, **kwargs: Any) -> Any:
-        with _Running(name, effect, after, function):
+        with running():
             return finished(function(*args, **kwargs))
 
-    run = awaited if _is_async(function) else ran
-
-    @functools.wraps(
-        function, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
+    kept = (*functools.WRAPPER_ASSIGNMENTS, "__annotations__")
+    return functools.wraps(function, assigned=kept)(
+        awaited if _is_async(function) else ran
     )
-    def called(*args: Any, **kwargs: Any) -> Any:
-        _check_call(effect, name)
-        return run(*args, **kwargs)
 
-    return called
+
+@contextmanager
+def _answering(*, read: bool) -> Iterator[None]:
+    token = _reading.set(read)
+    try:
+        yield
+    finally:
+        _reading.reset(token)
 
 
 async def _run(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
@@ -281,8 +301,8 @@ class _Fn:
     ) -> Any:
         """Declare a function that changes nothing, as ``@app.fn.read`` or ``@app.fn.read(...)``.
 
-        Callers can also watch it, which gives them its answer again whenever that changes. A read
-        that calls a write of the app, or of another app, fails.
+        Callers can also watch it, which gives them its answer again whenever that changes. ``holon
+        check`` refuses a read that calls a write of the app, or of another app.
 
         Args:
             title (str): A name for people, which clients may show in place of the function's own.
@@ -323,8 +343,8 @@ class _Fn:
                 the caller has answered. A client that cannot ask the person gets an error, and the
                 function does not run. The app's own code cannot call a function that asks.
             destructive (bool): Whether the function may delete or overwrite something, which is
-                what callers assume by default. Clients may ask the person first, and a function
-                declared with ``destructive=False`` cannot call it.
+                what callers assume by default. Clients may ask the person first, and ``holon
+                check`` refuses a function declared with ``destructive=False`` that calls it.
             idempotent (bool): Whether calling the function again with the same arguments changes
                 nothing more.
             title (str): As for :meth:`~App.fn.read`.
@@ -370,8 +390,7 @@ def _confirmation(
         )
 
     async def prompt(**arguments: Any) -> Question | None:
-        with _Running(f"{name}'s confirm", "read"):
-            asked = await _run(confirm, **unread(arguments))
+        asked = await _run(confirm, **unread(arguments))
         return asked if isinstance(asked, Question | None) else ask(asked)
 
     prompt.__signature__ = inspect.Signature(read)  # type: ignore[attr-defined]
@@ -595,8 +614,7 @@ class _Function(FuncMetadata):
             return result
         if self.job is not None and self.job.get.fn_metadata is self and result is None:
             raise ToolError(f"You have no such {self.job.id}.")
-        with _Running(fn.__name__, self.effect):
-            answer = await self.answer(result)
+        answer = await self.answer(result)
         if self.job is not None and (waits := self.job.waits(self.job.state(result))):
             answer.content.append(TextContent(type="text", text=waits))
         return answer
@@ -831,8 +849,7 @@ class _EventSource:
         try:
             if poll.cursor is None:
                 given = {k: validated[k] for k in self._now_names}
-                with _Running(f"{self.name}'s now", "read"):
-                    newest = await _run(self._now, **given)
+                newest = await _run(self._now, **given)
                 if isinstance(newest, bool) or not isinstance(newest, _Newest):
                     raise TypeError(f"now returned {newest!r}, not a cursor or None.")
                 cursor = _BEGINNING if newest in (None, "") else str(newest)
@@ -843,8 +860,7 @@ class _EventSource:
                 else poll.cursor
             )
             raw = await _run(self.fn, **validated, since=since)
-            with _Running(self.name, "read"):
-                sent = _dump_output(self._returns, self._wrap_output, raw)
+            sent = _dump_output(self._returns, self._wrap_output, raw)
         except ToolError as error:
             raise MCPError(-32024, str(error)) from error
         except Exception as error:
@@ -896,7 +912,8 @@ class _Events(Extension):
     ) -> _events.PolledEvents:
         if (source := self._sources.get(poll.name)) is None:
             raise MCPError(-32023, f"There is no event {poll.name}.")
-        return await source.poll(poll)
+        with _answering(read=True):
+            return await source.poll(poll)
 
 
 def _task(start: str, id: TaskId, **state: object) -> dict[str, Any]:
@@ -1337,8 +1354,7 @@ class _Tasks(Extension, MethodMiddleware):
                 try:
                     if job.result is not None:
                         held = await job.result.fn(held, state)
-                    with _Running(gives.name, "read"):
-                        result = await cast(_Function, gives.fn_metadata).answer(held)
+                    result = await cast(_Function, gives.fn_metadata).answer(held)
                 except ToolError as error:
                     result = tool_error(str(error))
         return {"status": "completed", "result": result}
@@ -1377,8 +1393,11 @@ class _Server(MCPServer[Any]):
         arguments: dict[str, Any],
         context: McpContext[Any, Any] | None = None,
     ) -> CallToolResult | InputRequiredResult:
+        tool = self._tool_manager.get_tool(name)
+        hints = tool and tool.annotations
         try:
-            return await super().call_tool(name, arguments, context)
+            with _answering(read=bool(hints and hints.read_only_hint)):
+                return await super().call_tool(name, arguments, context)
         except NoBackChannelError as error:
             raise ToolError(
                 f"{name} asks its caller first, and this connection cannot carry the question."

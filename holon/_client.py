@@ -55,13 +55,7 @@ from typing_extensions import TypeVar
 
 import holon._context as _holon_context
 from holon import _errors, _events, _tasks
-from holon._context import (
-    _RANK,
-    _check_call,
-    _Effect,
-    _refuse,
-    _request,
-)
+from holon._context import _refuse, _request
 from holon._errors import ToolCallError, error_text
 from holon._events import ListedEvent, Subscription
 from holon._files import FILES, Written, repeatable
@@ -291,7 +285,6 @@ class _Peer:
     link: Link
     name: str
     tools: type[Any] | None
-    annotations: _Annotations | None
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None
@@ -361,7 +354,7 @@ class _Peer:
                         given = _tasks.UpdateParams(
                             task_id=task_id, input_responses={**answers}
                         )
-                        await self.task(_tasks.UPDATE, given, tool_name=name)
+                        await self.task(_tasks.UPDATE, given)
                         answered.update(new)
                         continue
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
@@ -444,17 +437,6 @@ class _Peer:
             answered += 1
             responses, state = {**answers}, result.request_state
 
-    def effect_of(self, name: str) -> _Effect | None:
-        hints = types.ToolAnnotations.model_validate(
-            (self.annotations or {}).get(name, {})
-        )
-        # https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
-        if hints.read_only_hint:
-            return "read"
-        if hints.read_only_hint is not None or hints.destructive_hint is not None:
-            return "write" if hints.destructive_hint is False else "destructive"
-        return None
-
     async def call(
         self,
         call: str | ToolCall[Any],
@@ -466,15 +448,14 @@ class _Peer:
     ) -> Reply:
         name, sent = self._resolve(call, arguments)
         label = f"{self.name}.{name}"
-        if self.annotations is not None and name not in self.annotations:
+        listed = self.tools and definition(self.tools, name)
+        if self.tools and not listed:
             raise ValueError(
                 f"{label} is not in the contract that holon.apps was generated from."
             )
-        if (effect := self.effect_of(name)) not in (None, "read"):
-            _check_call(effect, label)
         written = Written(sent)
         async with self._session(extensions) as client:
-            if self.tools and (listed := definition(self.tools, name)):
+            if listed:
                 client.session._absorb_tool_listing(
                     types.ListToolsResult(tools=[types.Tool.model_validate(listed)]),
                     complete=True,
@@ -510,30 +491,9 @@ class _Peer:
             return content.get("result")
         return content
 
-    def _task_effect(self, task_id: str, tool_name: str | None) -> _Effect:
-        own = self.effect_of(tool_name) if tool_name else None
-        prefix, sep, rest = task_id.partition(":")
-        if sep and prefix != tool_name:
-            encoded = self.effect_of(prefix)
-            if encoded is not None:
-                return encoded if own is None or _RANK[encoded] > _RANK[own] else own
-            began, has_raw, raw = rest.partition(":")
-            if has_raw and raw and began.isdigit() and len(began) >= 13:
-                return "destructive"
-        return own or "destructive"
-
     async def task(
-        self,
-        method: Method[_TaskParams, Reply],
-        params: _TaskParams,
-        *,
-        tool_name: str | None = None,
+        self, method: Method[_TaskParams, Reply], params: _TaskParams
     ) -> Reply:
-        if method is not _tasks.GET:
-            _check_call(
-                self._task_effect(params.task_id, tool_name),
-                f"{self.name}.{method.name}",
-            )
         params.meta = self.link.meta
         async with self._session([_tasks.TASKS]) as client:
             return await client.request(method, params)
@@ -752,11 +712,7 @@ class Task(Generic[Output]):
 
     async def cancel(self) -> None:
         """Ask the app to stop the work. It may end otherwise all the same."""
-        await self._peer.task(
-            _tasks.CANCEL,
-            _tasks.TaskParams(task_id=self.id),
-            tool_name=self._name,
-        )
+        await _Tasks(self._peer).cancel(self.id)
 
 
 @dataclass
@@ -990,10 +946,11 @@ class App:
         annotations: _Annotations | None = None,
         events: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
-        peer = _Peer(link, name, tools, annotations)
+        peer = _Peer(link, name, tools)
         if tools is not None:
             for wire_name, attr in methods(tools).items():
-                cls = _ReadTool if peer.effect_of(wire_name) == "read" else _Tool
+                hints = (annotations or {}).get(wire_name, {})
+                cls = _ReadTool if hints.get("readOnlyHint") else _Tool
                 setattr(self, attr, cls(peer, wire_name))
         for attr, spec in (events or {}).items():
             event = _EventTool(peer, spec["name"], spec.get("payloadSchema"))

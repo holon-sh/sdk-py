@@ -686,14 +686,15 @@ async def test_an_app_tells_its_clients_what_it_declares(mode):
 
 
 @pytest.mark.parametrize(
-    "declared",
+    ("declared", "refusal"),
     [
-        {"requires": MappingProxyType({"stock": {}})},
-        {"settings": [MappingProxyType({"name": "DATABASE_URL"})]},
+        ({"requires": MappingProxyType({"stock": {}})}, "mappingproxy"),
+        ({"settings": [MappingProxyType({"name": "DATABASE_URL"})]}, "mappingproxy"),
+        ({"settings": [{"name": "PREFIX", "default": "\ud800"}]}, "surrogates"),
     ],
 )
-def test_an_app_that_declares_what_json_cannot_hold_is_refused(declared):
-    with pytest.raises(ValueError, match="mappingproxy"):
+def test_an_app_that_declares_what_json_cannot_hold_is_refused(declared, refusal):
+    with pytest.raises(ValueError, match=refusal):
         offering(**declared)
 
 

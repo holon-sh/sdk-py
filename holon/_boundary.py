@@ -23,7 +23,6 @@ from holon._errors import (
 
 _logger = logging.getLogger(__name__)
 _MAX_CAUSE_LEN = 4096
-_EVENT_REFUSAL_CODE = -32024
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,18 +148,13 @@ def tool_result(name: str, error: Exception) -> CallToolResult:
     raise outcome from error
 
 
-def event_error(name: str, error: Exception) -> MCPError:
-    outcome = _classify(name, error)
-    if isinstance(outcome, _Refusal):
-        return MCPError(_EVENT_REFUSAL_CODE, outcome.message)
-    return outcome
-
-
-def task_rpc_error(name: str, error: Exception) -> MCPError:
+def rpc_error(
+    name: str, error: Exception, *, code: int = INVALID_PARAMS
+) -> MCPError:
     outcome = _classify(name, error)
     if isinstance(outcome, _Refusal):
         return MCPError(
-            INVALID_PARAMS,
+            code,
             outcome.message,
             data=fn_error_problem(outcome.data),
         )

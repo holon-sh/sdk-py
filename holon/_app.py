@@ -913,7 +913,7 @@ class _EventSource:
             last = str(chosen[-1]["id"]) if chosen else poll.cursor
             return self._polled(last, chosen, more=len(chosen) < len(all_rows))
         except Exception as error:
-            raise _boundary.event_error(self.name, error) from error
+            raise _boundary.rpc_error(self.name, error, code=-32024) from error
 
     def _polled(
         self, cursor: str, chosen: Sequence[dict[str, Any]] = (), *, more: bool = False
@@ -1025,14 +1025,10 @@ class _Job:
 
     def state(self, job: Any) -> TaskState:
         state: TaskState = job["state"] if isinstance(job, Mapping) else job.state
-        if isinstance(state, InputRequired):
-            if state.url:
-                if self.cancel is None:
-                    raise TypeError(
-                        f"{state.question!r} has a url, and nothing runs when the person says no: the task needs a cancel."
-                    )
-            else:
-                self.update_for(state)
+        if isinstance(state, InputRequired) and state.url and self.cancel is None:
+            raise TypeError(
+                f"{state.question!r} has a url, and nothing runs when the person says no: the task needs a cancel."
+            )
         return state
 
     def update_for(self, state: InputRequired) -> _Answer:
@@ -1333,7 +1329,7 @@ class _Tasks(Extension, MethodMiddleware):
         except _NoJob:
             raise MCPError(INVALID_PARAMS, "Task not found") from None
         except Exception as error:
-            raise _boundary.task_rpc_error(f"{start}'s task", error) from error
+            raise _boundary.rpc_error(f"{start}'s task", error) from error
         return start, TaskId(id), job, held, state
 
     async def _get(
@@ -1367,7 +1363,7 @@ class _Tasks(Extension, MethodMiddleware):
             if stops and job.cancel is not None:
                 await job.cancel.fn(held, state)
         except Exception as error:
-            raise _boundary.task_rpc_error(f"{start}'s task", error) from error
+            raise _boundary.rpc_error(f"{start}'s task", error) from error
         return EmptyResult()
 
     async def _state(

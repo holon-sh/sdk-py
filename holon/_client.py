@@ -320,7 +320,11 @@ class _Peer:
         waits, answered = _errors.Waits(), set[str]()
         while True:
             try:
-                task = await _Tasks(self).get(task_id)
+                task = (
+                    await self.task(
+                        _tasks.GET, _tasks.TaskParams(task_id=task_id), tool_name=name
+                    )
+                ).root
             except Exception as error:
                 if not _errors.passing(error) or waits.count == _PATIENCE:
                     raise
@@ -355,7 +359,7 @@ class _Peer:
                         given = _tasks.UpdateParams(
                             task_id=task_id, input_responses={**answers}
                         )
-                        await self.task(_tasks.UPDATE, given)
+                        await self.task(_tasks.UPDATE, given, tool_name=name)
                         answered.update(new)
                         continue
             await asyncio.sleep((task.poll_interval_ms or 1000) / 1000)
@@ -510,7 +514,9 @@ class _Peer:
                 and parsed[0] == _errors.FN_ERROR_PROBLEM_TYPE
             ):
                 prefix, sep, _ = params.task_id.partition(":")
-                resolved_tool = tool_name or (prefix if sep and prefix else method.name)
+                resolved_tool = (
+                    (prefix if sep and prefix else None) or tool_name or method.name
+                )
                 raise CallError(
                     self.name,
                     resolved_tool,
@@ -719,7 +725,12 @@ class Task(Generic[Output]):
 
     async def status(self) -> TaskProgress[Output]:
         """Ask once where the task is."""
-        state = self._peer.task_state(self._name, await _Tasks(self._peer).get(self.id))
+        fetched = (
+            await self._peer.task(
+                _tasks.GET, _tasks.TaskParams(task_id=self.id), tool_name=self._name
+            )
+        ).root
+        state = self._peer.task_state(self._name, fetched)
         return (
             TaskCompleted(self._decode(state.value))
             if isinstance(state, TaskCompleted)
@@ -732,7 +743,9 @@ class Task(Generic[Output]):
 
     async def cancel(self) -> None:
         """Ask the app to stop the work. It may end otherwise all the same."""
-        await _Tasks(self._peer).cancel(self.id)
+        await self._peer.task(
+            _tasks.CANCEL, _tasks.TaskParams(task_id=self.id), tool_name=self._name
+        )
 
 
 @dataclass

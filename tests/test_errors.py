@@ -381,7 +381,10 @@ async def test_validator_fn_error_and_event_boundary_classification(caplog):
                 POLL, {"name": "updates", "arguments": {"flt": {"store": "closed"}}}
             )
         assert refused_ev.value.error.code == -32024
-        assert refused_ev.value.error.data is None
+        assert refused_ev.value.error.data == {
+            "type": FN_ERROR_PROBLEM_TYPE,
+            "structuredContent": {"store": "closed"},
+        }
         assert "ARCHIVE_FLAG" not in refused_ev.value.error.message
 
         with pytest.raises(MCPError, match="Invalid arguments:") as bad_args:
@@ -389,7 +392,7 @@ async def test_validator_fn_error_and_event_boundary_classification(caplog):
                 POLL, {"name": "updates", "arguments": {"flt": {"store": 123}}}
             )
         assert bad_args.value.error.code == -32024
-        assert bad_args.value.error.data is None
+        assert bad_args.value.error.data == {"type": FN_ERROR_PROBLEM_TYPE}
 
         for store, cursor, secret in (
             ("boom", None, "VALIDATOR_SECRET"),
@@ -406,6 +409,22 @@ async def test_validator_fn_error_and_event_boundary_classification(caplog):
                 await client.request(POLL, params)
             assert crash_ev.value.error.code == INTERNAL_ERROR
             assert secret not in crash_ev.value.error.message
+
+    # A peer event refusal carries the fn-error marker so an outer function calling event.now() relays it cleanly.
+    outer = shop()
+    async with connect(app) as evt_peer:
+        peer_link = Link(IDENTITY, {"events": evt_peer.binding})
+        peer_app = index(peer_link, {"events": await contract(app)}).events
+
+        @outer.fn.read
+        async def check_peer_event() -> str:
+            """Call a peer event's now() and let refusals propagate."""
+            return await peer_app.events.now("updates", {"flt": {"store": "closed"}})
+
+        async with connect(outer) as outer_client:
+            with pytest.raises(CallError, match="Store is permanently closed.") as rel:
+                await outer_client.call(check_peer_event)
+            assert rel.value.data == {"store": "closed"}
 
 
 @asynchronous
@@ -671,6 +690,38 @@ async def test_task_update_cancel_and_result_refusal_data_and_crash_redaction():
                 await action()
             assert crash.value.error.code == INTERNAL_ERROR
             assert secret not in crash.value.error.message
+
+        # Cancelling a waiting task whose update handler was removed still works via both tasks/cancel and the cancel tool.
+        job.state, job.mode = ghost, "ok"
+        await run.cancel()
+        cancelled = await ada.tools.call("cancel_job", {"job_id": job.job_id})
+        assert not cancelled.is_error
+
+        # Typed Task handles preserve their tool name when a peer uses opaque (unprefixed) task IDs.
+        async def refuse_opaque(ctx, call_next):
+            if ctx.method in ("tasks/get", "tasks/cancel"):
+                raise MCPError(
+                    INVALID_PARAMS,
+                    "Task locked.",
+                    {
+                        "type": FN_ERROR_PROBLEM_TYPE,
+                        "structuredContent": {"reason": "locked"},
+                    },
+                )
+            return await call_next(ctx)
+
+        async with peer_apps(
+            "opaque", refuse_opaque, [tool_def("export")]
+        ) as opaque_apps:
+            opaque_task = opaque_apps.opaque.export.task("opaque-1")
+            for op in (opaque_task.status, opaque_task.result, opaque_task.cancel):
+                with pytest.raises(CallError, match="Task locked.") as err:
+                    await op()
+                assert (err.value.app, err.value.tool, err.value.data) == (
+                    "opaque",
+                    "export",
+                    {"reason": "locked"},
+                )
 
 
 @asynchronous

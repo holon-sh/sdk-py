@@ -50,7 +50,6 @@ jobs:
       - name: Set the dev version (not committed)
         run: uv version --frozen "$VERSION"
       - run: uv run --frozen --no-dev --group docs sphinx-build -W -b json docs docs/_build
-      - run: cp docs/moved.html docs/_build/index.html && cp docs/moved.html docs/_build/404.html
       - uses: actions/upload-pages-artifact@v5
         with:
           path: docs/_build

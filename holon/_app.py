@@ -21,7 +21,6 @@ from contextlib import (
     asynccontextmanager,
     contextmanager,
 )
-from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
@@ -192,8 +191,6 @@ def ask(question: str, *, typed: str | None = None) -> Question:
 
 
 _Effect: TypeAlias = Literal["read", "write", "destructive"]
-_reading: ContextVar[bool] = ContextVar("holon_reading", default=False)
-"""Whether the app answers a read. What it calls tells nobody, or a watch of it would never rest."""
 _Asked: TypeAlias = str | Question | None
 _Confirm: TypeAlias = Callable[..., _Asked | Awaitable[_Asked]]
 _Newest: TypeAlias = str | int | None
@@ -230,7 +227,7 @@ def _guarded(
         finally:
             held.clear()
             _running.reset(token)
-            if effect != "read" and not _reading.get():
+            if effect != "read":
                 changed()
 
     def finished(result: Any) -> Any:
@@ -250,15 +247,6 @@ def _guarded(
     return functools.wraps(function, assigned=kept)(
         awaited if _is_async(function) else ran
     )
-
-
-@contextmanager
-def _answering(*, read: bool) -> Iterator[None]:
-    token = _reading.set(read)
-    try:
-        yield
-    finally:
-        _reading.reset(token)
 
 
 async def _run(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
@@ -912,8 +900,7 @@ class _Events(Extension):
     ) -> _events.PolledEvents:
         if (source := self._sources.get(poll.name)) is None:
             raise MCPError(-32023, f"There is no event {poll.name}.")
-        with _answering(read=True):
-            return await source.poll(poll)
+        return await source.poll(poll)
 
 
 def _task(start: str, id: TaskId, **state: object) -> dict[str, Any]:
@@ -1393,11 +1380,8 @@ class _Server(MCPServer[Any]):
         arguments: dict[str, Any],
         context: McpContext[Any, Any] | None = None,
     ) -> CallToolResult | InputRequiredResult:
-        tool = self._tool_manager.get_tool(name)
-        hints = tool and tool.annotations
         try:
-            with _answering(read=bool(hints and hints.read_only_hint)):
-                return await super().call_tool(name, arguments, context)
+            return await super().call_tool(name, arguments, context)
         except NoBackChannelError as error:
             raise ToolError(
                 f"{name} asks its caller first, and this connection cannot carry the question."

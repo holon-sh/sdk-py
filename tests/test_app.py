@@ -1,6 +1,4 @@
-import asyncio
 import contextlib
-import functools
 import importlib
 import json
 import re
@@ -9,8 +7,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from functools import partial
-from operator import attrgetter, methodcaller
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
@@ -18,7 +14,7 @@ from typing import Annotated, Any, Literal
 import httpx2
 import pytest
 from generated import index
-from helpers import asynchronous, served
+from helpers import asynchronous, behind_holon, served
 from jsonschema import validate
 from mcp import Client
 from mcp.server.apps import APP_MIME_TYPE
@@ -710,214 +706,65 @@ def declared(declare, name, body):
 
 
 @asynchronous
-async def test_a_function_calls_only_functions_of_its_own_effect_or_weaker(caplog):
-    changed, left_behind, released = [], [], asyncio.Event()
+async def test_a_function_undoes_its_work_in_its_own_app_and_in_another(monkeypatch):
+    held, charged = [], []
+    ledger, app = offering(), offering()
+
+    @ledger.fn(destructive=False)
+    def charge(cents: int) -> None:
+        """Charge an amount."""
+        charged.append(cents)
+
+    @ledger.fn
+    def refund(cents: int) -> None:
+        """Take a charge back."""
+        charged.remove(cents)
+
+    @app.fn
+    def release() -> None:
+        """Release the lamp."""
+        held.clear()
+
+    @app.fn(destructive=False)
+    async def place() -> None:
+        """Place an order that fails."""
+        held.append("lamp")
+        await apps.ledger.charge(cents=900)
+        assert (held, charged) == (["lamp"], [900])
+        await apps.ledger.refund(cents=900)
+        release()
+
+    async with behind_holon(monkeypatch, ledger=ledger) as (apps, _), connect(app) as c:
+        await c.call(place)
+    assert (held, charged) == ([], [])
+
+
+@asynchronous
+async def test_what_a_function_and_its_callers_in_the_app_cannot_do(caplog):
     app = offering()
-    reprice = declared(app.fn.write, "reprice", lambda: changed.append("price"))
-    wipe = declared(app.fn.write, "wipe", lambda: changed.append("everything"))
-    price_of = declared(app.fn.read, "price_of", list)
-    peek = declared(
-        app.fn.read, "peek", lambda: [each() for each in (price_of, reprice)]
-    )
-
-    def in_thread(function):
-        @functools.wraps(function)
-        async def called():
-            await asyncio.to_thread(function)
-
-        return called
-
-    def after(first):
-        return lambda function: functools.wraps(function)(
-            lambda: (first(), function())[1]
-        )
-
-    @app.fn.write(destructive=False)
-    @in_thread
-    def restock() -> None:
-        """Restock."""
-        changed.append("stock")
-
-    @app.fn.read
-    @after(price_of)
-    async def browse() -> None:
-        """Start a write and return at once."""
-        left_behind.append(asyncio.create_task(restock()))
-
-    @app.fn.read
-    @after(reprice)
-    async def look() -> None:
-        """Look, once a decorator has written."""
 
     @app.fn.read
     def lazily() -> list[None]:
         """Return before its work is done."""
-        return (each() for each in [reprice])
+        return (each for each in [None])
 
-    @app.fn.read
-    def hide() -> None:
-        """Hide a refusal."""
-        with contextlib.suppress(RuntimeError):
-            reprice()
-
-    @app.fn.read
-    async def watch() -> None:
-        """Leave a task behind."""
-
-        async def work():
-            await released.wait()
-            reprice()
-
-        left_behind.append(asyncio.create_task(work()))
-
-    @app.fn.read
-    async def visit() -> None:
-        """Call a read that leaves a task behind."""
-        await watch()
-
-    @app.fn.read
-    async def wait() -> None:
-        """Wait for what another read left behind."""
-        await watch()
-        released.set()
-        await left_behind.pop()
-
-    async def confirm():
-        reprice()
-
-    @app.fn.write(confirm=confirm)
+    @app.fn.write(confirm=lambda: "Remove?")
     def remove() -> None:
         """Remove."""
 
-    @app.fn.write(destructive=False, confirm=lambda: ask("Tidy?"))
-    def tidy() -> None:
-        """Tidy."""
-        wipe()
+    @app.fn.write
+    def retire() -> None:
+        """Remove without asking."""
+        remove()
 
-    retire = declared(app.fn.write, "retire", remove)
-    price_changed = "is declared read and called reprice, which may be destructive"
-    rows = [
-        (peek, f"peek {price_changed}"),
-        (hide, f"hide {price_changed}"),
-        (lazily, "lazily returns an iterator; return a list instead"),
-        (declared(app.fn.write, "outer", peek), f"peek {price_changed}"),
-        (wait, f"wait {price_changed}"),
-        (remove, f"remove's confirm {price_changed}"),
-        (look, f"look {price_changed}"),
-        (browse, "browse is declared read and called restock, which is not read-only"),
-        (
-            tidy,
-            "tidy is declared destructive=False and called wipe, which may be destructive",
-        ),
-        (retire, "remove asks its caller first, so it runs only as a tool call"),
-    ]
     async with connect(app) as client:
-        for function, refusal in rows:
-            caplog.clear()
-            shown = pytest.raises(MCPError, match=f"^{function.__name__} failed")
-            with contextlib.nullcontext() if function is hide else shown:
-                await client.using(elicit=accept).call(function)
-            logged = [r.message for r in caplog.records if r.name == "holon._context"]
-            assert (logged, changed) == ([refusal], [])
-        await client.call(visit)
-        await left_behind.pop()
-        await client.call(restock)
-        assert changed == ["price", "stock"]
-    with pytest.raises(RuntimeError, match=f"peek {price_changed}"):
-        peek()
-
-
-@asynchronous
-async def test_a_function_calls_only_tools_of_its_own_effect_or_weaker(monkeypatch):
-    stock = {"lamp": 2}
-    app = offering()
-
-    @app.fn.write
-    def reserve(quantity: int) -> None:
-        """Reserve lamps."""
-        stock["lamp"] -= quantity
-
-    @app.fn.write
-    def clear() -> None:
-        """Clear the stock."""
-        stock.clear()
-
-    listed = [
-        tool.model_dump(mode="json", by_alias=True, exclude_none=True)
-        for tool in await app.server.list_tools()
-    ]
-    said = {
-        "reserve": {"destructiveHint": False},
-        "clear": {"readOnlyHint": False},
-    }
-    harmless = {"clear": {"readOnlyHint": True, "destructiveHint": True}}
-
-    def calling(annotations, bindings=None):
-        link = Link({"name": "shop", "version": "1"}, bindings)
-        tools = [
-            {**tool, "annotations": annotations.get(tool["name"], {})}
-            for tool in listed
-        ]
-        return index(link, {"catalog": tools})
-
-    async def order(declare, call):
-        async def order() -> None:
-            """Order."""
-            await call()
-
-        await declare(offering().fn)(order)()
-
-    read, adding = attrgetter("read"), methodcaller("write", destructive=False)
-    reached, serve = [], _asgi(Served(app.server))
-
-    async def recording(scope, receive, send):
-        if scope["type"] == "http":
-            reached.append(scope["path"])
-        await serve(scope, receive, send)
-
-    async with served(recording) as origin:
-        endpoint = f"{origin}/mcp"
-        monkeypatch.setenv("CATALOG_MCP_URL", endpoint)
-        apps, lenient = calling(said), calling(harmless)
-        destructive = {"clear": {"destructiveHint": True}}
-        bound = calling(destructive, {"catalog": {"endpoint": endpoint}})
-        for view in (
-            apps,
-            bound,
-            apps.using(timeout=5),
-            apps.with_subject("ada"),
-            apps.with_subject().using(timeout=5),
+        for function, refusal in (
+            (lazily, "lazily returns an iterator; return a list instead"),
+            (retire, "remove asks its caller first, so it runs only as a tool call"),
         ):
-            catalog = view.catalog
-            for call in [
-                catalog.clear,
-                partial(catalog.tools.call, "clear"),
-                partial(catalog.tools.call, catalog.clear.prepare()),
-                partial(catalog.tasks.start, "clear"),
-                partial(catalog.tasks.cancel, "clear:1:a"),
-                partial(catalog.tasks.update, "clear:1:a", {}),
-            ]:
-                refusal = r"declared read and called catalog.(clear|tasks/\w+), which may be d"
-                with pytest.raises(RuntimeError, match=refusal):
-                    await order(read, call)
-        reserve = partial(apps.catalog.reserve, quantity=1)
-        for declare, call, refusal in [
-            (read, reserve, "read and called catalog.reserve, which is not read-only"),
-            (
-                adding,
-                apps.catalog.clear,
-                "destructive=False and called catalog.clear, which may be destructive",
-            ),
-        ]:
-            with pytest.raises(RuntimeError, match=f"order is declared {refusal}"):
-                await order(declare, call)
-        assert not reached
-
-        await order(adding, reserve)
-        await order(read, partial(lenient.catalog.reserve, quantity=1))
-        assert stock == {"lamp": 0}
-        await order(read, lenient.catalog.clear)
-        assert stock == {}
+            with pytest.raises(MCPError, match=f"^{function.__name__} failed"):
+                await client.call(function)
+            assert refusal in caplog.text
 
 
 @asynchronous

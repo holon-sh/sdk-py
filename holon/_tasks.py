@@ -17,11 +17,11 @@ from typing import Annotated, Any, Generic, Literal, TypeAlias, TypeVar
 
 from mcp import Method, types
 from mcp.client.extension import advertise
-from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyUrl, Discriminator, Field, RootModel, Tag, TypeAdapter
 from pydantic_core import PydanticCustomError, core_schema
 
 from holon._context import context
+from holon._errors import FnError
 
 # https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 TASKS = advertise("io.modelcontextprotocol/tasks")
@@ -64,7 +64,7 @@ class TaskId(str):
             if isinstance(info.context, Counter):
                 try:
                     known = made._is_for(context().owner)
-                except ToolError as error:
+                except FnError as error:
                     raise PydanticCustomError(
                         "task_id", "{said}", {"said": str(error)}
                     ) from error
@@ -154,7 +154,7 @@ class Failed:
     """The work has ended without a result.
 
     Attributes:
-        message: Why. The task's callers get it, as they get that of a ``ToolError``.
+        message: Why. The task's callers get it, as they get that of a ``FnError``.
     """
 
     message: str

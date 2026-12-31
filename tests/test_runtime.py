@@ -10,7 +10,7 @@ from typing_extensions import TypedDict
 
 from holon._client import App, Link
 from holon.app import App as ServerApp
-from holon.app import File, ToolCallError, downloads
+from holon.app import CallError, File, downloads
 
 READ = {
     "name": "read",
@@ -64,10 +64,10 @@ async def test_clients_preserve_mcp_results_and_validate(monkeypatch):
         assert sent["_meta"][CLIENT_INFO_META_KEY]["name"] == "checkout"
 
         failed = await bound.orders.tools.call("read", {"id": "error"})
-        with pytest.raises(ToolCallError, match=r"^error\nerror$") as error:
+        with pytest.raises(CallError, match=r"^error\nerror$") as error:
             await bound.orders.read(id="error")
         assert failed.is_error and error.value.result == failed
-        with pytest.raises(ToolCallError, match=r"^orders\.read: tool failed$"):
+        with pytest.raises(CallError, match=r"^orders\.read: tool failed$"):
             await bound.orders.read(id=" ")
         for value in ["bad", "empty"]:
             with pytest.raises(ValueError):

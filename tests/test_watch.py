@@ -21,7 +21,6 @@ from helpers import (
 )
 from mcp import Client
 from mcp.server.lowlevel import Server
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler
 from mcp.shared.exceptions import MCPError
 from mcp.types import LATEST_PROTOCOL_VERSION
@@ -29,7 +28,7 @@ from typing_extensions import TypedDict
 
 import holon._serving
 import holon._watch
-from holon.app import App, File, MaxSize, ToolCallError
+from holon.app import App, CallError, File, FnError, MaxSize
 from holon.serve import App as Served
 from holon.serve import _asgi
 
@@ -49,7 +48,7 @@ def shop():
         """Open orders."""
         app.reads.append(store)
         if app.closed:
-            raise ToolError("The store is closed.")
+            raise FnError("The store is closed.")
         if len(app.reads) == 2:
             raise ConnectionError
         return [{"id": each} for each in app.placed]
@@ -100,7 +99,7 @@ async def test_a_watch_gives_the_answer_at_once_and_after_each_change_until_it_i
 
             app.closed = True
             await app.changed()
-            with pytest.raises(ToolCallError, match="The store is closed"):
+            with pytest.raises(CallError, match="The store is closed"):
                 await following
             with pytest.raises(StopAsyncIteration):
                 await anext(watching)
@@ -154,7 +153,7 @@ async def test_a_watch_sends_the_same_arguments_each_time(monkeypatch):
                 await anext(watching)
         # A file over the app's limit is refused before it is opened.
         source = Once()
-        with pytest.raises(ToolError, match="over 9 bytes"):
+        with pytest.raises(FnError, match="over 9 bytes"):
             await anext(apps.names.matching.watch(file=File(source, size=10), **names))
         assert not source.opened
     assert app.read == [(b"abc", "u", "f", "c")] * 4

@@ -12,9 +12,10 @@ from typing import Any, NoReturn, cast
 
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel
 from typing_extensions import TypedDict
+
+from holon._errors import FnError
 
 _logger = logging.getLogger(__name__)
 
@@ -164,13 +165,13 @@ class RequestContext:
         """A stable key for data that belongs to the caller.
 
         It is ``user:<issuer>:<subject>`` for a person, or else the calling app's ``identifier``.
-        Raises ``ToolError("Sign in first.")`` when the caller is neither.
+        Raises ``FnError("Sign in first.")`` when the caller is neither.
         """
         if self.principal is not None:
             return f"user:{self.principal.issuer}:{self.principal.subject}"
         if self.caller is not None:
             return self.caller.identifier
-        raise ToolError("Sign in first.")
+        raise FnError("Sign in first.")
 
 
 def context() -> RequestContext:
@@ -250,6 +251,6 @@ _request: ContextVar[_Request | None] = ContextVar("holon_request", default=None
 _serving_on_platform: int = 0
 
 
-def _refuse(refusal: str, error: type[Exception] = RuntimeError) -> NoReturn:
+def _refuse(refusal: str) -> NoReturn:
     _logger.error(refusal)
-    raise error(refusal)
+    raise RuntimeError(refusal)

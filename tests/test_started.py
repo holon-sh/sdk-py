@@ -36,16 +36,16 @@ from holon._serving import Changes
 from holon._tasks import GET, TASKS, TaskParams
 from holon.app import (
     App,
+    CallError,
     Cancelled,
     Completed,
     Failed,
+    FnError,
     InputRequired,
     TaskCompleted,
     TaskId,
     TaskInputRequired,
     TaskState,
-    ToolCallError,
-    ToolError,
     Working,
 )
 from holon.testing import connect, decline
@@ -89,7 +89,7 @@ def reports():
     async def export_orders(store: str) -> Export:
         """Export a store's orders."""
         if store == "none":
-            raise ToolError("No such store.")
+            raise FnError("No such store.")
         export = Export(export_id=TaskId.new(), store=store)
         if store == "quick":
             export.state = Completed()
@@ -114,14 +114,14 @@ def reports():
     def find_export(export: Export) -> Address:
         """Get the address of an export that is ready."""
         if export.drive == "gone":
-            raise ToolError("The drive is gone.")
+            raise FnError("The drive is gone.")
         return {"url": export.drive or export.store}
 
     @app.fn.read
     def get_audit(*, audit_id: TaskId) -> Audit:
         """Look at an audit."""
         if audit_id not in app.jobs:
-            raise ToolError("No such audit.")
+            raise FnError("No such audit.")
         return app.jobs[audit_id]
 
     @app.task(get=get_audit)
@@ -192,8 +192,11 @@ async def test_a_task_starts_tracks_and_cancels_with_own_effect(monkeypatch):
             run = await fn.start(**arguments)
             await run.cancel()
             assert await run.status() == Cancelled()
-            with pytest.raises(ToolCallError, match=f"{fn._name} was cancelled"):
+            with pytest.raises(
+                CallError, match=f"{fn._name} was cancelled"
+            ) as cancelled:
                 await run.result()
+            assert cancelled.value.cancelled is True
         # A read task changes nothing, also when it is cancelled.
         assert heard == ["changed"] * 2
 
@@ -203,7 +206,7 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
     app = reports()
     async with called(app) as client:
         export = client.export_orders
-        with pytest.raises(ToolCallError, match="No such store"):
+        with pytest.raises(CallError, match="No such store"):
             await export.start(store="none")
         for store, why in (
             ("unsaved", "You have no such export_id"),
@@ -217,7 +220,7 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
         job = only(app)
         job.state = Failed("The store closed.")
         assert await run.status() == Failed("The store closed.")
-        with pytest.raises(ToolCallError, match="The store closed"):
+        with pytest.raises(CallError, match="The store closed"):
             await run.result()
         job.state, job.drive = Completed(), "gone"
         assert await run.status() == Failed("The drive is gone.")
@@ -236,15 +239,14 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
         with pytest.raises(MCPError, match="audit's task failed"):
             await audit.cancel()
         del app.jobs[checked.audit_id]
-        with pytest.raises(MCPError, match="No such audit") as refused:
+        with pytest.raises(CallError, match="No such audit"):
             await audit.status()
-        assert refused.value.error.code == INVALID_PARAMS
 
         name, id = run.id.split(":", 1)
         gone_id = f"{name}:{checked.audit_id}"
-        for bad in (gone_id, f"get_export:{id}", id, f"{name}:{id}0"):
+        for bad in (f"get_export:{id}", id, gone_id, f"{name}:{id}0"):
             for ask in (export.task(bad).result, export.task(bad).cancel):
-                with pytest.raises(MCPError, match="Task not found|no such") as gone:
+                with pytest.raises(MCPError, match="Task not found") as gone:
                     await ask()
                 assert gone.value.error.code == INVALID_PARAMS
 
@@ -257,15 +259,18 @@ async def test_what_a_task_does_not_come_to_is_raised(caplog):
 async def test_a_task_belongs_to_whoever_started_it():
     app = reports()
     async with connect(app) as nobody:
-        with pytest.raises(ToolCallError, match="Sign in first"):
+        with pytest.raises(CallError, match="Sign in first"):
             await nobody.start(app.export_orders, store="sf")
         ada, bob = nobody.as_(ADA), nobody.as_(BOB)
         held = await ada.start(app.export_orders, store="sf")
         id = held.split(":", 1)[1]
+        for ask in (bob.tasks.get, bob.tasks.cancel):
+            with pytest.raises(MCPError, match="Task not found"):
+                await ask(held)
+        for ask in (nobody.tasks.get, nobody.tasks.cancel):
+            with pytest.raises(CallError, match="Sign in first"):
+                await ask(held)
         for other in (bob, nobody):
-            for ask in (other.tasks.get, other.tasks.cancel):
-                with pytest.raises(MCPError, match="no such export_id|Sign in first"):
-                    await ask(held)
             for name in ("get_export", "stop_export", "find_export"):
                 refused = await other.tools.call(name, {"export_id": id})
                 assert refused.is_error, name
@@ -348,7 +353,7 @@ async def test_a_person_answers_what_a_task_asks():
             )
         )
         assert waiting == TaskInputRequired({key: asked}, "Which drive?")
-        with pytest.raises(ToolCallError, match="Which drive"):
+        with pytest.raises(CallError, match="Which drive"):
             await run.result()
 
         def said(action, **content):
@@ -361,9 +366,8 @@ async def test_a_person_answers_what_a_task_asks():
             ({"drive": None}, "drive: Field required"),
             ({"drive": "too long"}, "5 char"),
         ):
-            with pytest.raises(MCPError, match=why) as refused:
+            with pytest.raises(CallError, match=why):
                 await update(run.id, {key: said("accept", **wrong)})
-            assert refused.value.error.code == INVALID_PARAMS
         assert await run.status() == waiting
         await update(run.id, {key: said("accept", drive="C")})
         assert await run.result() == {"url": "C"}
@@ -394,7 +398,7 @@ async def test_the_clients_of_a_person_who_can_be_asked_put_the_question_to_them
         job = only(app)
         job.state = InputRequired("Which drive?")
         async with called(app, dismiss) as client:
-            with pytest.raises(ToolCallError, match="Which drive"):
+            with pytest.raises(CallError, match="Which drive"):
                 await client.export_orders.task(held).result()
         async with called(app, answer) as client:
             assert await client.export_orders.task(held).result() == {"url": "C"}
@@ -421,7 +425,7 @@ async def test_the_clients_of_a_person_who_can_be_asked_put_the_question_to_them
         await person.tools.call("pick_drive", sent)
         assert (job.drive, job.state) == ("C", Completed())
         assert await ada.call(app.export_orders, store="quick") == {"url": "quick"}
-        with pytest.raises(ToolCallError, match="All"):
+        with pytest.raises(CallError, match="All"):
             await ada.start(app.export_orders, store="all")
         assert await ada.confirm("All?").start(app.export_orders, store="all")
 
@@ -482,8 +486,8 @@ async def test_waiting_goes_on_until_the_server_says_how_the_task_ended(monkeypa
     working = [told("working", pollIntervalMs=each) for each in (0, 250)]
     failed_task = told("failed", error={"code": -32002, "message": "Broke"})
     endings = [
-        (failed_task, ToolCallError, "Broke"),
-        (told("input_required", inputRequests=asked), ToolCallError, "Sure?"),
+        (failed_task, MCPError, "Broke"),
+        (told("input_required", inputRequests=asked), CallError, "Sure?"),
         (told("completed", result=wrong), ValueError, "Invalid structured output"),
         (MCPError(INTERNAL_ERROR, "Down"), MCPError, "Down"),
     ]

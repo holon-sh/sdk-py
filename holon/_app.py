@@ -4,7 +4,6 @@ import dataclasses
 import functools
 import inspect
 import json
-import logging
 import os
 import sys
 import typing
@@ -18,7 +17,6 @@ from collections.abc import (
 )
 from contextlib import (
     AbstractAsyncContextManager,
-    asynccontextmanager,
     contextmanager,
 )
 from datetime import UTC, datetime
@@ -44,7 +42,6 @@ from typing import (
     get_args,
     overload,
 )
-from uuid import uuid4
 
 import anyio.to_thread
 from mcp.server import (
@@ -61,16 +58,17 @@ from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.extension import Extension, MethodBinding
 from mcp.server.mcpserver import Context as McpContext
 from mcp.server.mcpserver import Elicit, Resolve, require_client_extension
+from mcp.server.mcpserver.exceptions import ResourceError
+from mcp.server.mcpserver.exceptions import ToolError as _McpToolError
 from mcp.server.mcpserver.exceptions import (
-    ResourceError,
-    ToolError,
-    UnexpectedToolError,
+    UnexpectedToolError as _UnexpectedToolError,
 )
 from mcp.server.mcpserver.resolve import (
     AcceptedElicitation,
     ElicitationResult,
     build_resolver_plans,
     find_resolved_parameters,
+    resolve_arguments,
 )
 from mcp.server.mcpserver.resources import FunctionResource
 from mcp.server.mcpserver.tools import Tool
@@ -84,12 +82,12 @@ from mcp.server.mcpserver.utilities.func_metadata import (
 from mcp.server.request_state import RequestStateSecurity
 from mcp.server.session import ServerSession
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
-from mcp.shared.exceptions import MCPError, NoBackChannelError
+from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import find_invalid_x_mcp_header
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import (
-    INTERNAL_ERROR,
     INVALID_PARAMS,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
     CallToolRequestParams,
     CallToolResult,
     ClientCapabilities,
@@ -114,7 +112,7 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema, from_json, to_json
 from starlette.applications import Starlette
 
-from holon import _events, _tasks
+from holon import _boundary, _events, _tasks
 from holon._context import (
     Caller,
     EgressDestination,
@@ -123,7 +121,7 @@ from holon._context import (
     _refuse,
     context,
 )
-from holon._errors import tool_error
+from holon._errors import FnError, tool_error
 from holon._files import (
     EXTENSION,
     File,
@@ -152,7 +150,6 @@ _CONFIRMED = "sh.holon/confirmed"
 _MODERN = frozenset(MODERN_PROTOCOL_VERSIONS)
 _BEGINNING = "start"
 """The cursor of an event source before its first row. Every other cursor is the ``id`` of a row."""
-_logger = logging.getLogger(__name__)
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
 P = ParamSpec("P")
@@ -402,8 +399,27 @@ def _shows(session: ServerSession, mode: str) -> bool:
     return session.check_client_capability(ClientCapabilities(elicitation=modes))
 
 
-class _Unfilled(BaseModel, extra="forbid"):
-    pass
+class _Unfilled(BaseModel, extra="allow"):
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"type": "object", "properties": {}}
+
+
+def _confirm_form(typed: str | None = None) -> type[BaseModel]:
+    if typed is None:
+        return _Unfilled
+    title = f"Type {typed} to confirm"
+
+    class Confirmation(_Unfilled):
+        @classmethod
+        def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "type": "object",
+                "properties": {"confirmation": {"title": title, "type": "string"}},
+                "required": ["confirmation"],
+            }
+
+    return Confirmation
 
 
 def _confirmation(
@@ -428,17 +444,12 @@ def _confirmation(
         if asked is None:
             return None
         asks = f"confirm:{name}" not in (ctx.input_responses or {})
-        if asks and ctx.client_capabilities and not _shows(ctx.session, "form"):
-            raise ToolError(
+        can_check = ctx.protocol_version in _MODERN or ctx.session.can_send_request
+        if asks and can_check and not _shows(ctx.session, "form"):
+            raise FnError(
                 f"{name} asks its caller to confirm first, which this client cannot do."
             )
-        if asked.typed is None:
-            return Elicit(asked.question, _Unfilled)
-        label = Field(title=f"Type {asked.typed} to confirm")
-        form = create_model(
-            "Confirmation", __base__=_Unfilled, confirmation=(str, label)
-        )
-        return Elicit(asked.question, form)
+        return Elicit(asked.question, _confirm_form(asked.typed))
 
     question.__module__, question.__qualname__ = "confirm", name
     refusal = f"{name} was not confirmed, so it did nothing."
@@ -446,7 +457,7 @@ def _confirmation(
     def refused(ctx: McpContext[Any, Any]) -> None:
         reply = (ctx.input_responses or {}).get(f"confirm:{name}")
         if isinstance(reply, ElicitResult) and reply.action != "accept":
-            raise ToolError(refusal)
+            raise FnError(refusal)
 
     def confirmed(
         unrefused: Annotated[None, Resolve(refused)],
@@ -456,9 +467,11 @@ def _confirmation(
         if asked is None:
             return
         if not isinstance(answer, AcceptedElicitation):
-            raise ToolError(refusal)
-        if asked.typed is not None and answer.data.confirmation != asked.typed:
-            raise ToolError(f"{refusal} Type {asked.typed} to confirm.")
+            raise FnError(refusal)
+        expected = {} if asked.typed is None else {"confirmation": asked.typed}
+        if (answer.data.model_extra or {}) != expected:
+            hint = "" if asked.typed is None else f" Type {asked.typed} to confirm."
+            raise FnError(f"{refusal}{hint}")
 
     return Resolve(confirmed)
 
@@ -574,11 +587,19 @@ def _validate_args(
             return check(json.dumps(json.loads(sent, parse_float=_number)))
 
     try:
-        arguments = read(arguments_to_validate)
-    except ValidationError:
-        if pre_parse is None:
-            raise
-        arguments = read(pre_parse(arguments_to_validate))
+        try:
+            arguments = read(arguments_to_validate)
+        except ValidationError:
+            if pre_parse is None:
+                raise
+            retried = pre_parse(arguments_to_validate)
+            if len(retried) == len(arguments_to_validate) and all(
+                retried.get(k) is v for k, v in arguments_to_validate.items()
+            ):
+                raise
+            arguments = read(retried)
+    except ValidationError as error:
+        raise FnError(_validation_message(error)) from None
     fields = zip(names, arg_model.model_fields, strict=True)
     return {name: getattr(arguments, field) for name, field in fields}
 
@@ -632,14 +653,14 @@ class _Function(FuncMetadata):
         fn_is_async: bool,
         arguments: dict[str, Any],
         arguments_to_pass_directly: dict[str, Any] | None = None,
-    ) -> Any:
+    ) -> CallToolResult | InputRequiredResult:
         result = await super().call_fn(
             fn, fn_is_async, arguments, arguments_to_pass_directly
         )
         if isinstance(result, InputRequiredResult):
             return result
         if self.job is not None and self.job.get.fn_metadata is self and result is None:
-            raise ToolError(f"You have no such {self.job.id}.")
+            raise FnError(f"You have no such {self.job.id}.")
         answer = await self.answer(result)
         if self.job is not None and (waits := self.job.waits(self.job.state(result))):
             answer.content.append(TextContent(type="text", text=waits))
@@ -661,11 +682,52 @@ class _Function(FuncMetadata):
         )
 
 
-def _crashed(name: str) -> MCPError:
-    """Log the error being handled, and return what the caller of ``name`` hears of it."""
-    crash = f"{name} failed. The app's logs have the cause, under {uuid4()}."
-    _logger.exception(crash)
-    return MCPError(INTERNAL_ERROR, crash)
+class _HolonTool(Tool):
+    async def run(
+        self,
+        arguments: dict[str, Any],
+        context: McpContext[Any, Any],
+        convert_result: bool = False,
+    ) -> CallToolResult | InputRequiredResult:
+        try:
+            validated = self.fn_metadata.validate_arguments(arguments)
+            pass_directly: dict[str, Any] = {}
+            if self.context_kwarg is not None:
+                pass_directly[self.context_kwarg] = context
+            if self.resolved_params:
+                try:
+                    resolved_args = await resolve_arguments(
+                        self.resolved_params, self.resolver_plans, validated, context
+                    )
+                except _McpToolError as error:
+                    if isinstance(error, _UnexpectedToolError):
+                        raise
+                    raise FnError(str(error)) from error
+                except MCPError as error:
+                    if error.error.code != MISSING_REQUIRED_CLIENT_CAPABILITY:
+                        raise
+                    raise FnError(
+                        f"{self.name} asks its caller first, which this client cannot do."
+                    ) from error
+                if isinstance(resolved_args, InputRequiredResult):
+                    return resolved_args
+                pass_directly |= resolved_args
+            result: (
+                CallToolResult | InputRequiredResult
+            ) = await self.fn_metadata.call_fn(
+                self.fn,
+                self.is_async,
+                validated,
+                pass_directly,
+            )
+            if self.resolved_params and isinstance(result, InputRequiredResult):
+                raise RuntimeError(
+                    "the tool returned an InputRequiredResult but its parameters use Resolve(...)"
+                )
+            return result
+        except Exception as error:
+            _boundary.raise_tool_error(self.name, error)
+            raise
 
 
 def _check_declaration_basics(
@@ -733,7 +795,7 @@ def _build(
     page: bool = False,
     meta: Mapping[str, Any] | None = None,
     idempotent: bool | None = None,
-) -> Tool:
+) -> _HolonTool:
     if confirm is not None and not callable(confirm):
         raise TypeError(
             "confirm must be a callable returning the question to ask first, or None."
@@ -743,7 +805,9 @@ def _build(
     resolved_params = find_resolved_parameters(function)
     if any(hasattr(marker.fn, "__holon__") for marker, _ in resolved_params.values()):
         raise TypeError("Resolve(...) takes an ordinary function, not a declared one.")
-    wire = [param for param in parameters if param not in (mcp_context, *resolved_params)]
+    wire = [
+        param for param in parameters if param not in (mcp_context, *resolved_params)
+    ]
     if any(_has_marker(hints[param], Resolve) for param in wire):
         raise TypeError(
             "Resolve(...) goes on the parameter itself, as Annotated[T, Resolve(...)]; "
@@ -777,7 +841,7 @@ def _build(
     if page:
         meta = meta or {}
         meta = {**meta, "ui": {**meta.get("ui", {}), "resourceUri": _PAGE_URI}}
-    return Tool(
+    return _HolonTool(
         fn=function,
         name=name,
         title=title,
@@ -870,9 +934,6 @@ class _EventSource:
             validated = _validate_args(
                 self._arg_model, self._wire, dict(poll.arguments or {})
             )
-        except ValidationError as error:
-            raise MCPError(-32024, _validation_message(error)) from error
-        try:
             if poll.cursor is None:
                 given = {k: validated[k] for k in self._now_names}
                 newest = await _run(self._now, **given)
@@ -887,15 +948,12 @@ class _EventSource:
             )
             raw = await _run(self.fn, **validated, since=since)
             sent = _dump_output(self._returns, self._wrap_output, raw)
-        except ToolError as error:
-            raise MCPError(-32024, str(error)) from error
+            all_rows: list[dict[str, Any]] = sent.get(self._rows_field, [])
+            chosen = all_rows[: poll.max_events]
+            last = str(chosen[-1]["id"]) if chosen else poll.cursor
+            return self._polled(last, chosen, more=len(chosen) < len(all_rows))
         except Exception as error:
-            raise _crashed(self.name) from error
-
-        all_rows: list[dict[str, Any]] = sent.get(self._rows_field, [])
-        chosen = all_rows[: poll.max_events]
-        last = str(chosen[-1]["id"]) if chosen else poll.cursor
-        return self._polled(last, chosen, more=len(chosen) < len(all_rows))
+            raise _boundary.rpc_error(self.name, error, code=-32024) from error
 
     def _polled(
         self, cursor: str, chosen: Sequence[dict[str, Any]] = (), *, more: bool = False
@@ -991,10 +1049,11 @@ class _Answer:
             return {self.name: None}
         filled = {k: v for k, v in (given.content or {}).items() if v is not None}
         content: dict[str, Any] = {self.name: filled} if self._whole else filled
-        try:
-            return _validate_args(self._takes, [self.name], content)
-        except ValidationError as error:
-            raise ToolError(_validation_message(error)) from error
+        return _validate_args(self._takes, [self.name], content)
+
+
+class _NoJob(FnError):
+    pass
 
 
 class _Job:
@@ -1037,15 +1096,15 @@ class _Job:
         if TaskId(id)._is_for(context().owner):
             job = await _run(self.get.fn, **{self.id: TaskId(id)})
         if job is None:
-            raise ToolError(f"You have no such {self.id}.")
+            raise _NoJob(f"You have no such {self.id}.")
         return job, self.state(job)
 
     def asked(self, update: str, state: TaskState, *asked: str) -> InputRequired:
         if not isinstance(state, InputRequired) or state.url:
-            raise ToolError("It waits for no answer.")
+            raise FnError("It waits for no answer.")
         asks = (state.id, state.question)
         if self.update_for(state).tool.name != update or asked not in ((), asks):
-            raise ToolError(
+            raise FnError(
                 f"It asks another question now. Look at it with {self.get.name}."
             )
         return state
@@ -1186,7 +1245,7 @@ class TaskFn(Generic[P, Out, Job]):
 
         async def run(held: Any, state: TaskState) -> str:
             if not isinstance(state, Working | InputRequired):
-                raise ToolError("It has already ended.")
+                raise FnError("It has already ended.")
             await _run(function, held)
             return self._taken
 
@@ -1204,7 +1263,7 @@ class TaskFn(Generic[P, Out, Job]):
             if isinstance(state, Completed):
                 return await _run(function, held)
             ended = getattr(state, "message", "It was cancelled.")
-            raise ToolError(job.waits(state) or ended)
+            raise FnError(job.waits(state) or ended)
 
         job.result = self._add(function, "read", returns, run)
         return function
@@ -1272,10 +1331,8 @@ class _Tasks(Extension, MethodMiddleware):
             if (taken := await job.save(held, asks, given)) is None:
                 return tool_error("Nobody answered, so it still waits.")
             return await cast(_Function, update.tool.fn_metadata).answer(taken)
-        except ToolError as error:
-            return tool_error(str(error))
-        except Exception as error:
-            raise _crashed(name) from error
+        except Exception as error:  # noqa: BLE001
+            return _boundary.tool_result(name, error)
 
     async def intercept_tool_call(
         self,
@@ -1297,38 +1354,41 @@ class _Tasks(Extension, MethodMiddleware):
         try:
             await job.look(id)
         except Exception as error:
-            raise _crashed(params.name) from error
+            raise _boundary.crash(params.name, error) from error
         return _task(params.name, id, status="working", resultType="task")
 
-    @asynccontextmanager
     async def _lookup(
         self, ctx: ServerRequestContext[Any, Any], params: _tasks.TaskParams
-    ) -> AsyncIterator[tuple[str, TaskId, _Job, Any, TaskState]]:
+    ) -> tuple[str, TaskId, _Job, Any, TaskState]:
         require_client_extension(ctx, self.identifier)
         start, _, id = params.task_id.partition(":")
         if (job := self._starts.get(start)) is None:
             raise MCPError(INVALID_PARAMS, "Task not found")
         try:
             held, state = await job.look(id)
-            yield start, TaskId(id), job, held, state
-        except ToolError as error:
-            raise MCPError(INVALID_PARAMS, str(error)) from error
-        except MCPError:
-            raise
+        except _NoJob:
+            raise MCPError(INVALID_PARAMS, "Task not found") from None
         except Exception as error:
-            raise _crashed(f"{start}'s task") from error
+            raise _boundary.rpc_error(f"{start}'s task", error) from error
+        return start, TaskId(id), job, held, state
 
     async def _get(
         self, ctx: ServerRequestContext[Any, Any], params: _tasks.TaskParams
     ) -> _tasks.TaskResult:
-        async with self._lookup(ctx, params) as (start, id, job, held, state):
-            raw = _task(start, id, **await self._state(ctx, job, held, state))
-            return _tasks.TaskResult.model_validate(raw)
+        start, id, job, held, state = await self._lookup(ctx, params)
+        try:
+            fields = await self._state(ctx, job, held, state)
+            return _tasks.TaskResult.model_validate(_task(start, id, **fields))
+        except MCPError:
+            raise
+        except Exception as error:
+            raise _boundary.crash(f"{start}'s task", error) from error
 
     async def _change(
         self, ctx: ServerRequestContext[Any, Any], params: _tasks.TaskParams
     ) -> EmptyResult:
-        async with self._lookup(ctx, params) as (_, _, job, held, state):
+        start, _, job, held, state = await self._lookup(ctx, params)
+        try:
             stops = isinstance(state, Working | InputRequired)
             if isinstance(params, _tasks.UpdateParams):
                 stops = False
@@ -1342,6 +1402,8 @@ class _Tasks(Extension, MethodMiddleware):
                         await job.save(held, state, given)
             if stops and job.cancel is not None:
                 await job.cancel.fn(held, state)
+        except Exception as error:
+            raise _boundary.rpc_error(f"{start}'s task", error) from error
         return EmptyResult()
 
     async def _state(
@@ -1373,20 +1435,26 @@ class _Tasks(Extension, MethodMiddleware):
             case Cancelled():
                 return {"status": "cancelled"}
             case Failed(message=said):
-                result = tool_error(said)
+                return {"status": "completed", "result": tool_error(said)}
             case Completed():
                 gives = job.result or job.get
                 try:
                     if job.result is not None:
                         held = await job.result.fn(held, state)
                     result = await cast(_Function, gives.fn_metadata).answer(held)
-                except ToolError as error:
-                    result = tool_error(str(error))
-        return {"status": "completed", "result": result}
+                except Exception as error:  # noqa: BLE001
+                    result = _boundary.tool_result(gives.name, error)
+                return {"status": "completed", "result": result}
+            case _:
+                raise TypeError(f"Invalid task state: {state!r}")
 
 
 class _Server(MCPServer[Any]):
     page: Path | None = None
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        _boundary.install(self)
 
     def _fitting(self, options: dict[str, Any]) -> dict[str, Any]:
         inline = self.extensions.get(EXTENSION, {}).get("maxInlineBytes", 0)
@@ -1418,19 +1486,9 @@ class _Server(MCPServer[Any]):
         arguments: dict[str, Any],
         context: McpContext[Any, Any] | None = None,
     ) -> CallToolResult | InputRequiredResult:
-        try:
-            return await super().call_tool(name, arguments, context)
-        except NoBackChannelError as error:
-            raise ToolError(
-                f"{name} asks its caller first, and this connection cannot carry the question."
-            ) from error
-        except UnexpectedToolError as error:
-            raise _crashed(name) from error
-        except ToolError as error:
-            cause = error.__cause__
-            if not isinstance(cause, ValidationError):
-                raise ToolError(str(cause or error)) from cause
-            raise ToolError(_validation_message(cause)) from cause
+        if self._tool_manager.get_tool(name) is None:
+            raise MCPError(INVALID_PARAMS, f"Unknown tool: {name}")
+        return await super().call_tool(name, arguments, context)
 
 
 class _Declared(Extension):

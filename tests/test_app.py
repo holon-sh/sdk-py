@@ -46,14 +46,14 @@ from holon._client import Link
 from holon.app import (
     App,
     Caller,
+    CallError,
     EgressDestination,
+    FnError,
     InputRequired,
     Principal,
     RequestContext,
     TaskId,
     TaskState,
-    ToolCallError,
-    ToolError,
     ask,
     context,
     get_context,
@@ -377,7 +377,7 @@ async def test_a_test_calls_a_function_with_its_own_types(monkeypatch):
         assert await ada.call(tenant, tenant="acme") == "acme"
         assert await ada.call(find, "A1") == {"value": "found A1"}
         assert await ada.call(nothing) is None
-        with pytest.raises(ToolCallError, match="valid string"):
+        with pytest.raises(CallError, match="valid string"):
             await ada.call(find, 1)
         with pytest.raises(TypeError, match="this app declared"):
             await ada.call(returning(None)[1])
@@ -760,7 +760,7 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
     async def confirm(names: list[str], id: str = "r1"):
         current = context()
         if current.principal is None:
-            raise ToolError("Sign in.")
+            raise FnError("Sign in.")
         question = f"{asking['verb']} {names} on {id}?"
         names.append("changed")
         current.principal.actor["changed"] = True
@@ -813,7 +813,12 @@ async def test_a_confirmation_counts_only_for_who_was_asked_and_what_was_asked()
             await answer(ada, names=["b"])
         assert isinstance(await answer(ada, state=False), InputRequiredResult)
         unclear = ElicitResult(action="accept", content={"confirm": False})
-        assert (await answer(ada, unclear)).is_error
+        unclear_result = await answer(ada, unclear)
+        assert unclear_result.is_error
+        assert (
+            unclear_result.content[0].text
+            == "delete was not confirmed, so it did nothing."
+        )
 
         asking["verb"] = "Shred"
         again = await answer(ada)
@@ -946,8 +951,9 @@ async def test_a_client_is_asked_once_or_told_that_it_cannot_be():
                 True,
                 "kept asks its caller to confirm first, which this client cannot do.",
             )
-            with pytest.raises(MCPError, match="Declare it."):
+            with pytest.raises(MCPError, match="relayed failed") as crash:
                 await client.call_tool("relayed")
+            assert crash.value.error.code == INTERNAL_ERROR
     bare = ElicitationCapability()
     async with (
         Client(
@@ -989,8 +995,8 @@ async def test_a_test_answers_a_confirmation():
         accepting = client.using(elicit=accept)
         assert await accepting.call(remove, from_="a") == "a to bin"
         for refused, error, message in [
-            (client.call(remove, from_="a"), ToolCallError, "Remove a?"),
-            (declining.call(remove, from_="a"), ToolCallError, "not c"),
+            (client.call(remove, from_="a"), CallError, "Remove a?"),
+            (declining.call(remove, from_="a"), CallError, "not c"),
             (other.tools.call("remove", {"from": "a"}), AssertionError, "Remove a"),
             (client.confirm("Any?").call(give), AssertionError, "without asking"),
         ]:
@@ -1048,7 +1054,7 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
         return app
 
     for body, message in [
-        (lambda: fail(ToolError("Order 42 is archived.")), "Order 42 is archived."),
+        (lambda: fail(FnError("Order 42 is archived.")), "Order 42 is archived."),
         (lambda: fail(RuntimeError("SECRET")), None),
         (lambda: {"n": "SECRET"}, None),
         (lambda: {"n": float("nan")}, None),
@@ -1067,14 +1073,14 @@ async def test_only_a_tool_error_tells_the_caller_what_went_wrong(caplog):
 
 
 @asynchronous
-async def test_a_failure_of_another_app_is_not_mistaken_for_a_refusal():
+async def test_a_failure_of_another_app_is_not_mistaken_for_a_refusal(caplog):
     peer, app = offering(), offering()
 
     @peer.fn.read
     def look(it: str) -> str:
         """Look."""
         if it == "refused":
-            raise ToolError("Not yours.")
+            raise FnError("Not yours.", data={"item": it, "retry": False})
         raise ConnectionError
 
     @app.fn.read
@@ -1086,6 +1092,18 @@ async def test_a_failure_of_another_app_is_not_mistaken_for_a_refusal():
         listed = {"name": "look", "inputSchema": {"type": "object"}}
         link = Link({"name": "app", "version": "1"}, {"peer": reached.binding})
         peers = index(link, {"peer": [listed]}).peer
-        assert (await client.tools.call("relay", {"it": "refused"})).is_error
-        with pytest.raises(MCPError, match="look failed"):
+        with caplog.at_level("WARNING", logger="holon"):
+            refused = await client.tools.call("relay", {"it": "refused"})
+        assert (
+            refused.is_error,
+            refused.content[0].text,
+            refused.structured_content,
+        ) == (True, "Not yours.", {"item": "refused", "retry": False})
+        assert any(
+            r.levelname == "WARNING" and "peer=peer.look" in r.message
+            for r in caplog.records
+        )
+        with pytest.raises(MCPError, match="relay failed") as crash:
             await client.tools.call("relay", {"it": "lost"})
+        assert crash.value.error.code == INTERNAL_ERROR
+        assert "look failed" not in crash.value.error.message

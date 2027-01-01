@@ -8,7 +8,7 @@ Declare functions, tasks, and events on an ``App``, and test them with ``holon.t
     from pydantic import Field
     from typing_extensions import TypedDict
 
-    from holon.app import App, Question, ToolError, ask, context
+    from holon.app import App, FnError, Question, ask, context
     from holon.testing import connect
 
     app = App("com.example/orders", version="0.1.0", description="Customer orders")
@@ -23,12 +23,12 @@ Declare functions, tasks, and events on an ``App``, and test them with ``holon.t
     def price_of(item: Item) -> Price:
         \"\"\"Look up what an item costs.\"\"\"
         if item not in PRICES:
-            raise ToolError(f"{item} is not on sale.")
+            raise FnError(f"{item} is not on sale.")
         return {"cents": PRICES[item]}
 
     def confirm_remove(item: str) -> Question:
         if context().principal is None:
-            raise ToolError("Sign in to change what is on sale.")
+            raise FnError("Sign in to change what is on sale.")
         return ask(f"Stop selling {item}?", typed=item)
 
     @app.fn.write(confirm=confirm_remove)
@@ -46,8 +46,6 @@ Declare functions, tasks, and events on an ``App``, and test them with ``holon.t
         asyncio.run(sell_and_remove())
 """
 
-from mcp.server.mcpserver.exceptions import ToolError
-
 from holon._app import App, Question, Requirement, Setting, ask
 from holon._client import Task, ToolCall
 from holon._context import (
@@ -60,7 +58,7 @@ from holon._context import (
     context,
     get_context,
 )
-from holon._errors import ToolCallError
+from holon._errors import CallError, FnError
 from holon._events import Event, Subscription
 from holon._files import Accept, File, MaxSize, downloads
 from holon._tasks import (
@@ -81,6 +79,7 @@ __all__ = [
     "Accept",
     "AddressClaims",
     "App",
+    "CallError",
     "Caller",
     "Cancelled",
     "Completed",
@@ -88,6 +87,7 @@ __all__ = [
     "Event",
     "Failed",
     "File",
+    "FnError",
     "IdentityClaims",
     "InputRequired",
     "MaxSize",
@@ -104,8 +104,6 @@ __all__ = [
     "TaskProgress",
     "TaskState",
     "ToolCall",
-    "ToolCallError",
-    "ToolError",
     "WatchStream",
     "Working",
     "ask",

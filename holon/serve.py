@@ -42,6 +42,7 @@ from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import holon._context as _holon_context
+from holon import _boundary
 from holon._context import _Request, _request, _valid_caller
 
 if TYPE_CHECKING:
@@ -83,6 +84,9 @@ class App:
 
     server: MCPServer[Any]
     frontend: Path | None = None
+
+    def __post_init__(self) -> None:
+        _boundary.install(self.server)
 
 
 def load(entry: str) -> App:

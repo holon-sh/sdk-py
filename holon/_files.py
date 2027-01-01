@@ -25,7 +25,6 @@ from mcp import Client
 from mcp.client.extension import advertise
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.extension import Extension
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools import Tool
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -47,6 +46,8 @@ from pydantic import (
 )
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema, PydanticSerializationError, core_schema, to_json
+
+from holon._errors import FnError
 
 EXTENSION = "io.modelcontextprotocol/files"
 FILES = advertise(EXTENSION)
@@ -118,7 +119,7 @@ class File:
         return memo[File](self) if File in memo else copy.copy(self)
 
     async def stream(self) -> AsyncIterator[bytes]:
-        """Yield the file's bytes. Raises ``ToolError`` if there are not exactly ``size``."""
+        """Yield the file's bytes. Raises ``ValueError`` if there are not exactly ``size``."""
         left = self.size
         async for chunk in self._chunks():
             left -= len(chunk)
@@ -127,7 +128,7 @@ class File:
             yield chunk
         if left:
             wrong = "fewer" if left > 0 else "more"
-            raise ToolError(
+            raise ValueError(
                 f"{self.name or 'The file'} has {wrong} bytes than its size, {self.size}."
             )
 
@@ -380,13 +381,13 @@ class Written:
             ready = False
         else:
             if (settings := declared(server.capabilities)) is None:
-                raise ToolError(
+                raise FnError(
                     f"{label} did not run: the server does not accept file arguments"
                 )
             most = settings.get("maxInlineBytes")
             limit = most if isinstance(most, int | float) else 0
             if sum(file.size for file in self._files.values()) > limit:
-                raise ToolError(
+                raise FnError(
                     f"{label} did not run: its files are over {limit} bytes, the most the app takes"
                 )
         sent: dict[str, dict[str, Any]] = {}

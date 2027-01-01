@@ -7,14 +7,14 @@ person or app the test names::
 
     import pytest
 
-    from holon.testing import ToolCallError, connect
+    from holon.testing import CallError, connect
     from server import app, price_of, remove
 
     async def sell_and_remove() -> None:
         async with connect(app, principal={"subject": "ada"}) as ada:
             assert await ada.call(price_of, item="tea") == {"cents": 450}
             await ada.confirm("Stop selling tea?", typed="tea").call(remove, item="tea")
-            with pytest.raises(ToolCallError, match="tea is not on sale"):
+            with pytest.raises(CallError, match="tea is not on sale"):
                 await ada.call(price_of, item="tea")
 
     def test_shop() -> None:
@@ -62,15 +62,15 @@ from holon._app import App, TaskFn, _Function
 from holon._client import App as Peer
 from holon._client import Binding, Elicit, Link, _Tasks
 from holon._context import Caller
-from holon._errors import ToolCallError
+from holon._errors import CallError
 from holon._files import File, b64url, downloads
 from holon._tasks import CreateTaskResult, Started
 from holon.serve import App as ServeApp
 from holon.serve import _asgi
 
 __all__ = [
+    "CallError",
     "Connected",
-    "ToolCallError",
     "Who",
     "accept",
     "connect",
@@ -274,7 +274,7 @@ class Connected:
         tool, _, reply = await self._begin(fn, args, kwargs)
         if isinstance(reply, CreateTaskResult):
             return reply.task_id
-        raise ToolCallError(self.tools._peer()._peer.name, tool.name, reply)
+        raise CallError(self.tools._peer()._peer.name, tool.name, reply)
 
     @overload
     async def call(
@@ -320,7 +320,7 @@ class Connected:
         """Call one of the app's functions over MCP, or run one of its tasks to its end.
 
         It takes the function itself with its own arguments, and returns what the function returned, as
-        it reads back from what was sent. Raises ``ToolCallError`` when the function refuses.
+        it reads back from what was sent. Raises ``CallError`` when the function refuses.
         """
         tool, declared, reply = await self._begin(fn, args, kwargs)
         peer = self.tools._peer(self._elicit)._peer

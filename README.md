@@ -11,7 +11,7 @@ Holon allows functions to be usable by both agents (e.g. Claude, ChatGPT) *and* 
 
 ```python
 # server.py
-from holon.app import App, ToolError
+from holon.app import App, FnError
 
 app = App("com.example/shop", version="0.1.0", description="A shop")
 
@@ -22,7 +22,7 @@ prices = {"tea": 450}
 def price_of(item: str) -> int:
     """Look up what an item costs, in cents."""
     if item not in prices:
-        raise ToolError(f"{item} is not on sale.")
+        raise FnError(f"{item} is not on sale.")
     return prices[item]
 
 
@@ -30,7 +30,7 @@ def price_of(item: str) -> int:
 def order(item: str) -> None:
     """Order an item."""
     if item not in prices:
-        raise ToolError(f"{item} is not on sale.")
+        raise FnError(f"{item} is not on sale.")
     print(f"New order: {item}")
 ```
 

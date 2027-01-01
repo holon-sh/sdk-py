@@ -36,10 +36,10 @@ from holon.app import (
     App,
     Event,
     File,
+    FnError,
     MaxSize,
     TaskId,
     TaskState,
-    ToolError,
     context,
 )
 from holon.serve import App as Serve
@@ -64,7 +64,7 @@ def shop():
     async def newest(store: str) -> int | None:
         app.asked.append((context().principal, store))
         if app.closed:
-            raise ToolError(f"{store} is closed.")
+            raise FnError(f"{store} is closed.")
         if app.newest is not ...:
             return app.newest
         return app.orders[-1]["id"] if app.orders else None
@@ -74,7 +74,7 @@ def shop():
         """Orders placed in a store, oldest first."""
         app.asked.append(since)
         if app.closed:
-            raise ToolError(f"{store} is closed.")
+            raise FnError(f"{store} is closed.")
         if since is None:
             return app.orders[:2]
         return [each for each in app.orders if each["id"] > int(since)][:2]

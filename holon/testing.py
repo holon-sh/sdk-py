@@ -412,7 +412,9 @@ def waypoint(app: App | MCPServer[Any], *, caller: Caller | None = None) -> ASGI
             await inner(scope, receive, send)
             return
         headers = list(scope["headers"])
-        by_name = {k.lower(): v.decode("latin-1").strip() for k, v in headers}
+        by_name = {
+            k.lower(): v.decode("utf-8", errors="replace").strip() for k, v in headers
+        }
         if b"txn-token" not in by_name and (subject := by_name.get(b"x-holon-subject")):
             who: Who = {"subject": subject}
             if actor := by_name.get(b"x-holon-actor"):
@@ -442,7 +444,7 @@ async def connect(
         caller: The app the calls come from. Without one, no app made them.
     """
     server, offered = (app.server, app._tools) if isinstance(app, App) else (app, {})
-    asgi = _asgi(ServeApp(server), platform=True)
+    asgi = waypoint(server)
     failure: BaseException | None = None
     _context._serving_on_platform += 1
     try:

@@ -158,8 +158,6 @@ class Link:
 
     def with_subject(self, *subject: str, actor: str | None = None) -> Link:
         """Return a link calling on behalf of ``subject`` (RFC 8693), or without one as this application itself."""
-        if self.bindings is not None:
-            raise TypeError("with_subject is only available on environment-bound apps")
         if len(subject) > 1 or (actor is not None and not subject):
             raise TypeError("with_subject takes one subject, and an actor only with it")
         override: _Identity = "app"
@@ -220,15 +218,27 @@ class _HolonAuth(httpx2.Auth):
     ) -> Generator[httpx2.Request, httpx2.Response, None]:
         if self._token:
             request.headers["Authorization"] = f"Bearer {self._token}"
-        if isinstance(self._override, tuple):
-            request.headers["X-Holon-Subject"] = self._override[0]
-            if self._override[1] is not None:
-                request.headers["X-Holon-Actor"] = self._override[1]
-        elif self._override is None and (context_token := self._context_token()):
+        if self._override is not None:
+            _set_override(request, self._override)
+        elif context_token := self._context_token():
             request.headers["Txn-Token"] = context_token
         # Holon reads the trace from the headers, not from the _meta where the MCP SDK puts it.
         propagate.inject(request.headers)
         yield request
+
+
+def _set_override(request: httpx2.Request, override: _Identity) -> None:
+    if isinstance(override, tuple):
+        request.headers.encoding = "utf-8"
+        request.headers["X-Holon-Subject"] = override[0]
+        if override[1] is not None:
+            request.headers["X-Holon-Actor"] = override[1]
+
+
+async def _apply_override(override: _Identity, request: httpx2.Request) -> None:
+    for header in ("txn-token", "x-holon-subject", "x-holon-actor"):
+        request.headers.pop(header, None)
+    _set_override(request, override)
 
 
 async def _decline(
@@ -664,6 +674,10 @@ class _Peer:
         with req.carrying(stream=stream) if req else nullcontext():
             try:
                 async with binding["http_client"]() as http:
+                    if link.bindings is not None and link.override is not None:
+                        http.event_hooks["request"].append(
+                            partial(_apply_override, link.override)
+                        )
                     http.event_hooks["response"].append(note)
                     yield streamable_http_client(
                         binding["endpoint"], http_client=http, max_sse_event_size=None

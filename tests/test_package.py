@@ -129,8 +129,8 @@ class _HolonApps(_Apps):
 _LINK = _Link({"name": "example.com/planner", "version": "1.2.0"})
 apps = _HolonApps(_LINK)
 
-def create_apps(bindings: _Mapping[str, _Binding]) -> _Apps:
-    return _Apps(_Link(_LINK.identity, bindings))
+def create_apps(bindings: _Mapping[str, _Binding]) -> _HolonApps:
+    return _HolonApps(_Link(_LINK.identity, bindings))
 """
 
 CHECK = """from typing import Any
@@ -161,6 +161,8 @@ async def run() -> None:
     await apps.with_subject().using(timeout=5).shop.ping()
     await apps.using(meta={"example.com/person": "theo"}, elicit=ask).billing.charge(amount=1.5)
     await create_apps({"shop": {"endpoint": "http://127.0.0.1:1"}}).shop.ping()
+    await create_apps({"shop": {"endpoint": "http://127.0.0.1:1"}}).with_subject().shop.ping()
+    await create_apps({"shop": {"endpoint": "http://127.0.0.1:1"}}).with_subject("bob", actor="demo").shop.open(store="sf")
     whole: CallToolResult | InputRequiredResult = await apps.shop.tools.call("export", {"store": "sf"})
     catalog: list[Tool] = await apps.shop.tools.list()
     wrapped = await apps.shop.tools.call(open_call)
@@ -221,6 +223,7 @@ REFUSED = {
     "apps.using(timeout='soon')": "arg-type",
     "apps.with_subject().with_subject('bob')": "attr-defined",
     "apps.with_subject(None)": "call-overload",
+    "create_apps({'shop': {'endpoint': 'http://127.0.0.1:1'}}).with_subject().with_subject('bob')": "attr-defined",
     "create_apps({'shop': {'endpoint': 1}})": "typeddict-item",
     "_bad_rows: ToolResult[list[shop.OrderRow]] = await apps.shop.tools.call(open_call)": "assignment",
 }

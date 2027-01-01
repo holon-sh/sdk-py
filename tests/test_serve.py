@@ -269,6 +269,8 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
                 (apps.with_subject("bob", actor="hr"), ("bob", "hr", None, "Bearer secret")),
                 (apps.with_subject().using(timeout=5), nobody),
                 (explicit, (None, None, None, None)),
+                (explicit.with_subject(), (None, None, None, None)),
+                (explicit.with_subject("bob", actor="hr"), ("bob", "hr", None, None)),
             ]:
                 assert (await during(ann, view.peer.ping))[1] == {expected}
             with monkeypatch.context() as unset:
@@ -305,13 +307,68 @@ async def test_a_peer_learns_whom_a_call_is_for_and_no_call_outlives_its_caller(
         ]
         assert received == {("bob", None, None, "Bearer secret"), nobody}
 
-    for subject in (None, "", "   "):
-        with pytest.raises(ValueError):
-            apps.with_subject(subject)
-    with pytest.raises(TypeError):
-        apps.with_subject(actor="hr")
-    with pytest.raises(TypeError):
-        explicit.with_subject("bob")
+    for target in (apps, explicit):
+        for subject in (None, "", "   "):
+            with pytest.raises(ValueError):
+                target.with_subject(subject)
+        with pytest.raises(TypeError):
+            target.with_subject(actor="hr")
+
+
+@asynchronous
+async def test_bindings_support_with_subject_with_connected_apps():
+    peer = HolonApp("com.example/builder", version="1", description="Builder")
+
+    @peer.fn.read
+    def whoami() -> list[str | None]:
+        """Describe the admitted caller context."""
+        ctx = context()
+        actor = (
+            ctx.principal.actor.get("sub")
+            if ctx.principal and ctx.principal.actor
+            else None
+        )
+        return [
+            ctx.principal.subject if ctx.principal else None,
+            actor if isinstance(actor, str) else None,
+            f"{ctx.caller.session}/{ctx.caller.app}" if ctx.caller else None,
+        ]
+
+    contracts = {"builder": await contract(peer)}
+    async with connect(
+        peer, principal={"subject": "ada"}, caller=Caller("cloud", "production")
+    ) as connected:
+        apps = index(Link(IDENTITY, {"builder": connected.binding}), contracts)
+
+        def latin1_client():
+            client = connected.binding["http_client"]()
+            client.headers = httpx2.Headers(
+                [*client.headers.raw, (b"x-holon-subject", "renée".encode("latin-1"))]
+            )
+            return client
+
+        latin1 = index(
+            Link(
+                IDENTITY,
+                {
+                    "builder": {
+                        "endpoint": connected.binding["endpoint"],
+                        "http_client": latin1_client,
+                    }
+                },
+            ),
+            contracts,
+        )
+        for view, subject, actor in [
+            (apps, "ada", None),
+            (apps.with_subject(), None, None),
+            (apps.with_subject("bob"), "bob", None),
+            (apps.with_subject("bob", actor="scheduler"), "bob", "scheduler"),
+            (apps.with_subject("renée"), "renée", None),
+            (latin1.with_subject(), None, None),
+            (latin1.with_subject("bob"), "bob", None),
+        ]:
+            assert await view.builder.whoami() == [subject, actor, "production/cloud"]
 
 
 @asynchronous

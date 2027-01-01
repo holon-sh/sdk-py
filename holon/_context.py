@@ -135,7 +135,7 @@ class Caller:
 
 
 class EgressDestination(BaseModel):
-    """An outbound TCP destination that a bound app may reach.
+    """An outbound TCP destination that an app may reach.
 
     Attributes:
         host: The host.

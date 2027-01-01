@@ -3,7 +3,7 @@ Calling other apps
 
 .. py:module:: holon.apps
 
-``holon types check`` writes the module ``holon.apps``, with one typed client for each app that ``server.json``
+``holon types check`` writes the module ``holon.apps``, with one typed client for each app that ``App(...)``
 requires. The signatures here are those of an app that requires one named ``shop``.
 
 .. code-block:: python
@@ -48,7 +48,7 @@ Who a call is for
       :param str subject: The ``principal.subject`` that the app read from an earlier request of theirs. Never take it
          from an argument. An empty subject, or ``None``, raises :exc:`ValueError`.
       :param str actor: Another app to make the call for, one that lets this app act for it with ``mayAct`` in its
-         ``server.json``. It needs a ``subject``.
+         ``requires``. It needs a ``subject``.
 
    .. automethod:: holon._client::Apps.using
 

@@ -33,6 +33,7 @@ from typing import (
     NoReturn,
     ParamSpec,
     Protocol,
+    Required,
     TypeAlias,
     TypedDict,
     TypeVar,
@@ -108,12 +109,13 @@ from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import core_schema
+from pydantic_core import core_schema, from_json, to_json
 from starlette.applications import Starlette
 
 from holon import _boundary, _events, _tasks
 from holon._context import (
     Caller,
+    EgressDestination,
     Principal,
     RequestContext,
     _refuse,
@@ -192,6 +194,42 @@ _Asked: TypeAlias = str | Question | None
 _Confirm: TypeAlias = Callable[..., _Asked | Awaitable[_Asked]]
 _Newest: TypeAlias = str | int | None
 _Now: TypeAlias = Callable[..., _Newest | Awaitable[_Newest]]
+
+
+class Setting(TypedDict, total=False):
+    """An environment variable that the app reads, for whoever runs the app to set.
+
+    Attributes:
+        name: The variable's name, such as ``"DATABASE_URL"``.
+        description: What to set it to.
+        isRequired: Whether the app can't run without it.
+        isSecret: Whether to keep its value from being shown.
+        default: Its value when nobody sets it.
+    """
+
+    name: Required[str]
+    description: str
+    isRequired: bool
+    isSecret: bool
+    default: str
+
+
+class Requirement(TypedDict, total=False):
+    """Where an app that this one calls comes from. ``{}`` is the app of that name beside this one.
+
+    Attributes:
+        name: The app's name in an MCP Registry.
+        version: Its exact version there.
+        registry: The registry's URL, if it is not the official one.
+        url: The URL of an MCP server, in place of a name and version.
+        mayAct: Whether that app may make calls for this one.
+    """
+
+    name: str
+    version: str
+    registry: str
+    url: str
+    mayAct: bool
 
 
 class _Options(TypedDict, total=False):
@@ -1453,26 +1491,20 @@ class _Server(MCPServer[Any]):
         return await super().call_tool(name, arguments, context)
 
 
-def _server_json(directory: Path) -> Mapping[str, Any]:
-    paths = [each / "server.json" for each in (directory, *directory.parents)]
-    path = next(filter(Path.is_file, paths), None)
-    if path is None:
-        return {}
-    try:
-        declared = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as error:
-        raise ValueError(f"{path} is not valid JSON: {error}") from error
-    if not isinstance(declared, Mapping):
-        raise TypeError(f"{path} must contain a JSON object.")
-    return declared
+class _Declared(Extension):
+    """Offers what the app declares about how it runs, which Holon reads when it builds the app."""
+
+    identifier = "sh.holon/app"
+
+    def __init__(self, members: dict[str, Any]) -> None:
+        self._members = members
+
+    def settings(self) -> dict[str, Any]:
+        return self._members
 
 
 class App:
     """An app: an MCP server made of the functions, tasks and events declared on it.
-
-    A ``name``, ``version``, ``description``, ``title`` or ``website_url`` that is left out comes
-    from the nearest ``server.json``, in the directory of the module that makes the app or one above
-    it.
 
     Args:
         name: The app's name, such as ``"com.example/shop"``.
@@ -1484,30 +1516,36 @@ class App:
         instructions: What an agent should know before it uses any of the app's functions.
         website_url: The app's own website.
         icons: Pictures of the app.
+        settings: The environment variables that the app reads, for whoever runs it to set.
+        egress: The destinations that the app may reach. ``{NAME}`` in a host stands for a setting
+            that is not secret. Without ``egress`` the app may reach any public host, and with
+            ``[]`` none.
+        requires: The apps that this one calls, by the names they have in ``holon.apps``.
+        bindings: The names of the apps whose ``bind`` gives this one variables and egress.
+        well_known: The well-known URIs that the app answers itself when it is mounted at ``/``,
+            such as ``"oauth-protected-resource"``.
         lifespan: A context manager that runs around the time the app is served, such as one that
             opens a database. It takes the app.
     """
 
     def __init__(
         self,
-        name: str | None = None,
+        name: str,
         *,
-        version: str | None = None,
-        description: str | None = None,
+        version: str,
+        description: str,
         page: Path | None = None,
         title: str | None = None,
         instructions: str | None = None,
         website_url: str | None = None,
         icons: list[Icon] | None = None,
+        settings: list[Setting] | None = None,
+        egress: list[EgressDestination] | None = None,
+        requires: dict[str, Requirement] | None = None,
+        bindings: list[str] | None = None,
+        well_known: list[str] | None = None,
         lifespan: "Callable[[App], AbstractAsyncContextManager[Any]] | None" = None,
     ) -> None:
-        metadata = {
-            "name": name,
-            "version": version,
-            "description": description,
-            "title": title,
-            "website_url": website_url,
-        }
         frame = inspect.currentframe()
         caller = frame.f_back.f_globals if frame and frame.f_back else {}
         file: str = caller.get("__file__", "")
@@ -1518,24 +1556,31 @@ class App:
                     f"{file} is loaded as both {module} and {caller['__name__']}, which "
                     "makes two apps; make the App in a module of its own."
                 )
-        if None in metadata.values():
-            declared = _server_json(Path(file).absolute().parent)
-            declared = {**declared, "website_url": declared.get("websiteUrl")}
-            for key, given in metadata.items():
-                if given is None and isinstance(value := declared.get(key), str):
-                    metadata[key] = value.strip() or None
-        required = ("name", "version", "description")
-        if missing := [key for key in required if not (metadata[key] or "").strip()]:
-            raise TypeError(
-                f"App requires non-empty {', '.join(missing)}, "
-                "from App(...) or server.json."
-            )
-        self._options: dict[str, Any] = {
-            **metadata,
+        identity = {"name": name, "version": version, "description": description}
+        if blank := [key for key, given in identity.items() if not given.strip()]:
+            raise TypeError(f"App requires non-empty {', '.join(blank)}.")
+        shown: dict[str, Any] = {
+            **identity,
+            "title": title,
+            "website_url": website_url,
             "instructions": instructions,
             "icons": icons,
         }
-        self._lifespan = lifespan
+        self._make = partial(
+            _Server,
+            **shown,
+            lifespan=None if lifespan is None else lambda _: lifespan(self),
+        )
+        declared = {
+            "settings": settings,
+            "egress": egress,
+            "requires": requires,
+            "bindings": bindings,
+            "wellKnown": well_known,
+        }
+        _, self._declared = from_json(
+            to_json([shown, {k: v for k, v in declared.items() if v is not None}])
+        )
         self._tools: dict[str, Tool] = {}
         self._starts: dict[str, _Job] = {}
         self._events: dict[str, _EventSource] = {}
@@ -1668,19 +1713,19 @@ class App:
                 FunctionResource(uri=_PAGE_URI, name="Page", fn=read_page)
             )
             extensions.append(apps)
-        lifespan, tools = self._lifespan, list(self._tools.values())
+        tools = list(self._tools.values())
         if any(marks_file(tool.parameters) for tool in tools):
             extensions.append(files := Files(tools))
             middleware.append(files.list_tools)
+        if self._declared:
+            extensions.append(_Declared(self._declared))
         if self._events:
             extensions.append(_Events(self._events))
         if self._starts:
             extensions.append(tasks := _Tasks(self._starts))
             middleware.append(tasks)
-        server = _Server(
-            **self._options,
+        server = self._make(
             tools=tools,
-            lifespan=None if lifespan is None else lambda _: lifespan(self),
             extensions=extensions,
             middleware=middleware,
             subscriptions=self._changes,

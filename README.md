@@ -36,6 +36,23 @@ def order(item: str) -> None:
 
 That is a whole app. Holon describes each function to its callers from its name, docstring and type hints, and checks what they send against those types.
 
+What the app needs in order to run is declared in the same place:
+
+```python
+from holon.app import App, EgressDestination, Setting
+
+app = App(
+    "com.example/shop",
+    version="0.1.0",
+    description="A shop",
+    settings=[Setting(name="PAYMENTS_KEY", isRequired=True, isSecret=True)],
+    egress=[EgressDestination(host="api.payments.example", ports=[443])],
+    requires={"stock": {}},
+)
+```
+
+The app reads its settings from the environment, reaches no public host but that one, and calls the app `stock`.
+
 ## Get started
 
 ```sh

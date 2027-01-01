@@ -46,7 +46,7 @@ Declare functions, tasks, and events on an ``App``, and test them with ``holon.t
         asyncio.run(sell_and_remove())
 """
 
-from holon._app import App, Question, ask
+from holon._app import App, Question, Requirement, Setting, ask
 from holon._client import Task, ToolCall
 from holon._context import (
     AddressClaims,
@@ -94,6 +94,8 @@ __all__ = [
     "Principal",
     "Question",
     "RequestContext",
+    "Requirement",
+    "Setting",
     "Subscription",
     "Task",
     "TaskCompleted",

@@ -253,41 +253,28 @@ async def test_a_returned_raster_image_is_sent_as_image_content():
         return File(b"\x89PNG", name=name, mime_type=mime)
 
     async with connect(app) as client:
-        for mime, expected_mime in [
-            ("image/png", "image/png"),
-            ("image/png; charset=binary", "image/png"),
-            ("IMAGE/JPEG", "image/jpeg"),
-            ("image/gif", "image/gif"),
-            ("image/webp", "image/webp"),
+        for mime, name, expected_mime in [
+            ("image/png", "shot.png", "image/png"),
+            ("image/png; charset=binary", "shot.png", "image/png"),
+            ("IMAGE/JPEG", "shot.jpg", "image/jpeg"),
+            ("image/gif", "shot.gif", "image/gif"),
+            ("image/webp", "shot.webp", "image/webp"),
+            ("image/png", None, "image/png"),
         ]:
-            named = await client.tools.call(
-                "render", {"mime": mime, "name": "shot.png"}
-            )
-            [text, image] = named.content
-            assert text.text == f"shot.png ({expected_mime}, 4 bytes)"
+            result = await client.tools.call("render", {"mime": mime, "name": name})
+            [text, image] = result.content
+            assert text.text == f"{name or 'file'} ({expected_mime}, 4 bytes)"
             assert isinstance(image, ImageContent)
             assert image.mime_type == expected_mime
             assert base64.b64decode(image.data) == b"\x89PNG"
-            assert image.meta == {"sh.holon/name": "shot.png"}
+            assert image.meta == ({"sh.holon/name": name} if name else None)
 
-            got = await client.call(render, mime=mime, name="shot.png")
+            got = await client.call(render, mime=mime, name=name)
             assert (got.name, got.mime_type, await got.read()) == (
-                "shot.png",
+                name,
                 expected_mime,
                 b"\x89PNG",
             )
-
-        unnamed = await client.tools.call("render", {"mime": "image/png"})
-        [text, image] = unnamed.content
-        assert text.text == "file (image/png, 4 bytes)"
-        assert isinstance(image, ImageContent)
-        assert image.meta is None
-        got_unnamed = await client.call(render, mime="image/png")
-        assert (got_unnamed.name, got_unnamed.mime_type, await got_unnamed.read()) == (
-            None,
-            "image/png",
-            b"\x89PNG",
-        )
 
         result = await client.tools.call(
             "render", {"mime": "image/svg+xml", "name": "diagram.svg"}
@@ -376,19 +363,15 @@ async def test_the_files_of_another_server_are_read_as_it_wrote_them():
         (None, "image/gif", b""),
         ("clip.mp3", "audio/mpeg", b"ID3"),
     ]
-    bad = BlobResourceContents(uri="file:///q3.csv", blob="YSxi!")
-    with pytest.raises(ValueError, match="base64"):
-        downloads(
-            CallToolResult(content=[EmbeddedResource(type="resource", resource=bad)])
-        )
-    with pytest.raises(ValueError, match="base64"):
-        downloads(
-            CallToolResult(
-                content=[
-                    ImageContent(type="image", data="YSxi!", mime_type="image/png")
-                ]
-            )
-        )
+    for bad in (
+        EmbeddedResource(
+            type="resource",
+            resource=BlobResourceContents(uri="file:///q3.csv", blob="YSxi!"),
+        ),
+        ImageContent(type="image", data="YSxi!", mime_type="image/png"),
+    ):
+        with pytest.raises(ValueError, match="base64"):
+            downloads(CallToolResult(content=[bad]))
 
 
 @asynccontextmanager

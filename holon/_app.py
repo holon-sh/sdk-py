@@ -1561,9 +1561,7 @@ class App:
             raise TypeError(f"App requires non-empty {', '.join(blank)}.")
         self._make = partial(
             _Server,
-            name,
-            version=version,
-            description=description,
+            **identity,
             title=title,
             website_url=website_url,
             instructions=instructions,

@@ -1559,13 +1559,16 @@ class App:
         identity = {"name": name, "version": version, "description": description}
         if blank := [key for key, given in identity.items() if not given.strip()]:
             raise TypeError(f"App requires non-empty {', '.join(blank)}.")
+        shown: dict[str, Any] = {
+            **identity,
+            "title": title,
+            "website_url": website_url,
+            "instructions": instructions,
+            "icons": icons,
+        }
         self._make = partial(
             _Server,
-            **identity,
-            title=title,
-            website_url=website_url,
-            instructions=instructions,
-            icons=icons,
+            **shown,
             lifespan=None if lifespan is None else lambda _: lifespan(self),
         )
         declared = {
@@ -1575,8 +1578,8 @@ class App:
             "bindings": bindings,
             "wellKnown": well_known,
         }
-        self._declared = from_json(
-            to_json({k: v for k, v in declared.items() if v is not None})
+        _, self._declared = from_json(
+            to_json([shown, {k: v for k, v in declared.items() if v is not None}])
         )
         self._tools: dict[str, Tool] = {}
         self._starts: dict[str, _Job] = {}

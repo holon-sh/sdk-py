@@ -70,7 +70,7 @@ In a project you already have, run `uv add --dev holon-types` and `uv run holon 
 
 Holon exposes `https://<team>.holon.tools/mcp`, which any agent can use.
 
-**A web page** calls the same functions through [`holon-ui`](https://github.com/holon-sh/sdk-ui):
+**A web page** calls the same functions through [`@holon-sh/ui`](https://github.com/holon-sh/sdk-ui):
 
 ```ts
 import { connect } from "#holon-ui";

@@ -320,11 +320,7 @@ class _Peer:
         waits, answered = _errors.Waits(), set[str]()
         while True:
             try:
-                task = (
-                    await self.task(
-                        _tasks.GET, _tasks.TaskParams(task_id=task_id), tool_name=name
-                    )
-                ).root
+                task = await self.look(task_id, name)
             except Exception as error:
                 if not _errors.passing(error) or waits.count == _PATIENCE:
                     raise
@@ -523,6 +519,10 @@ class _Peer:
                     _errors.tool_error(error.error.message, data=parsed[1]),
                 ) from error
             raise
+
+    async def look(self, task_id: str, tool_name: str | None = None) -> DetailedTask:
+        params = _tasks.TaskParams(task_id=task_id)
+        return (await self.task(_tasks.GET, params, tool_name=tool_name)).root
 
     async def event_poll(
         self,
@@ -725,11 +725,7 @@ class Task(Generic[Output]):
 
     async def status(self) -> TaskProgress[Output]:
         """Ask once where the task is."""
-        fetched = (
-            await self._peer.task(
-                _tasks.GET, _tasks.TaskParams(task_id=self.id), tool_name=self._name
-            )
-        ).root
+        fetched = await self._peer.look(self.id, self._name)
         state = self._peer.task_state(self._name, fetched)
         return (
             TaskCompleted(self._decode(state.value))
@@ -922,9 +918,7 @@ class _Tasks:
         )
 
     async def get(self, task_id: str) -> DetailedTask:
-        return (
-            await self._peer.task(_tasks.GET, _tasks.TaskParams(task_id=task_id))
-        ).root
+        return await self._peer.look(task_id)
 
     async def update(self, task_id: str, input_responses: types.InputResponses) -> None:
         params = _tasks.UpdateParams(task_id=task_id, input_responses=input_responses)

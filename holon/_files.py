@@ -28,12 +28,14 @@ from mcp.server.extension import Extension
 from mcp.server.mcpserver.tools import Tool
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    AudioContent,
     BlobResourceContents,
     CallToolResult,
     ClientCapabilities,
     DiscoverRequest,
     DiscoverResult,
     EmbeddedResource,
+    ImageContent,
     ServerCapabilities,
     TextContent,
 )
@@ -52,8 +54,19 @@ from holon._errors import FnError
 EXTENSION = "io.modelcontextprotocol/files"
 FILES = advertise(EXTENSION)
 _CHUNK = 1 << 16
+_IMAGES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_NAME_META = "sh.holon/name"
 # Folders and Windows drives, and a name that is itself a folder.
 _FOLDER = re.compile(r"\A(.*[/\\])?([A-Za-z]:)*(\.\.?\Z)?", re.DOTALL)
+
+
+def _media_type(mime_type: str) -> str:
+    return mime_type.split(";", 1)[0].strip().lower()
+
+
+def _decode_base64(encoded: str) -> bytes:
+    # Some encoders break it into lines.
+    return base64.b64decode("".join(encoded.split()), validate=True)
 
 
 def b64url(raw: bytes) -> str:
@@ -298,7 +311,7 @@ class Accept(_Rule):
 
     def _check(self, file: File) -> File:
         name = (file.name or "").lower()
-        media = file.mime_type.split(";")[0].strip().lower()
+        media = _media_type(file.mime_type)
         if any(
             name.endswith(each)
             if each.startswith(".")
@@ -406,19 +419,24 @@ class Written:
 
 
 def downloads(result: CallToolResult) -> list[File]:
-    """Return the files in a tool's result: its embedded resources."""
+    """Return the files in a tool's result: its embedded resources, images, and audio."""
     files: list[File] = []
     for part in result.content:
         if isinstance(part, EmbeddedResource):
             held = part.resource
-            name = unquote(re.split("[?#]", held.uri)[0])
+            name: str | None = unquote(re.split("[?#]", held.uri)[0])
             if isinstance(held, BlobResourceContents):
-                # Some encoders break it into lines.
-                raw = base64.b64decode("".join(held.blob.split()), validate=True)
-                kind = held.mime_type
+                raw, kind = _decode_base64(held.blob), held.mime_type
             else:
                 raw, kind = held.text.encode(), held.mime_type or "text/plain"
-            files.append(File(raw, name=name, mime_type=kind))
+        elif isinstance(part, (ImageContent, AudioContent)):
+            named = (part.meta or {}).get(_NAME_META)
+            raw = _decode_base64(part.data)
+            name = named if isinstance(named, str) else None
+            kind = part.mime_type
+        else:
+            continue
+        files.append(File(raw, name=name, mime_type=kind))
     return files
 
 
@@ -438,18 +456,23 @@ async def returned(file: Any) -> CallToolResult:
     if not isinstance(file, File):
         raise TypeError(f"returned {type(file).__name__}, not a File")
     name = file.name or "file"
-    said = f"{name} ({file.mime_type}, {file.size} bytes)"
-    resource = BlobResourceContents(
-        uri=f"file:///{quote(name, safe='')}",
-        mime_type=file.mime_type,
-        blob=base64.b64encode(await file.read()).decode(),
-    )
-    return CallToolResult(
-        content=[
-            TextContent(type="text", text=said),
-            EmbeddedResource(type="resource", resource=resource),
-        ]
-    )
+    data = base64.b64encode(await file.read()).decode()
+    media = _media_type(file.mime_type)
+    block: ImageContent | EmbeddedResource
+    if media in _IMAGES:
+        mime = media
+        meta = {_NAME_META: file.name} if file.name else None
+        block = ImageContent(type="image", data=data, mime_type=mime, _meta=meta)
+    else:
+        mime = file.mime_type
+        resource = BlobResourceContents(
+            uri=f"file:///{quote(name, safe='')}",
+            mime_type=mime,
+            blob=data,
+        )
+        block = EmbeddedResource(type="resource", resource=resource)
+    said = f"{name} ({mime}, {file.size} bytes)"
+    return CallToolResult(content=[TextContent(type="text", text=said), block])
 
 
 def inline_bytes(schema: Mapping[str, Any]) -> int:

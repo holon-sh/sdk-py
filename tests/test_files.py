@@ -17,9 +17,11 @@ from mcp.client.extension import advertise
 from mcp.client.sse import sse_client
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    AudioContent,
     BlobResourceContents,
     CallToolResult,
     EmbeddedResource,
+    ImageContent,
     InputRequiredResult,
     TextResourceContents,
 )
@@ -242,6 +244,47 @@ async def test_a_returned_file_is_embedded_whatever_its_size():
 
 
 @asynchronous
+async def test_a_returned_raster_image_is_sent_as_image_content():
+    app = shop()
+
+    @app.fn.read
+    def render(mime: str, name: str | None = None) -> File:
+        """Render an image."""
+        return File(b"\x89PNG", name=name, mime_type=mime)
+
+    async with connect(app) as client:
+        for mime, name, expected_mime in [
+            ("image/png", "shot.png", "image/png"),
+            ("image/png; charset=binary", "shot.png", "image/png"),
+            ("IMAGE/JPEG", "shot.jpg", "image/jpeg"),
+            ("image/gif", "shot.gif", "image/gif"),
+            ("image/webp", "shot.webp", "image/webp"),
+            ("image/png", None, "image/png"),
+        ]:
+            result = await client.tools.call("render", {"mime": mime, "name": name})
+            [text, image] = result.content
+            assert text.text == f"{name or 'file'} ({expected_mime}, 4 bytes)"
+            assert isinstance(image, ImageContent)
+            assert image.mime_type == expected_mime
+            assert base64.b64decode(image.data) == b"\x89PNG"
+            assert image.meta == ({"sh.holon/name": name} if name else None)
+
+            got = await client.call(render, mime=mime, name=name)
+            assert (got.name, got.mime_type, await got.read()) == (
+                name,
+                expected_mime,
+                b"\x89PNG",
+            )
+
+        result = await client.tools.call(
+            "render", {"mime": "image/svg+xml", "name": "diagram.svg"}
+        )
+        [_, embedded] = result.content
+        assert isinstance(embedded, EmbeddedResource)
+        assert embedded.resource.mime_type == "image/svg+xml"
+
+
+@asynchronous
 async def test_a_received_file_has_no_folder_in_its_name():
     app = shop()
 
@@ -274,26 +317,61 @@ async def test_a_received_file_has_no_folder_in_its_name():
 @asynchronous
 async def test_the_files_of_another_server_are_read_as_it_wrote_them():
     held = [
-        BlobResourceContents(
-            uri="https://x.org/dl/q3%20a.csv?sig=a/b#c", blob="YSxi\n"
+        EmbeddedResource(
+            type="resource",
+            resource=BlobResourceContents(
+                uri="https://x.org/dl/q3%20a.csv?sig=a/b#c", blob="YSxi\n"
+            ),
         ),
-        TextResourceContents(
-            uri="note://hello.md", text="é", mime_type="text/markdown"
+        EmbeddedResource(
+            type="resource",
+            resource=TextResourceContents(
+                uri="note://hello.md", text="é", mime_type="text/markdown"
+            ),
         ),
-        TextResourceContents(uri="note://hello", text=""),
+        EmbeddedResource(
+            type="resource",
+            resource=TextResourceContents(uri="note://hello", text=""),
+        ),
+        ImageContent(type="image", data="iVBORw==\n", mime_type="image/png"),
+        ImageContent(
+            type="image",
+            data="iVBORw==",
+            mime_type="image/webp",
+            _meta={"sh.holon/name": "../../shot.webp"},
+        ),
+        ImageContent(
+            type="image",
+            data="",
+            mime_type="image/gif",
+            _meta={"sh.holon/name": 123},
+        ),
+        AudioContent(
+            type="audio",
+            data="SUQz",
+            mime_type="audio/mpeg",
+            _meta={"sh.holon/name": "clip.mp3"},
+        ),
     ]
-    parts = [EmbeddedResource(type="resource", resource=each) for each in held]
-    found = downloads(CallToolResult(content=parts))
+    found = downloads(CallToolResult(content=held))
     assert [(each.name, each.mime_type, await each.read()) for each in found] == [
         ("q3 a.csv", "text/csv", b"a,b"),
         ("hello.md", "text/markdown", "é".encode()),
         ("hello", "text/plain", b""),
+        (None, "image/png", b"\x89PNG"),
+        ("shot.webp", "image/webp", b"\x89PNG"),
+        (None, "image/gif", b""),
+        ("clip.mp3", "audio/mpeg", b"ID3"),
     ]
-    bad = BlobResourceContents(uri="file:///q3.csv", blob="YSxi!")
-    with pytest.raises(ValueError, match="base64"):
-        downloads(
-            CallToolResult(content=[EmbeddedResource(type="resource", resource=bad)])
-        )
+    for bad in (
+        EmbeddedResource(
+            type="resource",
+            resource=BlobResourceContents(uri="file:///q3.csv", blob="YSxi!"),
+        ),
+        ImageContent(type="image", data="YSxi!", mime_type="image/png"),
+    ):
+        with pytest.raises(ValueError, match="base64"):
+            downloads(CallToolResult(content=[bad]))
 
 
 @asynccontextmanager

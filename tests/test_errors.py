@@ -16,6 +16,7 @@ from helpers import (
     peer_apps,
     served,
     tool_def,
+    wire_task,
 )
 from mcp import Client, RequestTimeoutError
 from mcp.server import MCPServer, MethodMiddleware
@@ -61,6 +62,11 @@ from holon.testing import connect, decline
 
 TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
 TRACEPARENT = f"00-{TRACE_ID}-00f067aa0ba902b7-01"
+AUTH_PROBLEM = {
+    "type": "https://holonlabs.ai/problems/connection-required",
+    "title": "Connect account",
+    "connectUrl": "https://console.holon.example/connect",
+}
 
 
 class _Row(TypedDict):
@@ -299,11 +305,6 @@ async def test_active_traceparent_correlates_crashes_and_refusal_logs(caplog):
 @asynchronous
 async def test_mcp_and_sdk_exceptions_partition_into_holon_problems_and_crashes(caplog):
     app = shop()
-    auth_problem = {
-        "type": "https://holonlabs.ai/problems/connection-required",
-        "title": "Connect account",
-        "connectUrl": "https://console.holon.example/connect",
-    }
     cases: dict[str, tuple[Exception, tuple[str, dict[str, Any] | None] | None]] = {
         "rejected": (
             Rejected(ErrorData(code=INTERNAL_ERROR, message="503 secret"), 503),
@@ -324,8 +325,8 @@ async def test_mcp_and_sdk_exceptions_partition_into_holon_problems_and_crashes(
         "mcp_tool_error": (McpToolError("upstream mcp tool error"), None),
         "unexpected_tool_error": (UnexpectedToolError("upstream unexpected"), None),
         "holon_auth": (
-            MCPError(1001, "Connect your account first.", auth_problem),
-            ("Connect your account first.", auth_problem),
+            MCPError(1001, "Connect your account first.", AUTH_PROBLEM),
+            ("Connect your account first.", AUTH_PROBLEM),
         ),
         "holon_fn_data": (
             MCPError(
@@ -518,21 +519,16 @@ async def test_unknown_tool_returns_invalid_params_and_raw_mcp_tool_still_delega
 
 @asynchronous
 async def test_failed_task_raises_mcp_error_and_redacts_when_relayed():
-    at = "2026-12-25T19:00:00Z"
-    failed_wire = {
-        "resultType": "complete",
-        "taskId": "job-1",
-        "createdAt": at,
-        "lastUpdatedAt": at,
-        "ttlMs": 60_000,
-        "pollIntervalMs": 1,
-        "status": "failed",
-        "error": {
+    failed_wire = wire_task(
+        "job-1",
+        "failed",
+        resultType="complete",
+        error={
             "code": INTERNAL_ERROR,
             "message": "REMOTE_SECRET_CRASH",
             "data": {"secret": "x"},
         },
-    }
+    )
 
     async def reply(ctx, call_next):
         return failed_wire if ctx.method == "tasks/get" else await call_next(ctx)
@@ -964,11 +960,6 @@ async def test_raw_mcp_server_and_app_server_tools_project_holon_errors(caplog):
         """Store updates."""
         return []
 
-    auth_problem = {
-        "type": "https://holonlabs.ai/problems/connection-required",
-        "title": "Connect account",
-        "connectUrl": "https://console.holon.example/connect",
-    }
     foreign_problem = {
         "type": "https://evil.example/problems/custom",
         "detail": "untouched",
@@ -1004,7 +995,7 @@ async def test_raw_mcp_server_and_app_server_tools_project_holon_errors(caplog):
 
             @server.tool()
             def holon_auth() -> str:
-                raise MCPError(1001, "Connect account.", auth_problem)
+                raise MCPError(1001, "Connect account.", AUTH_PROBLEM)
 
             @server.tool()
             def plain_mcp_err() -> str:
@@ -1057,7 +1048,7 @@ async def test_raw_mcp_server_and_app_server_tools_project_holon_errors(caplog):
                     _assert_refusal(
                         await client.tools.call("holon_auth"),
                         "Connect account.",
-                        auth_problem,
+                        AUTH_PROBLEM,
                     )
                     upstream_res = await client.tools.call("upstream_refusal")
 

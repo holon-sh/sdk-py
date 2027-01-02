@@ -13,6 +13,7 @@ from helpers import (
     asynchronous,
     peer_apps,
     tool_def,
+    wire_task,
 )
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
@@ -464,10 +465,7 @@ ID = "signed.task.id"
 
 
 def told(status, **more):
-    at = "2026-12-25T19:00:00Z"
-    held = {"taskId": ID, "createdAt": at, "lastUpdatedAt": at, "ttlMs": 3600000}
-    meta = {"resultType": "complete", "status": status, "pollIntervalMs": 1}
-    return {**held, **meta, **more}
+    return wire_task(ID, status, resultType="complete", **more)
 
 
 @asynchronous

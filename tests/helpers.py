@@ -138,6 +138,13 @@ def mcp_request(method, params=None, *, capabilities=None):
     }
 
 
+def wire_task(task_id, status, **more):
+    """A task as ``tasks/get`` answers it."""
+    at = "2026-12-25T19:00:00Z"
+    held = {"taskId": task_id, "createdAt": at, "lastUpdatedAt": at, "ttlMs": 3600000}
+    return {**held, "status": status, "pollIntervalMs": 1, **more}
+
+
 def txn_token(**payload):
     claims = {"exp": 1900000060.25, "aud": ["https://holon.example"], **payload}
     encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")

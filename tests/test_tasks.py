@@ -1,5 +1,7 @@
+from functools import partial
+
 import pytest
-from helpers import asynchronous, peer_apps, tool_def
+from helpers import asynchronous, peer_apps, tool_def, wire_task
 from mcp.types import CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS
 
 TASKS, ID = "io.modelcontextprotocol/tasks", "786512e2-9e0d-44bd-8f29-789f320fe840"
@@ -12,14 +14,7 @@ ANSWER = {"q": {"action": "accept", "content": {"size": "large"}}}
 UNKNOWN = {"code": INVALID_PARAMS, "message": "Task not found"}
 CALLED, NAMED = {"name": "ship", "arguments": {"id": "A-1"}}, {"taskId": ID}
 DONE = {"resultType": "complete"}
-
-
-def task(status, **fields):
-    at = "2026-11-26T15:04:05Z"
-    base = {"taskId": ID, "createdAt": at, "lastUpdatedAt": at, "ttlMs": 7200000}
-    return {**base, "status": status, "pollIntervalMs": 2000, **fields}
-
-
+task = partial(wire_task, ID)
 WORKING = {**task("working"), "resultType": "task"}
 ASKING = {"resultType": "input_required", **QUESTION}
 CALL_IN = ("tools/call", "ship", True, CALLED)
